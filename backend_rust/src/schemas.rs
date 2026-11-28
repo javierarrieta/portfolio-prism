@@ -130,6 +130,19 @@ pub struct AssetUpdate {
     pub currency: String,
 }
 
+// --- Asset delete confirmation ---
+/// The exact transactions an asset delete is authorized to remove.
+///
+/// The caller names the rows a human looked at rather than waving at a category. A
+/// boolean would mean "delete whatever is here when you arrive", and between showing
+/// the human the count and the delete landing, something else can write: another tab,
+/// the browser importer, or the agent, whose whole staging surface exists to write
+/// transactions after a human approves. Naming the ids turns that race into a refusal.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct AssetDeleteConfirm {
+    pub transaction_ids: Vec<i64>,
+}
+
 // --- Tax Lot Out ---
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct TaxLot {

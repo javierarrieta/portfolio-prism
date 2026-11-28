@@ -34,6 +34,7 @@ import type { ReportWindow } from './utils/reportWindow';
 import SellPnlModal from './components/SellPnlModal';
 import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, normalizeAssetList } from './utils/decimal';
 import { apiFetch, API_BASE } from './utils/apiFetch';
+import { deleteAsset } from './utils/assetDelete';
 import { 
   Portfolio, 
   PortfolioPerformance, 
@@ -415,17 +416,20 @@ export default function App() {
     }
   };
 
-  const handleDeleteAsset = async (assetId: number) => {
-    if (!confirm('Are you sure you want to delete this asset? All associated transactions will be removed.')) return;
-    try {
-      setLoading(true);
-      const res = await apiFetch(`${API_BASE}/assets/${assetId}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error('Failed to delete asset');
+  const handleDeleteAsset = async (assetId: number, symbol: string, transactionIds: number[]) => {
+    // The two-request flow, and the confirm it needs, live in `utils/assetDelete.ts` so
+    // they can be tested without a rendered App. This function only decides what a human
+    // sees: a refresh on success, a message otherwise, and never a spinner left running.
+    setLoading(true);
+    const outcome = await deleteAsset(assetId, symbol, transactionIds);
+    if (outcome.kind === 'deleted') {
       if (selectedId) await fetchPortfolioData(selectedId);
-    } catch (err) {
-      alert(`Error deleting asset: ${err instanceof Error ? err.message : String(err)}`);
-      setLoading(false);
+      return;
     }
+    if (outcome.kind === 'failed') {
+      alert(`Error deleting asset: ${outcome.reason}`);
+    }
+    setLoading(false);
   };
 
   const handleAddTransaction = async (assetId: number, txData: CreateTxPayload) => {

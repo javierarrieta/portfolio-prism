@@ -50,7 +50,7 @@ interface PortfolioDetailProps {
   portfolio: Portfolio;
   taxSummary: TaxSummary;
   onAddAsset: (assetData: Partial<Asset>) => Promise<void>;
-  onDeleteAsset: (assetId: number) => Promise<void>;
+  onDeleteAsset: (assetId: number, symbol: string, transactionIds: number[]) => Promise<void>;
   onDeletePortfolio: () => Promise<void>;
   onFetchPortfolioData: () => Promise<void>;
   onAddTransaction: (assetId: number, txData: CreateTxPayload) => Promise<void>;
@@ -388,7 +388,15 @@ export default function PortfolioDetail({
                       <td>
                         {assetModel && (
                           <button 
-                            onClick={() => onDeleteAsset(assetModel.id)} 
+                            onClick={() => onDeleteAsset(
+                              assetModel.id,
+                              assetModel.symbol,
+                              // The rows the human is about to authorize, taken from what this
+                              // row is actually showing. The server re-checks the set and refuses
+                              // if it has moved, so a stale list here costs a retry, not a
+                              // surprise deletion.
+                              (assetModel.transactions ?? []).map(t => t.id),
+                            )} 
                             style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
                             title="Delete Asset"
                           >

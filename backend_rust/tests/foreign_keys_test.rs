@@ -208,11 +208,12 @@ async fn a_transaction_for_a_missing_asset_is_refused() {
 
 #[tokio::test]
 async fn an_asset_with_a_transaction_cannot_be_deleted_underneath_it() {
-    // The database fact behind the deferred product bug: `delete_asset` issues a bare
-    // `DELETE FROM assets` and maps nothing to `23503`, so through the route this is
-    // a 500 rather than the 409 `delete_portfolio` gives for the same shape. Pinned
-    // here, at the database, on purpose — when the route learns to answer 409 this
-    // test still says the same true thing and does not need editing.
+    // The database fact underneath the route's refusal. `delete_asset` no longer issues a
+    // bare `DELETE FROM assets` — it answers 409 with the count, and takes an explicit,
+    // human-named set of transaction ids before it deletes anything — but the reason it
+    // has to is this constraint, so the test stays where it is: it says the same true
+    // thing about the schema whether or not the route is polite about it.
+    // `tests/asset_delete_test.rs` is the route half.
     let (pool, user) = db_with_user("fk_delete_asset_with_transactions").await;
     let pid = seed_portfolio(&pool, user, "FK", "USD").await;
     let asset = seed_asset(&pool, pid, "VTI", "Vanguard").await;
