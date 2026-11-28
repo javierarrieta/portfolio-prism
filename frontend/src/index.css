@@ -740,6 +740,53 @@ button, input, select, textarea {
   color: var(--color-danger);
 }
 
+/* The agent staging panel's proposal view. The summary line and the table carry the stored
+   numbers; amber rather than danger because a warning on a proposal ("these assets carry no
+   currency") is not an error, and the raw payload stays available as a disclosure rather than
+   being the main view. */
+.staging-summary {
+  color: var(--text-secondary);
+  margin: 0 0 12px;
+}
+
+.staging-warnings {
+  color: var(--color-warning);
+  margin: 0 0 16px;
+  padding-left: 20px;
+}
+
+.staging-asset-name {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.staging-assumed {
+  color: var(--color-warning);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.staging-legend {
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+  margin: 8px 0 0;
+}
+
+.staging-unknown {
+  color: var(--color-warning);
+  font-size: 0.8125rem;
+}
+
+.staging-raw {
+  margin-top: 16px;
+}
+
+.staging-raw summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+}
+
 /* Badges */
 .badge {
   display: inline-flex;

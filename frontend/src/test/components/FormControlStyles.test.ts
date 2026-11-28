@@ -300,3 +300,94 @@ describe('no stylesheet sits unimported', () => {
     ).toEqual([]);
   });
 });
+
+describe('every button paints itself', () => {
+  /**
+   * The rule above is "a class list that mentions `btn` must carry a variant". It says nothing
+   * about a button with **no class at all**, and that is how the agent staging panel shipped:
+   * `<button type="button">Review</button>` and an Approve button with a `disabled` prop and no
+   * `className` — invisible text on the user-agent's light button face, on the one screen whose
+   * entire job is getting a human to press a button. A scan that only looks at class lists
+   * cannot see an absent class list.
+   */
+  /**
+   * A button is safe if something paints it: a `btn-*` variant, a class whose own rule sets a
+   * colour or a background (`nav-toggle`, `plan-toggle` and friends — `background: none` counts,
+   * because it means the UA face is not drawn and the dark page shows through), or an inline
+   * colour. Six buttons in the app take one of those routes and are not defects; the two in the
+   * staging panel took none of them.
+   *
+   * "whose own rule" is doing the work, so it is checked literally: the class has to sit in the
+   * *subject* of a rule — the last compound selector, the element the rule paints. Matching the
+   * class anywhere in the selector text credited `.data-table` with `.data-table th { color }`,
+   * which paints a header cell and leaves a `<button className="data-table">` on the UA face.
+   */
+  const painting = [...LOADED_CSS.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+    .map((m) => ({ selectors: m[1], body: m[2] }))
+    .filter((r) => /\b(color|background)\s*:/.test(r.body));
+
+  /** Class names a selector compound carries, e.g. `.btn-secondary:hover` -> ['btn-secondary']. */
+  const classTokens = (compound: string): string[] =>
+    (compound.match(/\.([a-zA-Z][\w-]*)/g) ?? []).map((t) => t.slice(1));
+
+  /** Does a rule paint the element carrying `c` itself, rather than a descendant of it? */
+  const classPaints = (c: string): boolean =>
+    painting.some((r) =>
+      r.selectors.split(',').some((part) => {
+        const compounds = part.trim().split(/[\s>+~]+/).filter(Boolean);
+        const subject = compounds[compounds.length - 1] ?? '';
+        return classTokens(subject).includes(c);
+      }),
+    );
+
+  const paintsItself = (tag: string): boolean => {
+    const m = tag.match(/className=(?:"([^"]*)"|\{[^}]*?"([^"]+)"[^}]*?\})/);
+    const classes = ((m?.[1] ?? m?.[2] ?? '').match(/[a-zA-Z][\w-]*/g) ?? []);
+    if (classes.some((c) => /^btn-[a-z]/.test(c))) return true;
+    if (classes.some((c) => classPaints(c))) return true;
+    return /style=\{\{[^}]*\bcolor\b/.test(tag);
+  };
+
+  const bare = tsxFiles(SRC)
+    .filter((f) => !f.includes('/test/'))
+    .flatMap((f) => {
+      // `=>` would otherwise end the tag match early, since arrow functions live inside
+      // attributes here (`onClick={() => open(h)}`). Neutralise them before scanning.
+      const src = readFileSync(f, 'utf8').replace(/=>/g, 'AR');
+      const original = readFileSync(f, 'utf8');
+      return [...src.matchAll(/<button\b[\s\S]*?>/g)]
+        .map((m) => ({ tag: m[0], line: src.slice(0, m.index).split('\n').length }))
+        .filter((t) => !paintsItself(t.tag))
+        .map(
+          (t) =>
+            `${f.replace(SRC + '/', '')}:${t.line}  ${original.split('\n')[t.line - 1].trim().slice(0, 90)}`,
+        );
+    });
+
+  it('catches the shape that actually shipped', () => {
+    // The defect verbatim: a `<button>` with attributes and no `className` at all. This asserts
+    // the verdict of `paintsItself` — a test that only re-reads its own sample string passes
+    // even when the function it is supposed to be proving is deleted.
+    const sample = '<button type="button" onClick=AR open(h))>Review</button>';
+    const tag = [...sample.matchAll(/<button\b[\s\S]*?>/g)][0][0];
+    expect(paintsItself(tag)).toBe(false);
+
+    // The fix it asks for, and the three legitimate routes that are not defects.
+    expect(paintsItself('<button className="btn btn-secondary">Review</button>')).toBe(true);
+    expect(paintsItself('<button className="nav-toggle" onClick=AR toggle()>x</button>')).toBe(true);
+    expect(paintsItself('<button style={{ color: "#fff" }} onClick=AR go()>x</button>')).toBe(true);
+
+    // And the false positive the subject-of-the-rule check closes: `.data-table` paints its
+    // header cells, not a button carrying the class.
+    expect(classPaints('data-table')).toBe(false);
+    expect(classPaints('btn-secondary')).toBe(true);
+  });
+
+  it('leaves no button without a class that paints it', () => {
+    expect(
+      bare,
+      `A <button> with no className, or one without a btn-* variant, gets the browser's own\n` +
+        `light button face behind inherited near-white text. Give it btn-secondary or btn-primary.\n\n${bare.join('\n')}`,
+    ).toEqual([]);
+  });
+});

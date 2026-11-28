@@ -15,11 +15,21 @@ import { formatDateTime } from '../utils/dates';
  *
  * Two rules the rendering follows, both because the alternative is a lie:
  *
- * **The preview is the server's JSON, rendered as stored.** The backend keeps the preview
- * beside the payload at staging time, so what the agent was shown and what the human reads
- * are the same bytes. Recomposing it here — nicer tables, reformatted numbers, a currency
- * symbol the payload did not carry — would mean the human approved a rendering rather than
- * the proposal, and the diff between the two is exactly what nobody would notice.
+ * **The preview is the server's document, and every field of it stays visible.** The backend
+ * derives the preview from the proposal at staging time (`render_preview`), so the table below
+ * renders stored bytes rather than re-deriving anything. Every stored field is either in a
+ * column or named on screen: a table can drop a field silently in a way a `<pre>` never could,
+ * so the field sets below are checked against the document and anything outside them is printed
+ * by name without clicking anything. Their *values* are one click away under "Show the exact
+ * stored payload", which is the honest limit of what "stays visible" means here.
+ *
+ * The rule here used to be "print the JSON as stored", on the grounds that a prettier rendering
+ * is a document the human did not approve. That was honest and unreadable, and it had already
+ * conceded the point: the preview is a **summary**, not the payload. It caps at 25 assets and
+ * shows price and quantity *ranges* instead of rows, so nobody approving a large batch was ever
+ * reading every row — the warning text says so out loud. A wall of JSON did not make the
+ * approval better informed; it made the extremes harder to find. So: a table for reading, and
+ * the exact bytes one click away under "Show the exact stored payload".
  *
  * **`expired` is a server verdict, not a clock reading.** `Date.now()` in a render is both
  * impure and a second authority: the backend decides liveness against its own clock, and a
@@ -58,6 +68,88 @@ const STATUS_LABEL: Record<string, string> = {
 function fmtTime(iso: string): string {
   return formatDateTime(iso);
 }
+
+/**
+ * The fields `render_preview` writes, plus the three the route adds. Every one of them has a
+ * column or a place in the summary line — a field listed here and rendered nowhere would be
+ * dropped *and* exempt from the notice below, which is worse than an unknown field. Anything
+ * outside these sets is named on screen rather than dropped; that is the whole guarantee the
+ * panel makes about the preview, and a table can break it quietly in a way a `<pre>` could not.
+ */
+const KNOWN_TOP = new Set(['target', 'assets', 'totals', 'warnings', 'status', 'expires_at', 'expired']);
+const KNOWN_ASSET = new Set([
+  'symbol', 'name', 'isin', 'asset_type', 'currency', 'currency_assumed',
+  'transactions', 'money', 'first_date', 'last_date',
+]);
+
+const text = (v: unknown): string | null =>
+  typeof v === 'string' && v !== '' ? v : typeof v === 'number' ? String(v) : null;
+
+/** The `money` sub-object of an asset or of `totals`. Absent or non-object is `{}`, never a
+ * guess: the callers print `—` when it comes back empty. */
+function moneyOf(holder: unknown): Record<string, unknown> {
+  const m = (holder as Record<string, unknown> | null | undefined)?.money;
+  return m && typeof m === 'object' && !Array.isArray(m) ? (m as Record<string, unknown>) : {};
+}
+
+/**
+ * The asset entries the columns can render, and how many entries of `assets` they cannot.
+ * `unreadable` exists because a table renders nothing at all for a shape it does not
+ * understand: an `assets` that is not an array, or an entry that is not an object, would
+ * simply be missing, and a missing row in an approval is the worst kind of missing row.
+ */
+function assetRows(v: unknown): { rows: Record<string, unknown>[]; unreadable: number } {
+  if (v === undefined || v === null) return { rows: [], unreadable: 0 };
+  if (!Array.isArray(v)) return { rows: [], unreadable: 1 };
+  const rows = v.filter(
+    (x) => x !== null && typeof x === 'object' && !Array.isArray(x),
+  ) as Record<string, unknown>[];
+  return { rows, unreadable: v.length - rows.length };
+}
+
+/** `transactions` is a count in the preview the backend writes today and was an array of rows
+ * in an older one. Both are shown; neither is guessed at. */
+function rowCount(a: Record<string, unknown>): string {
+  const t = a.transactions;
+  if (typeof t === 'number') return String(t);
+  if (Array.isArray(t)) return String(t.length);
+  return '—';
+}
+
+function range(money: unknown, lo: string, hi: string): string {
+  const m = (money ?? {}) as Record<string, unknown>;
+  const a = text(m[lo]);
+  const b = text(m[hi]);
+  if (a && b) return a === b ? a : `${a} – ${b}`;
+  return a ?? b ?? '—';
+}
+
+function targetLine(target: unknown): string {
+  if (target && typeof target === 'object') {
+    const t = target as Record<string, unknown>;
+    if (t.kind === 'new') return `New portfolio “${text(t.name) ?? '?'}” in ${text(t.base_currency) ?? '?'}`;
+    if (t.kind === 'existing') return `Existing portfolio #${text(t.portfolio_id) ?? '?'}`;
+  }
+  // An unrecognised target shape is shown as stored rather than summarised into nothing.
+  return `Target as stored: ${JSON.stringify(target ?? null)}`;
+}
+
+function totalsLine(totals: unknown): string {
+  const t = (totals ?? {}) as Record<string, unknown>;
+  const money = moneyOf(t);
+  return [
+    typeof t.assets === 'number' ? `${t.assets} asset${t.assets === 1 ? '' : 's'}` : null,
+    typeof t.transactions === 'number'
+      ? `${t.transactions} transaction${t.transactions === 1 ? '' : 's'}`
+      : null,
+    `price ${range(money, 'price_min', 'price_max')}`,
+    `quantity ${range(money, 'quantity_min', 'quantity_max')}`,
+    `max fee ${text(money.fee_max) ?? '—'}`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
 
 export default function StagedBatchesPanel() {
   // `null` means "not loaded yet", which is a different state from "loaded and empty" and
@@ -170,6 +262,17 @@ export default function StagedBatchesPanel() {
     }
   };
 
+  // Computed here rather than in JSX so the "nothing is hidden" rule is one expression that a
+  // test can point at. One Set, not a list per asset: a field the backend adds arrives on every
+  // asset, and naming it 25 times is noise that buries the one name that matters.
+  const { rows: assets, unreadable: unreadableAssets } = assetRows(preview?.assets);
+  const unknownFields = new Set<string>();
+  if (preview) {
+    for (const k of Object.keys(preview)) if (!KNOWN_TOP.has(k)) unknownFields.add(k);
+    for (const a of assets) for (const k of Object.keys(a)) if (!KNOWN_ASSET.has(k)) unknownFields.add(k);
+  }
+  const anyAssumed = assets.some((a) => a.currency_assumed === true);
+
   return (
     <section className="glass-card" data-testid="staged-batches-panel" style={{ padding: '24px' }}>
       <h2>Agent staging area</h2>
@@ -222,7 +325,7 @@ export default function StagedBatchesPanel() {
                 <td>{b.transaction_count}</td>
                 <td>{fmtTime(b.expires_at)}</td>
                 <td>
-                  <button type="button" onClick={() => open(b.handle)}>
+                  <button type="button" className="btn btn-secondary" onClick={() => open(b.handle)}>
                     Review
                   </button>
                 </td>
@@ -238,12 +341,110 @@ export default function StagedBatchesPanel() {
           {previewError && <p className="error">{previewError}</p>}
           {preview && (
             <>
-              {/* Rendered as stored JSON. See the panel comment: a prettier rendering is a
-                  different document, and the human would be approving the rendering. */}
-              <pre data-testid="staged-preview">{JSON.stringify(preview, null, 2)}</pre>
+              <p className="staging-summary" data-testid="staged-summary">
+                {targetLine(preview.target)} · {totalsLine(preview.totals)}
+              </p>
+
+              {Array.isArray(preview.warnings) && preview.warnings.length > 0 && (
+                <ul className="staging-warnings" data-testid="staged-warnings">
+                  {preview.warnings.map((w, i) => (
+                    <li key={i}>{text(w) ?? JSON.stringify(w)}</li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="data-table-container">
+                <table className="data-table" data-testid="staged-assets">
+                  <thead>
+                    <tr>
+                      <th>Asset</th>
+                      <th>ISIN</th>
+                      <th>Type</th>
+                      <th>Currency</th>
+                      <th>Rows</th>
+                      <th>Price</th>
+                      <th>Quantity</th>
+                      <th>Max fee</th>
+                      <th>First / last</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {assets.map((a, i) => (
+                      <tr key={`${text(a.symbol) ?? 'asset'}-${i}`} data-testid={`staged-asset-${i}`}>
+                        <td>
+                          <div>{text(a.symbol) ?? '—'}</div>
+                          {text(a.name) && <div className="staging-asset-name">{text(a.name)}</div>}
+                        </td>
+                        <td>{text(a.isin) ?? '—'}</td>
+                        <td>{text(a.asset_type) ?? '—'}</td>
+                        <td>
+                          {/* `assumed` replaces the em dash rather than trailing it: the row is not
+                              currency-less, it silently takes the portfolio's base currency, and
+                              "—" next to the truth would be a second, smaller lie. */}
+                          {a.currency_assumed === true ? (
+                            <span
+                              className="staging-assumed"
+                              title="the payload carried no currency; this takes the portfolio's base currency when the batch is applied"
+                            >
+                              assumed
+                            </span>
+                          ) : (
+                            text(a.currency) ?? '—'
+                          )}
+                        </td>
+                        <td>{rowCount(a)}</td>
+                        <td>{range(moneyOf(a), 'price_min', 'price_max')}</td>
+                        <td>{range(moneyOf(a), 'quantity_min', 'quantity_max')}</td>
+                        <td>{text(moneyOf(a).fee_max) ?? '—'}</td>
+                        <td>
+                          {text(a.first_date) ?? '—'} / {text(a.last_date) ?? '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {anyAssumed && (
+                // The cell says `assumed`; this says what that means. A `title` alone is not
+                // reachable by touch or by every screen reader, and this is the sentence the
+                // approval turns on.
+                <p className="staging-legend" data-testid="staging-legend">
+                  <span className="staging-assumed">assumed</span> — the payload carried no
+                  currency for that asset; it takes the portfolio&apos;s base currency when the
+                  batch is applied.
+                </p>
+              )}
+
+              {(unknownFields.size > 0 || unreadableAssets > 0) && (
+                <p className="staging-unknown" data-testid="staged-unknown">
+                  {unknownFields.size > 0 && (
+                    <>Stored fields this panel does not render: {[...unknownFields].join(', ')}.</>
+                  )}
+                  {unreadableAssets > 0 && (
+                    <>
+                      {unknownFields.size > 0 && ' '}
+                      {unreadableAssets}{' '}
+                      {unreadableAssets === 1
+                        ? 'asset entry is stored'
+                        : 'asset entries are stored'}{' '}
+                      in a shape this table cannot read.
+                    </>
+                  )}
+                  {' '}Open "Show the exact stored payload" below to read every one of them exactly
+                  as stored.
+                </p>
+              )}
+
+              <details className="staging-raw">
+                <summary>Show the exact stored payload</summary>
+                <pre data-testid="staged-preview">{JSON.stringify(preview, null, 2)}</pre>
+              </details>
               {preview.status === 'staged' && !preview.expired && (
                 <button
                   type="button"
+                  className="btn btn-primary"
+                  style={{ marginTop: '16px' }}
                   disabled={busy}
                   onClick={() => approve(selected)}
                   data-testid="staged-approve"
