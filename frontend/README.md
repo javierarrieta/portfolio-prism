@@ -27,7 +27,7 @@ Every launch goes to the network.
 | File | Role |
 |---|---|
 | `public/manifest.webmanifest` | The whole feature. `id: "/"` pins the app's identity so a future path change moves the existing install instead of adding a second icon. |
-| `public/icons/icon-{192,512}.png` | Rendered from `public/logo.svg`, transparent background, committed so the Docker build needs no rasteriser. |
+| `public/icons/icon-{192,512}.png` | Rendered from `public/logo.svg`, transparent background, committed so the Docker build needs no rasteriser. Both declare `purpose: "any"` and nothing else, so an adaptive-icon launcher masks them against `background_color` and clips the triangle's points; padding a second `maskable` copy would shrink the mark on every launcher that does not mask, which is the worse of the two. |
 | `index.html` | `<link rel="manifest">` and a `theme-color` matching `--bg-dark`. |
 | `nginx.conf` | `location = /manifest.webmanifest` sets `application/manifest+json`. |
 
@@ -42,10 +42,13 @@ no other engine was measured. It is written as a scoped `location =` rather than
 `types { … }` block because `types` *replaces* the inherited map and would serve every other
 asset as `text/plain`.
 
-Nothing checks that nginx line automatically. `src/test/utils/PwaManifest.test.ts` checks the
-manifest and the link — including that each committed PNG really is the size the manifest
-declares — because every way a manifest fails is silent: no console error, no failed request,
-just an install prompt that never appears.
+`src/test/utils/PwaManifest.test.ts` checks the manifest, the link, and that nginx line —
+including that each committed PNG really is the size the manifest declares — because every way
+a manifest fails is silent: no console error, no failed request, just an install prompt that
+never appears. What it checks about nginx is the **configuration**, not a live response: it
+asserts the block is in `nginx.conf`, the way CI greps that file for the `/auth` proxy. Delete
+the block and the suite goes red; it does not, and cannot, re-measure the Content-Type a running
+nginx actually sends.
 
 ### Regenerating the icons
 
@@ -56,6 +59,11 @@ npm run icons:pwa                      # or: nix-shell -p librsvg --run 'npm run
 `scripts/make-pwa-icons.mjs` renders `public/logo.svg` with `rsvg-convert` at the sizes the
 manifest names. Commit the output; the sizes must stay in step with the manifest, and the test
 above fails if they drift.
+
+It refuses to render anything it cannot do safely. `rsvg-convert -w -h` stretches to exactly the
+box it is given, so a non-square `viewBox` in `logo.svg` would come out squashed — and still
+match the `sizes` the manifest names, which is the only thing the test can check. The script
+therefore reads the `viewBox` and stops if it is not square.
 
 ### Checking it
 

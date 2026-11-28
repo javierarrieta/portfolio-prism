@@ -20,7 +20,7 @@
 // `background_color` in the manifest is what paints behind it on the ones that do.
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const FRONTEND = resolve(import.meta.dirname, '..');
@@ -42,9 +42,28 @@ function findRasterizer() {
   }
 }
 
+// Source checks run before `findRasterizer()`, so a bad `logo.svg` says so whether or not
+// librsvg happens to be on PATH right now.
+if (!existsSync(SVG)) throw new Error(`no such source: ${SVG}`);
+
+// librsvg scales by viewBox, so one source file serves every size -- and it stretches to
+// exactly `-w` x `-h` unless told to keep the aspect ratio. A non-square viewBox would
+// therefore ship squashed icons that still match the `sizes` the manifest names, which is
+// the one thing PwaManifest.test.ts checks, so the test could not catch it. Check the source
+// instead: `viewBox="min-x min-y width height"`.
+const viewBox = readFileSync(SVG, 'utf8').match(/viewBox="([^"]+)"/);
+if (!viewBox) throw new Error(`${SVG} has no viewBox to scale by`);
+const [vbWidth, vbHeight] = viewBox[1].trim().split(/\s+/).slice(2).map(Number);
+if (!Number.isFinite(vbWidth) || !Number.isFinite(vbHeight)) {
+  throw new Error(`${SVG} has an unparseable viewBox: "${viewBox[1]}"`);
+}
+if (vbWidth !== vbHeight) {
+  throw new Error(
+    `${SVG} viewBox is ${vbWidth}x${vbHeight}; rsvg-convert -w -h would squash it into a square icon`,
+  );
+}
+
 const rsvg = findRasterizer();
-// librsvg scales by viewBox, so one source file serves every size.
-readFileSync(SVG, 'utf8');
 mkdirSync(OUT_DIR, { recursive: true });
 
 for (const size of SIZES) {
