@@ -10,7 +10,9 @@
 //!   nobody can recover;
 //! - duplicate matching is `Decimal` equality against stored rows, so `1.5` and `1.50` are
 //!   one row and not two — and it is **counted**, so N identical fills in one statement all
-//!   import while re-staging the same statement still adds nothing (#83);
+//!   import while re-staging the same statement still adds nothing (#83). Counting cannot
+//!   absorb a second `SPLIT` for one asset on one day, because the schema allows exactly
+//!   one, so that document is refused as a document rather than counted;
 //! - a handle or a target portfolio belonging to someone else is refused, and refused
 //!   without side effects.
 
@@ -444,6 +446,46 @@ async fn a_split_is_matched_on_the_fee_that_was_stored_not_the_fee_that_was_sent
         .await
         .unwrap();
     assert_eq!(out.skipped_duplicates, 1, "and the re-staged split is recognised as the same row");
+}
+
+#[tokio::test]
+async fn a_stored_batch_of_two_splits_for_one_day_is_refused_as_a_document_not_a_write() {
+    // The shape count-based dedup carried all the way to the write: two identical `SPLIT`
+    // rows for one asset on one day. The second insert violates `uq_split_asset_date`, the
+    // refusal rolls the flip back, and the batch stays `approved` — so every retry fails the
+    // same way and a human is left with an approval that can never be honoured. `validate`
+    // refuses that document at staging now; this is the batch that was staged before it did.
+    let (pool, user) = db_with_user("apply_split_pair").await;
+    let portfolio = owned_portfolio(&pool, user).await;
+    let split = || tx("SPLIT", "2024-06-01", "2", "1.00", "0.00");
+    let handle = stage_and_approve(
+        &pool,
+        user,
+        &Proposal {
+            target: Target::Existing { portfolio_id: portfolio },
+            assets: vec![asset("VWCE", vec![split()])],
+        },
+    )
+    .await;
+
+    let two = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("VWCE", vec![split(), split()])],
+    };
+    sqlx::query("UPDATE agent_staged_batch SET payload = $2 WHERE handle = $1")
+        .bind(&handle)
+        .bind(serde_json::to_value(&two).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let err = staging::apply(&pool, user, &handle).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        "out_of_range",
+        "the document is named, rather than a raw index violation arriving as write_refused"
+    );
+    assert_eq!(counts(&pool).await.2, 0, "and nothing was written");
 }
 
 // --- the target portfolio ----------------------------------------------------------

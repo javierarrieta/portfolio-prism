@@ -160,6 +160,61 @@ fn the_sign_rules_are_stated_and_not_inferred() {
 }
 
 #[test]
+fn an_asset_carries_one_split_per_day_and_staging_is_where_that_is_said() {
+    // `uq_split_asset_date` keeps one SPLIT per asset per day. A batch that violates it
+    // cannot apply: the second write is refused, the flip rolls back with it, and the batch
+    // stays `approved` and fails the same way on every retry until it expires — a human
+    // approved something no retry can deliver. So staging refuses it. Five ways to get there.
+    let split = |day: &str, ratio: &str| tx("SPLIT", day, ratio, "1.00", "0.00");
+
+    // Two identical rows in one entry: the shape count-based dedup would otherwise carry
+    // all the way to the write (#83).
+    let err = staging::validate(&proposal(vec![asset(
+        "VWCE",
+        vec![split("2024-06-01", "2"), split("2024-06-01", "2")],
+    )]))
+    .unwrap_err();
+    assert_eq!(err.code(), "out_of_range");
+    assert_eq!(err.field(), Some("assets[0].transactions[1].type"));
+
+    // A different ratio is a different duplicate key and the same index violation.
+    assert_eq!(
+        staging::validate(&proposal(vec![asset(
+            "VWCE",
+            vec![split("2024-06-01", "2"), split("2024-06-01", "3")],
+        )]))
+        .unwrap_err()
+        .code(),
+        "out_of_range"
+    );
+
+    // Two entries naming one asset, one split each. `resolve_asset` matches on the
+    // upper-cased symbol, so `vwce` is the same asset and the same day.
+    assert_eq!(
+        staging::validate(&proposal(vec![
+            asset("VWCE", vec![split("2024-06-01", "2")]),
+            asset("vwce", vec![split("2024-06-01", "2")]),
+        ]))
+        .unwrap_err()
+        .code(),
+        "out_of_range"
+    );
+
+    // What stays legal, so the rule is a cardinality rule and not a ban: one split a day
+    // across two days, and a split beside a trade on the same day.
+    assert!(staging::validate(&proposal(vec![asset(
+        "VWCE",
+        vec![split("2024-06-01", "2"), split("2024-09-15", "3")],
+    )]))
+    .is_ok());
+    assert!(staging::validate(&proposal(vec![asset(
+        "VWCE",
+        vec![split("2024-06-01", "2"), tx("BUY", "2024-06-01", "1", "9.90", "0.50")],
+    )]))
+    .is_ok());
+}
+
+#[test]
 fn an_asset_with_nothing_to_import_is_named_not_skipped() {
     let p = proposal(vec![
         asset("A", vec![tx("BUY", "2024-01-01", "1", "1", "0")]),
@@ -334,6 +389,30 @@ async fn a_batch_that_could_never_apply_is_refused_before_a_human_sees_it() {
     assert!(
         err.message().contains("assets[0].isin"),
         "the message must name the field: {}",
+        err.message()
+    );
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_staged_batch")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a refused proposal leaves no row behind");
+}
+
+#[tokio::test]
+async fn a_batch_of_two_splits_for_one_asset_and_day_hands_out_no_handle() {
+    // The end-to-end half of the rule above: no handle, so no approval is ever invited for a
+    // batch the database will not accept.
+    let (pool, user) = db_with_user("stage_two_splits").await;
+    let split = || tx("SPLIT", "2024-06-01", "2", "1.00", "0.00");
+    let p = proposal(vec![asset("VWCE", vec![split(), split()])]);
+
+    let err = staging::stage(&pool, user, &p, 60).await.unwrap_err();
+    assert_eq!(err.code(), "out_of_range");
+    assert_eq!(err.field(), Some("assets[0].transactions[1].type"));
+    assert!(
+        err.message().contains("2024-06-01"),
+        "the message must name the colliding day, not just the offending row: {}",
         err.message()
     );
 

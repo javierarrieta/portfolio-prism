@@ -271,6 +271,16 @@ pub fn validate(proposal: &Proposal) -> Result<(), ValidationError> {
         });
     }
 
+    // One SPLIT per asset per day is a database rule — `uq_split_asset_date`, added by
+    // `0001_init.sql` and re-keyed by `0005_split_index_case_insensitive.sql` — and staging
+    // has to state it too. A batch that violates it cannot apply: the second write is
+    // refused by the index, the flip rolls back with it, and the batch stays `approved` and
+    // fails the same way on every retry until it expires. Keyed on the upper-cased symbol
+    // because that is what `resolve_asset` matches on, so two entries naming one asset cannot
+    // each carry a split for the same day either.
+    let mut split_days: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+
     let mut total_tx = 0usize;
     for (ai, asset) in proposal.assets.iter().enumerate() {
         if asset.transactions.is_empty() {
@@ -426,6 +436,20 @@ pub fn validate(proposal: &Proposal) -> Result<(), ValidationError> {
                     field: format!("{base}.price"),
                     rule: "a SPLIT needs a price greater than zero",
                     given: tx.price.clone(),
+                });
+            }
+            // Checked at staging rather than at apply for the reason on `split_days`: an
+            // unappliable batch is worse than a refused one. Reuses `out_of_range` rather
+            // than minting a code, same as `text_field` does. `given` carries the symbol and
+            // the day because the field path alone cannot say which earlier row this one
+            // collided with.
+            if tx.r#type == TxType::Split
+                && !split_days.insert((asset.symbol.to_uppercase(), tx.date.clone()))
+            {
+                return Err(ValidationError::OutOfRange {
+                    field: format!("{base}.type"),
+                    rule: "an asset carries one SPLIT per day; the database enforces it with uq_split_asset_date, so a second split for the same symbol and day can never be written",
+                    given: format!("SPLIT for {} on {}", asset.symbol, tx.date),
                 });
             }
         }
@@ -972,8 +996,14 @@ pub struct Applied {
 /// contain fills identical across all five fields (Degiro splits one order into several
 /// fills on one day at one price, and per-fill fees can round to the same amount), and a
 /// set would make the second identical fill unimportable forever (#83). Counting keeps the
-/// double-import guard — re-staging the same statement still writes nothing — while letting
-/// every row of a statement land exactly once.
+/// double-import guard — re-staging the same statement still writes nothing — but it is a
+/// **budget per key**, not an identity test: it cannot tell a re-staged statement from a
+/// second statement that happens to carry the same five fields. Two orders, each split into
+/// fills on one day at one price with per-fill fees rounding alike, share a key, so 5 fills
+/// staged against 3 stored add 2 and report 3 skipped when those 3 were not in fact already
+/// there. That is strictly better than the set, which dropped all 5, and it is the ceiling of
+/// content-keyed dedup: the way past it is an external fill id on the row, not a cleverer
+/// map (`docs/roadmap/external-fill-id.md`).
 ///
 /// The `fee` stored for a `SPLIT` is always zero — `services::transactions::insert`
 /// discards it, because a split is a ratio and a per-share fee is meaningless. The key is
@@ -1152,12 +1182,21 @@ pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied,
         let asset_id = resolve_asset(&mut tx, portfolio_id, &base_currency, pa).await?;
         asset_ids.push(asset_id);
 
-        // How many rows the database already holds per key — the coverage budget, read
-        // once per asset before this batch writes anything. Each staged row consumes one
-        // unit of coverage for its key if any is left, and is written only when none is
-        // left; a row this batch writes adds no coverage of its own. A key staged N times
-        // against M stored rows therefore writes `max(0, N - M)`: N identical fills all
-        // land, and re-staging the same statement still adds nothing (#83).
+        // How many rows the database already holds per key — the coverage budget. Read once
+        // per *proposal-asset entry*, not once per asset: `validate` does not refuse two
+        // entries naming the same symbol, and this read is inside the transaction, so a
+        // second entry naming an asset the first one wrote is covered by those writes.
+        // Each staged row consumes one unit of coverage for its key if any is left, and is
+        // written only when none is left; a row this batch writes adds no coverage of its
+        // own within its own entry. A key staged N times against M stored rows therefore
+        // writes `max(0, N - M)`: N identical fills all land, and re-staging the same
+        // statement still adds nothing (#83).
+        //
+        // The budget is per batch and nothing backs it across batches. Two applies of
+        // *different* handles for one asset each read their budget before either writes, so
+        // both write everything: `FOR UPDATE` above locks the batch row, not the asset, and
+        // `transactions` carries no constraint that would notice. The set rule this replaced
+        // had the same hole, and closing it needs a fill id rather than a different map.
         let mut covered = existing_key_counts(&mut tx, asset_id).await?;
 
         for pt in &pa.transactions {
@@ -1165,13 +1204,13 @@ pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied,
                 eprintln!("ERROR: staged apply: a staged money string will not parse");
                 ApplyError::Database
             })?;
-            if let Some(remaining) = covered.get_mut(&key) {
-                if *remaining > 0 {
-                    // A stored row already covers this one.
-                    *remaining -= 1;
-                    skipped += 1;
-                    continue;
-                }
+            if let Some(remaining) = covered.get_mut(&key)
+                && *remaining > 0
+            {
+                // A stored row already covers this one.
+                *remaining -= 1;
+                skipped += 1;
+                continue;
             }
 
             let create = TransactionCreate {
