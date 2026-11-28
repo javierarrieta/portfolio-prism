@@ -733,8 +733,19 @@ transactions has nothing to import and its presence is a mistake worth naming. `
 JSON number is rejected here exactly as it is at `/api` after Workstream 0.
 
 - **New versus merge.** `target.new` creates the portfolio. `target.existing` merges, and
-  there exact-duplicate rows are listed in the preview and skipped on apply. This is **new
-  behaviour, not precedent**: the browser importer's dedupe (`CsvImportModal.tsx:163-168`) is
+  there duplicate rows are listed in the preview and skipped on apply **by count**: the
+  stored rows give each key a budget of `M`, and a batch staging `N` rows of that key writes
+  `max(0, N - M)`. Set membership was the first rule and it was wrong — Degiro splits one
+  order into several fills on one day at one price, with per-fill fees that round to the same
+  amount, and a set made the second identical fill unimportable through this path forever
+  (#83). Counting is a budget per key, not an identity test: it cannot tell a re-staged
+  statement from a second statement carrying the same five fields, so 5 staged against 3
+  stored adds 2 and reports 3 skipped. The way past that ceiling is an external fill id on
+  the row (`docs/roadmap/external-fill-id.md`), which is out of scope here. One cardinality
+  rule is refused at staging rather than counted: a batch carrying two `SPLIT` rows for one
+  symbol on one day, because `uq_split_asset_date` allows one split per asset per day and a
+  batch that violates it cannot apply at all. This is **new behaviour, not precedent**: the
+  browser importer's dedupe (`CsvImportModal.tsx:163-168`) is
   in-memory within one run, never compares against stored rows, and keys on `fee` too.
   Matching against the database is the capability `backup::restore` deliberately refused
   (`restore.rs:22-24`: "which transaction is a duplicate?" has no clean answer, and a wrong

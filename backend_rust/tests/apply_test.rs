@@ -9,7 +9,10 @@
 //!   claim on a batch is not a burn of it, and a batch consumed by a failed apply is a batch
 //!   nobody can recover;
 //! - duplicate matching is `Decimal` equality against stored rows, so `1.5` and `1.50` are
-//!   one row and not two;
+//!   one row and not two — and it is **counted**, so N identical fills in one statement all
+//!   import while re-staging the same statement still adds nothing (#83). Counting cannot
+//!   absorb a second `SPLIT` for one asset on one day, because the schema allows exactly
+//!   one, so that document is refused as a document rather than counted;
 //! - a handle or a target portfolio belonging to someone else is refused, and refused
 //!   without side effects.
 
@@ -288,6 +291,78 @@ async fn a_duplicate_is_matched_on_value_and_reported_not_silent() {
 }
 
 #[tokio::test]
+async fn identical_fills_in_one_statement_all_import() {
+    // #83: Degiro splits one order into multiple fills on the same day, at the same price,
+    // with per-fill fees that round to the same amount. Set-membership dedup skipped the
+    // second fill and then skipped it again in every later batch — the row existed in the
+    // statement but was unimportable through the MCP path forever, while the UI (no dedup
+    // at all) could add it trivially.
+    let (pool, user) = db_with_user("apply_identical_fills").await;
+    let portfolio = owned_portfolio(&pool, user).await;
+    let fill = || tx("SELL", "2024-07-24", "1", "145.04", "0.36");
+    let statement = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("IWDA", vec![fill(), fill()])],
+    };
+
+    let out = staging::apply(&pool, user, &stage_and_approve(&pool, user, &statement).await)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 2, "both identical fills land");
+    assert_eq!(out.skipped_duplicates, 0);
+    assert_eq!(counts(&pool).await.2, 2);
+
+    // Re-staging the same statement adds nothing — the double-import guard survives.
+    let out = staging::apply(&pool, user, &stage_and_approve(&pool, user, &statement).await)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 0);
+    assert_eq!(out.skipped_duplicates, 2, "both rows are reported as already there");
+    assert_eq!(counts(&pool).await.2, 2);
+}
+
+#[tokio::test]
+async fn a_partially_stored_statement_imports_only_the_missing_fills() {
+    // The counting rule per key: a batch staging N rows writes max(0, N - stored).
+    // Three identical fills stored, a later statement carries four: exactly one lands.
+    let (pool, user) = db_with_user("apply_partial_counts").await;
+    let portfolio = owned_portfolio(&pool, user).await;
+    let fill = || tx("BUY", "2024-03-01", "1.5", "82.34", "0.00");
+    let three = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("IWDA", vec![fill(), fill(), fill()])],
+    };
+    staging::apply(&pool, user, &stage_and_approve(&pool, user, &three).await)
+        .await
+        .unwrap();
+    assert_eq!(counts(&pool).await.2, 3);
+
+    let four = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("IWDA", vec![fill(), fill(), fill(), fill()])],
+    };
+    let out = staging::apply(&pool, user, &stage_and_approve(&pool, user, &four).await)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 1, "4 staged - 3 stored = 1 written");
+    assert_eq!(out.skipped_duplicates, 3);
+    assert_eq!(counts(&pool).await.2, 4);
+
+    // And a statement with FEWER rows than stored writes nothing — the guard does not
+    // depend on the batch being the larger side.
+    let one = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("IWDA", vec![fill()])],
+    };
+    let out = staging::apply(&pool, user, &stage_and_approve(&pool, user, &one).await)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 0);
+    assert_eq!(out.skipped_duplicates, 1);
+    assert_eq!(counts(&pool).await.2, 4);
+}
+
+#[tokio::test]
 async fn duplicate_matching_is_decimal_equality_not_string_equality() {
     // `1.50` and `1.5` are the same cost basis. A string comparison would import both and
     // quietly double a tax lot, which is the specific corruption `backup::restore` refused
@@ -371,6 +446,46 @@ async fn a_split_is_matched_on_the_fee_that_was_stored_not_the_fee_that_was_sent
         .await
         .unwrap();
     assert_eq!(out.skipped_duplicates, 1, "and the re-staged split is recognised as the same row");
+}
+
+#[tokio::test]
+async fn a_stored_batch_of_two_splits_for_one_day_is_refused_as_a_document_not_a_write() {
+    // The shape count-based dedup carried all the way to the write: two identical `SPLIT`
+    // rows for one asset on one day. The second insert violates `uq_split_asset_date`, the
+    // refusal rolls the flip back, and the batch stays `approved` — so every retry fails the
+    // same way and a human is left with an approval that can never be honoured. `validate`
+    // refuses that document at staging now; this is the batch that was staged before it did.
+    let (pool, user) = db_with_user("apply_split_pair").await;
+    let portfolio = owned_portfolio(&pool, user).await;
+    let split = || tx("SPLIT", "2024-06-01", "2", "1.00", "0.00");
+    let handle = stage_and_approve(
+        &pool,
+        user,
+        &Proposal {
+            target: Target::Existing { portfolio_id: portfolio },
+            assets: vec![asset("VWCE", vec![split()])],
+        },
+    )
+    .await;
+
+    let two = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("VWCE", vec![split(), split()])],
+    };
+    sqlx::query("UPDATE agent_staged_batch SET payload = $2 WHERE handle = $1")
+        .bind(&handle)
+        .bind(serde_json::to_value(&two).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let err = staging::apply(&pool, user, &handle).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        "out_of_range",
+        "the document is named, rather than a raw index violation arriving as write_refused"
+    );
+    assert_eq!(counts(&pool).await.2, 0, "and nothing was written");
 }
 
 // --- the target portfolio ----------------------------------------------------------

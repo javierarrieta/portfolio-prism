@@ -271,6 +271,16 @@ pub fn validate(proposal: &Proposal) -> Result<(), ValidationError> {
         });
     }
 
+    // One SPLIT per asset per day is a database rule — `uq_split_asset_date`, added by
+    // `0001_init.sql` and re-keyed by `0005_split_index_case_insensitive.sql` — and staging
+    // has to state it too. A batch that violates it cannot apply: the second write is
+    // refused by the index, the flip rolls back with it, and the batch stays `approved` and
+    // fails the same way on every retry until it expires. Keyed on the upper-cased symbol
+    // because that is what `resolve_asset` matches on, so two entries naming one asset cannot
+    // each carry a split for the same day either.
+    let mut split_days: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+
     let mut total_tx = 0usize;
     for (ai, asset) in proposal.assets.iter().enumerate() {
         if asset.transactions.is_empty() {
@@ -426,6 +436,20 @@ pub fn validate(proposal: &Proposal) -> Result<(), ValidationError> {
                     field: format!("{base}.price"),
                     rule: "a SPLIT needs a price greater than zero",
                     given: tx.price.clone(),
+                });
+            }
+            // Checked at staging rather than at apply for the reason on `split_days`: an
+            // unappliable batch is worse than a refused one. Reuses `out_of_range` rather
+            // than minting a code, same as `text_field` does. `given` carries the symbol and
+            // the day because the field path alone cannot say which earlier row this one
+            // collided with.
+            if tx.r#type == TxType::Split
+                && !split_days.insert((asset.symbol.to_uppercase(), tx.date.clone()))
+            {
+                return Err(ValidationError::OutOfRange {
+                    field: format!("{base}.type"),
+                    rule: "an asset carries one SPLIT per day; the database enforces it with uq_split_asset_date, so a second split for the same symbol and day can never be written",
+                    given: format!("SPLIT for {} on {}", asset.symbol, tx.date),
                 });
             }
         }
@@ -950,7 +974,8 @@ pub struct Applied {
     pub portfolio_id: i64,
     pub asset_ids: Vec<i64>,
     pub transaction_count: i64,
-    /// Rows the proposal contained that were already in the database, and so were skipped.
+    /// Rows the proposal contained beyond what the stored rows already cover, and so were
+    /// skipped — see [`apply`] for the counting rule.
     ///
     /// Reported rather than silent. An agent that staged 40 rows and gets back 37 has to be
     /// told three were skipped, or it will conclude the import lost rows — and "the import
@@ -964,6 +989,21 @@ pub struct Applied {
 /// string comparison would import both. `fee` is included, which is *stricter* than the
 /// browser importer (whose in-memory key also includes `fee`, but which never compares
 /// against stored rows at all).
+///
+/// The key is matched by **count**, not set membership: a batch that stages N rows with one
+/// key writes `max(0, N - stored)` of them, where `stored` is how many rows the database
+/// already holds under that key. Set membership would be wrong here — real broker statements
+/// contain fills identical across all five fields (Degiro splits one order into several
+/// fills on one day at one price, and per-fill fees can round to the same amount), and a
+/// set would make the second identical fill unimportable forever (#83). Counting keeps the
+/// double-import guard — re-staging the same statement still writes nothing — but it is a
+/// **budget per key**, not an identity test: it cannot tell a re-staged statement from a
+/// second statement that happens to carry the same five fields. Two orders, each split into
+/// fills on one day at one price with per-fill fees rounding alike, share a key, so 5 fills
+/// staged against 3 stored add 2 and report 3 skipped when those 3 were not in fact already
+/// there. That is strictly better than the set, which dropped all 5, and it is the ceiling of
+/// content-keyed dedup: the way past it is an external fill id on the row, not a cleverer
+/// map (`docs/roadmap/external-fill-id.md`).
 ///
 /// The `fee` stored for a `SPLIT` is always zero — `services::transactions::insert`
 /// discards it, because a split is a ratio and a per-share fee is meaningless. The key is
@@ -1142,17 +1182,33 @@ pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied,
         let asset_id = resolve_asset(&mut tx, portfolio_id, &base_currency, pa).await?;
         asset_ids.push(asset_id);
 
-        // Seeded from the database, then extended with whatever this batch writes, so a row
-        // duplicated *within* the proposal is skipped by the same rule as one already
-        // stored. Both are "this row is already there" from the importer's point of view.
-        let mut seen = existing_keys(&mut tx, asset_id).await?;
+        // How many rows the database already holds per key — the coverage budget. Read once
+        // per *proposal-asset entry*, not once per asset: `validate` does not refuse two
+        // entries naming the same symbol, and this read is inside the transaction, so a
+        // second entry naming an asset the first one wrote is covered by those writes.
+        // Each staged row consumes one unit of coverage for its key if any is left, and is
+        // written only when none is left; a row this batch writes adds no coverage of its
+        // own within its own entry. A key staged N times against M stored rows therefore
+        // writes `max(0, N - M)`: N identical fills all land, and re-staging the same
+        // statement still adds nothing (#83).
+        //
+        // The budget is per batch and nothing backs it across batches. Two applies of
+        // *different* handles for one asset each read their budget before either writes, so
+        // both write everything: `FOR UPDATE` above locks the batch row, not the asset, and
+        // `transactions` carries no constraint that would notice. The set rule this replaced
+        // had the same hole, and closing it needs a fill id rather than a different map.
+        let mut covered = existing_key_counts(&mut tx, asset_id).await?;
 
         for pt in &pa.transactions {
             let key = dup_key(&pt.date, pt.r#type, &pt.quantity, &pt.price, &pt.fee).ok_or_else(|| {
                 eprintln!("ERROR: staged apply: a staged money string will not parse");
                 ApplyError::Database
             })?;
-            if seen.contains(&key) {
+            if let Some(remaining) = covered.get_mut(&key)
+                && *remaining > 0
+            {
+                // A stored row already covers this one.
+                *remaining -= 1;
                 skipped += 1;
                 continue;
             }
@@ -1174,7 +1230,6 @@ pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied,
                     // only has to stop, not undo.
                     ApplyError::Refused(e)
                 })?;
-            seen.insert(key);
             written += 1;
         }
     }
@@ -1351,8 +1406,17 @@ async fn resolve_asset(
     Ok(asset.id)
 }
 
-/// The rows already stored for one asset, as duplicate keys.
-async fn existing_keys(tx: &mut sqlx::PgConnection, asset_id: i64) -> Result<std::collections::HashSet<DupKey>, ApplyError> {
+/// The rows already stored for one asset, as duplicate keys with their counts.
+///
+/// A `HashMap`, not a `HashSet`, because a broker statement can legitimately contain two
+/// fills identical across all five key fields — order splitting at Degiro produces exactly
+/// that — and set membership would make the second fill unimportable through this path
+/// forever (#83). The apply loop writes a staged row only when its running count for the
+/// key exceeds the stored count.
+async fn existing_key_counts(
+    tx: &mut sqlx::PgConnection,
+    asset_id: i64,
+) -> Result<std::collections::HashMap<DupKey, i64>, ApplyError> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT date::text, upper(btrim(type)), quantity, price, fee
            FROM transactions WHERE asset_id = $1",
@@ -1362,7 +1426,7 @@ async fn existing_keys(tx: &mut sqlx::PgConnection, asset_id: i64) -> Result<std
     .await
     .map_err(|e| { eprintln!("ERROR: staged apply: {e}"); ApplyError::Database })?;
 
-    let mut out = std::collections::HashSet::new();
+    let mut out = std::collections::HashMap::new();
     for (date, ty, quantity, price, fee) in rows {
         // A stored row this code cannot parse is skipped rather than fatal: it predates the
         // closure, and refusing to import anything into an asset that holds one legacy row
@@ -1371,13 +1435,14 @@ async fn existing_keys(tx: &mut sqlx::PgConnection, asset_id: i64) -> Result<std
         let prc = Decimal::from_str_exact(&price).ok();
         let fee = Decimal::from_str_exact(&fee).ok();
         if let (Some(q), Some(p), Some(f)) = (qty, prc, fee) {
-            out.insert(DupKey {
+            *out.entry(DupKey {
                 date: date.chars().take(10).collect(),
                 tx_type: ty,
                 quantity: q,
                 price: p,
                 fee: f,
-            });
+            })
+            .or_insert(0) += 1;
         }
     }
     Ok(out)
