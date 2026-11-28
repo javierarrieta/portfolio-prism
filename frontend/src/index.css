@@ -755,10 +755,21 @@ button, input, select, textarea {
   padding-left: 20px;
 }
 
+.staging-asset-name {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
 .staging-assumed {
   color: var(--color-warning);
   font-size: 0.75rem;
   font-weight: 600;
+}
+
+.staging-legend {
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+  margin: 8px 0 0;
 }
 
 .staging-unknown {

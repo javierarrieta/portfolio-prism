@@ -316,15 +316,35 @@ describe('every button paints itself', () => {
    * because it means the UA face is not drawn and the dark page shows through), or an inline
    * colour. Six buttons in the app take one of those routes and are not defects; the two in the
    * staging panel took none of them.
+   *
+   * "whose own rule" is doing the work, so it is checked literally: the class has to sit in the
+   * *subject* of a rule — the last compound selector, the element the rule paints. Matching the
+   * class anywhere in the selector text credited `.data-table` with `.data-table th { color }`,
+   * which paints a header cell and leaves a `<button className="data-table">` on the UA face.
    */
+  const painting = [...LOADED_CSS.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+    .map((m) => ({ selectors: m[1], body: m[2] }))
+    .filter((r) => /\b(color|background)\s*:/.test(r.body));
+
+  /** Class names a selector compound carries, e.g. `.btn-secondary:hover` -> ['btn-secondary']. */
+  const classTokens = (compound: string): string[] =>
+    (compound.match(/\.([a-zA-Z][\w-]*)/g) ?? []).map((t) => t.slice(1));
+
+  /** Does a rule paint the element carrying `c` itself, rather than a descendant of it? */
+  const classPaints = (c: string): boolean =>
+    painting.some((r) =>
+      r.selectors.split(',').some((part) => {
+        const compounds = part.trim().split(/[\s>+~]+/).filter(Boolean);
+        const subject = compounds[compounds.length - 1] ?? '';
+        return classTokens(subject).includes(c);
+      }),
+    );
+
   const paintsItself = (tag: string): boolean => {
     const m = tag.match(/className=(?:"([^"]*)"|\{[^}]*?"([^"]+)"[^}]*?\})/);
     const classes = ((m?.[1] ?? m?.[2] ?? '').match(/[a-zA-Z][\w-]*/g) ?? []);
     if (classes.some((c) => /^btn-[a-z]/.test(c))) return true;
-    if (classes.some((c) => {
-      const rules = [...LOADED_CSS.matchAll(new RegExp(`\\.${c}\\b[^{]*\\{([^}]*)\\}`, 'g'))];
-      return rules.some((r) => /\b(color|background)\s*:/.test(r[1]));
-    })) return true;
+    if (classes.some((c) => classPaints(c))) return true;
     return /style=\{\{[^}]*\bcolor\b/.test(tag);
   };
 
@@ -345,9 +365,22 @@ describe('every button paints itself', () => {
     });
 
   it('catches the shape that actually shipped', () => {
+    // The defect verbatim: a `<button>` with attributes and no `className` at all. This asserts
+    // the verdict of `paintsItself` — a test that only re-reads its own sample string passes
+    // even when the function it is supposed to be proving is deleted.
     const sample = '<button type="button" onClick=AR open(h))>Review</button>';
     const tag = [...sample.matchAll(/<button\b[\s\S]*?>/g)][0][0];
-    expect(/className=/.test(tag)).toBe(false);
+    expect(paintsItself(tag)).toBe(false);
+
+    // The fix it asks for, and the three legitimate routes that are not defects.
+    expect(paintsItself('<button className="btn btn-secondary">Review</button>')).toBe(true);
+    expect(paintsItself('<button className="nav-toggle" onClick=AR toggle()>x</button>')).toBe(true);
+    expect(paintsItself('<button style={{ color: "#fff" }} onClick=AR go()>x</button>')).toBe(true);
+
+    // And the false positive the subject-of-the-rule check closes: `.data-table` paints its
+    // header cells, not a button carrying the class.
+    expect(classPaints('data-table')).toBe(false);
+    expect(classPaints('btn-secondary')).toBe(true);
   });
 
   it('leaves no button without a class that paints it', () => {

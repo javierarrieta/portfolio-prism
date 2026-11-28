@@ -17,17 +17,19 @@ import { formatDateTime } from '../utils/dates';
  *
  * **The preview is the server's document, and every field of it stays visible.** The backend
  * derives the preview from the proposal at staging time (`render_preview`), so the table below
- * renders stored bytes rather than re-deriving anything, and it renders *every* stored field:
- * anything unrecognised is printed, never dropped.
+ * renders stored bytes rather than re-deriving anything. Every stored field is either in a
+ * column or named on screen: a table can drop a field silently in a way a `<pre>` never could,
+ * so the field sets below are checked against the document and anything outside them is printed
+ * by name without clicking anything. Their *values* are one click away under "Show the exact
+ * stored payload", which is the honest limit of what "stays visible" means here.
  *
  * The rule here used to be "print the JSON as stored", on the grounds that a prettier rendering
  * is a document the human did not approve. That was honest and unreadable, and it had already
  * conceded the point: the preview is a **summary**, not the payload. It caps at 25 assets and
  * shows price and quantity *ranges* instead of rows, so nobody approving a large batch was ever
  * reading every row — the warning text says so out loud. A wall of JSON did not make the
- * approval better informed; it made the extremes harder to find. So: a table for reading, the
- * exact bytes one click away under "Show the exact stored payload", and unrecognised fields
- * shown without clicking anything.
+ * approval better informed; it made the extremes harder to find. So: a table for reading, and
+ * the exact bytes one click away under "Show the exact stored payload".
  *
  * **`expired` is a server verdict, not a clock reading.** `Date.now()` in a render is both
  * impure and a second authority: the backend decides liveness against its own clock, and a
@@ -68,9 +70,11 @@ function fmtTime(iso: string): string {
 }
 
 /**
- * The fields `render_preview` writes, plus the three the route adds. Anything outside these
- * sets is printed rather than dropped — that is the whole guarantee the panel makes about the
- * preview, and a table can break it quietly in a way a `<pre>` could not.
+ * The fields `render_preview` writes, plus the three the route adds. Every one of them has a
+ * column or a place in the summary line — a field listed here and rendered nowhere would be
+ * dropped *and* exempt from the notice below, which is worse than an unknown field. Anything
+ * outside these sets is named on screen rather than dropped; that is the whole guarantee the
+ * panel makes about the preview, and a table can break it quietly in a way a `<pre>` could not.
  */
 const KNOWN_TOP = new Set(['target', 'assets', 'totals', 'warnings', 'status', 'expires_at', 'expired']);
 const KNOWN_ASSET = new Set([
@@ -81,10 +85,26 @@ const KNOWN_ASSET = new Set([
 const text = (v: unknown): string | null =>
   typeof v === 'string' && v !== '' ? v : typeof v === 'number' ? String(v) : null;
 
-function objects(v: unknown): Record<string, unknown>[] {
-  return Array.isArray(v)
-    ? (v.filter((x) => x !== null && typeof x === 'object') as Record<string, unknown>[])
-    : [];
+/** The `money` sub-object of an asset or of `totals`. Absent or non-object is `{}`, never a
+ * guess: the callers print `—` when it comes back empty. */
+function moneyOf(holder: unknown): Record<string, unknown> {
+  const m = (holder as Record<string, unknown> | null | undefined)?.money;
+  return m && typeof m === 'object' && !Array.isArray(m) ? (m as Record<string, unknown>) : {};
+}
+
+/**
+ * The asset entries the columns can render, and how many entries of `assets` they cannot.
+ * `unreadable` exists because a table renders nothing at all for a shape it does not
+ * understand: an `assets` that is not an array, or an entry that is not an object, would
+ * simply be missing, and a missing row in an approval is the worst kind of missing row.
+ */
+function assetRows(v: unknown): { rows: Record<string, unknown>[]; unreadable: number } {
+  if (v === undefined || v === null) return { rows: [], unreadable: 0 };
+  if (!Array.isArray(v)) return { rows: [], unreadable: 1 };
+  const rows = v.filter(
+    (x) => x !== null && typeof x === 'object' && !Array.isArray(x),
+  ) as Record<string, unknown>[];
+  return { rows, unreadable: v.length - rows.length };
 }
 
 /** `transactions` is a count in the preview the backend writes today and was an array of rows
@@ -116,7 +136,7 @@ function targetLine(target: unknown): string {
 
 function totalsLine(totals: unknown): string {
   const t = (totals ?? {}) as Record<string, unknown>;
-  const money = (t.money ?? {}) as Record<string, unknown>;
+  const money = moneyOf(t);
   return [
     typeof t.assets === 'number' ? `${t.assets} asset${t.assets === 1 ? '' : 's'}` : null,
     typeof t.transactions === 'number'
@@ -243,11 +263,15 @@ export default function StagedBatchesPanel() {
   };
 
   // Computed here rather than in JSX so the "nothing is hidden" rule is one expression that a
-  // test can point at.
-  const unknownTop = preview ? Object.keys(preview).filter((k) => !KNOWN_TOP.has(k)) : [];
-  const unknownAsset = preview
-    ? objects(preview.assets).flatMap((a) => Object.keys(a).filter((k) => !KNOWN_ASSET.has(k)))
-    : [];
+  // test can point at. One Set, not a list per asset: a field the backend adds arrives on every
+  // asset, and naming it 25 times is noise that buries the one name that matters.
+  const { rows: assets, unreadable: unreadableAssets } = assetRows(preview?.assets);
+  const unknownFields = new Set<string>();
+  if (preview) {
+    for (const k of Object.keys(preview)) if (!KNOWN_TOP.has(k)) unknownFields.add(k);
+    for (const a of assets) for (const k of Object.keys(a)) if (!KNOWN_ASSET.has(k)) unknownFields.add(k);
+  }
+  const anyAssumed = assets.some((a) => a.currency_assumed === true);
 
   return (
     <section className="glass-card" data-testid="staged-batches-panel" style={{ padding: '24px' }}>
@@ -329,49 +353,86 @@ export default function StagedBatchesPanel() {
                 </ul>
               )}
 
-              <table className="data-table" data-testid="staged-assets">
-                <thead>
-                  <tr>
-                    <th>Symbol</th>
-                    <th>Type</th>
-                    <th>Currency</th>
-                    <th>Rows</th>
-                    <th>Price</th>
-                    <th>Quantity</th>
-                    <th>Max fee</th>
-                    <th>First / last</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {objects(preview.assets).map((a, i) => (
-                    <tr key={i} data-testid={`staged-asset-${i}`}>
-                      <td>
-                        {text(a.symbol) ?? '—'}
-                        {a.currency_assumed === true && (
-                          <span className="staging-assumed" title="the payload carried no currency; this takes the portfolio's base currency">
-                            {' '}assumed
-                          </span>
-                        )}
-                      </td>
-                      <td>{text(a.asset_type) ?? '—'}</td>
-                      <td>{text(a.currency) ?? '—'}</td>
-                      <td>{rowCount(a)}</td>
-                      <td>{range(a.money, 'price_min', 'price_max')}</td>
-                      <td>{range(a.money, 'quantity_min', 'quantity_max')}</td>
-                      <td>{text((a.money as Record<string, unknown> | undefined)?.fee_max) ?? '—'}</td>
-                      <td>
-                        {text(a.first_date) ?? '—'} / {text(a.last_date) ?? '—'}
-                      </td>
+              <div className="data-table-container">
+                <table className="data-table" data-testid="staged-assets">
+                  <thead>
+                    <tr>
+                      <th>Asset</th>
+                      <th>ISIN</th>
+                      <th>Type</th>
+                      <th>Currency</th>
+                      <th>Rows</th>
+                      <th>Price</th>
+                      <th>Quantity</th>
+                      <th>Max fee</th>
+                      <th>First / last</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {assets.map((a, i) => (
+                      <tr key={`${text(a.symbol) ?? 'asset'}-${i}`} data-testid={`staged-asset-${i}`}>
+                        <td>
+                          <div>{text(a.symbol) ?? '—'}</div>
+                          {text(a.name) && <div className="staging-asset-name">{text(a.name)}</div>}
+                        </td>
+                        <td>{text(a.isin) ?? '—'}</td>
+                        <td>{text(a.asset_type) ?? '—'}</td>
+                        <td>
+                          {/* `assumed` replaces the em dash rather than trailing it: the row is not
+                              currency-less, it silently takes the portfolio's base currency, and
+                              "—" next to the truth would be a second, smaller lie. */}
+                          {a.currency_assumed === true ? (
+                            <span
+                              className="staging-assumed"
+                              title="the payload carried no currency; this takes the portfolio's base currency when the batch is applied"
+                            >
+                              assumed
+                            </span>
+                          ) : (
+                            text(a.currency) ?? '—'
+                          )}
+                        </td>
+                        <td>{rowCount(a)}</td>
+                        <td>{range(moneyOf(a), 'price_min', 'price_max')}</td>
+                        <td>{range(moneyOf(a), 'quantity_min', 'quantity_max')}</td>
+                        <td>{text(moneyOf(a).fee_max) ?? '—'}</td>
+                        <td>
+                          {text(a.first_date) ?? '—'} / {text(a.last_date) ?? '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
 
-              {(unknownTop.length > 0 || unknownAsset.length > 0) && (
+              {anyAssumed && (
+                // The cell says `assumed`; this says what that means. A `title` alone is not
+                // reachable by touch or by every screen reader, and this is the sentence the
+                // approval turns on.
+                <p className="staging-legend" data-testid="staging-legend">
+                  <span className="staging-assumed">assumed</span> — the payload carried no
+                  currency for that asset; it takes the portfolio&apos;s base currency when the
+                  batch is applied.
+                </p>
+              )}
+
+              {(unknownFields.size > 0 || unreadableAssets > 0) && (
                 <p className="staging-unknown" data-testid="staged-unknown">
-                  Stored fields this panel does not render:{' '}
-                  {[...unknownTop, ...unknownAsset].join(', ')}. They are written exactly as
-                  stored — the payload below shows them.
+                  {unknownFields.size > 0 && (
+                    <>Stored fields this panel does not render: {[...unknownFields].join(', ')}.</>
+                  )}
+                  {unreadableAssets > 0 && (
+                    <>
+                      {unknownFields.size > 0 && ' '}
+                      {unreadableAssets}{' '}
+                      {unreadableAssets === 1
+                        ? 'asset entry is stored'
+                        : 'asset entries are stored'}{' '}
+                      in a shape this table cannot read.
+                    </>
+                  )}
+                  {' '}Open "Show the exact stored payload" below to read every one of them exactly
+                  as stored.
                 </p>
               )}
 
