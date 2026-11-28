@@ -38,6 +38,8 @@ async fn token(pool: &sqlx::PgPool, user: i64, scopes: &[&str]) -> String {
 }
 
 async fn rpc(client: &Client, body: Value, bearer: Option<&str>) -> (Status, Value) {
+    // The route's concurrency bound is process-global; see `common::MCP_ROUTE_LOCK`.
+    let _slot = common::MCP_ROUTE_LOCK.lock().await;
     let mut req = client
         .post("/mcp")
         .header(ContentType::JSON)
@@ -133,6 +135,9 @@ async fn mcp_refuses_a_session_cookie() {
         .await
         .expect("valid rocket");
 
+    // `/mcp` honours no credential it was not given, and the route takes a concurrency slot
+    // before it authenticates — see `common::MCP_ROUTE_LOCK`.
+    let _slot = common::MCP_ROUTE_LOCK.lock().await;
     let res = client
         .post("/mcp")
         .header(ContentType::JSON)
@@ -179,6 +184,8 @@ async fn agent_mcp_mount_off_removes_the_route_entirely() {
         .await
         .expect("valid rocket");
 
+    // The second half below reaches the route and so takes a slot; see `common::MCP_ROUTE_LOCK`.
+    let _slot = common::MCP_ROUTE_LOCK.lock().await;
     let res = client
         .post("/mcp")
         .header(ContentType::JSON)
