@@ -8,6 +8,18 @@ import { defineConfig, globalIgnores } from 'eslint/config'
 export default defineConfig([
   globalIgnores(['dist']),
   {
+    // `scripts/make-pwa-icons.mjs` is Node, not browser code, and `.mjs` matched none of the
+    // patterns below — so `npm run lint` said nothing about that file no matter what it
+    // contained (measured: an unused `const` in it exits 0). Its own block rather than `mjs`
+    // added to the `**/*.{js,jsx}` pattern below, because that one sets `globals.browser`
+    // and react-refresh, which would fail `no-undef` on `process` and `console` here.
+    files: ['scripts/**/*.mjs'],
+    extends: [js.configs.recommended],
+    languageOptions: {
+      globals: globals.node,
+    },
+  },
+  {
     files: ['**/*.{ts,tsx}'],
     extends: [
       js.configs.recommended,

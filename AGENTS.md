@@ -37,6 +37,14 @@ From root:
 ### Frontend
 - **Dev Server**: `npm run dev` (run from `frontend/`)
 - **Lint**: `npm run lint` (run from `frontend/`)
+- **PWA icons**: `npm run icons:pwa` (run from `frontend/`) re-renders `public/icons/*.png`
+  from `public/logo.svg` with `rsvg-convert`, so it needs librsvg on PATH:
+  `nix-shell -p librsvg --run 'npm run icons:pwa'`. The PNGs are committed and the build never
+  regenerates them; `src/test/utils/PwaManifest.test.ts` fails if a committed PNG stops
+  matching the size `public/manifest.webmanifest` declares, if `index.html` stops linking the
+  manifest, or if the `location = /manifest.webmanifest` block is removed from
+  `frontend/nginx.conf`. The install story — and why there is a manifest but no service
+  worker — is `frontend/README.md`.
 
 ## Key Context
 - **Authentication**: OIDC via Authentik. `backend_rust/src/auth/` holds the flow
