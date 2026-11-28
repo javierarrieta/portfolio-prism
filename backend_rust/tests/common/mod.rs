@@ -51,6 +51,23 @@ pub use test_provider::{MockYahoo, mock_pricing_url};
 #[allow(unused_imports)]
 pub use test_db::{pool_options, test_pool, test_pool_url};
 
+/// Serializes `/mcp` dispatches across the tests in one binary.
+///
+/// `mount.rs` bounds concurrent `/mcp` requests with a **process-global** semaphore
+/// (`MAX_CONCURRENT_MCP`, three) and `try_acquire`s rather than queueing, so an over-limit
+/// request is answered 503 immediately. That is correct in production and wrong inside a
+/// test run: `cargo test` runs every `#[tokio::test]` in a binary on parallel threads of one
+/// process, and `mcp_mount_test.rs` alone holds 22 of them. Whichever request happens to
+/// overlap three others is refused for a reason that has nothing to do with what it asserts,
+/// and which one loses moves from run to run — it has been observed taking down two different
+/// tests in `mcp_host_test.rs` with a 503 where a 200 and a 403 were expected.
+///
+/// Held across the dispatch, not the whole test: the slow half of every one of these tests is
+/// `db_with_user`, which creates a database, and that stays parallel. Only the sub-second
+/// request is serialized, which is enough because one request in flight can never exhaust
+/// three permits.
+pub static MCP_ROUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A `StartupConfig` asking for `disabled` mode, built through the injectable
 /// environment source rather than by mutating the process environment (which is
 /// `unsafe` in edition 2024 and racy across parallel tests).

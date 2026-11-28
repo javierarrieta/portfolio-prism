@@ -40,6 +40,9 @@ fn initialize() -> Value {
 
 /// One `/mcp` call, with the `Host` header named rather than left to Rocket's fallback.
 async fn rpc(client: &Client, host: Option<&str>, bearer: &str) -> (Status, String) {
+    // The route's concurrency bound is process-global; see `common::MCP_ROUTE_LOCK`. A
+    // refused-for-load 503 is not what any test in this file is asserting.
+    let _slot = common::MCP_ROUTE_LOCK.lock().await;
     let mut req = client
         .post("/mcp")
         .header(ContentType::JSON)
