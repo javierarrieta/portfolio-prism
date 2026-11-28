@@ -31,13 +31,35 @@ const STAGED = {
 const SERVER_SAYS_EXPIRED = { ...STAGED, expired: true }
 
 /** The stored preview, including a field this component has never heard of. */
+/**
+ * The shape `render_preview` writes (`backend_rust/src/agent/staging.rs`), plus a field this
+ * component has never heard of. The old fixture invented its own shape — `{New: {...}}` for the
+ * target and an array of rows under `transactions` — which is why the panel could be rewritten
+ * around a table and no test noticed the two had never agreed.
+ */
 const PREVIEW = {
-  target: { New: { name: 'Depot', base_currency: 'EUR' } },
+  target: { kind: 'new', name: 'Depot', base_currency: 'EUR' },
   assets: [
     {
       symbol: 'IWDA',
-      transactions: [{ type: 'BUY', date: '2024-03-01', quantity: '1.5', price: '82.34' }],
+      name: 'iShares Core MSCI World',
+      isin: 'IE00B4L5Y983',
+      asset_type: 'ETF',
+      currency: null,
+      currency_assumed: true,
+      transactions: 3,
+      money: { quantity_min: '1.5', quantity_max: '4.0', price_min: '82.34', price_max: '91.00', fee_max: '1.20' },
+      first_date: '2024-03-01',
+      last_date: '2024-06-11',
     },
+  ],
+  totals: {
+    assets: 1,
+    transactions: 3,
+    money: { quantity_min: '1.5', quantity_max: '4.0', price_min: '82.34', price_max: '91.00', fee_max: '1.20' },
+  },
+  warnings: [
+    'one or more assets carry no currency and will take the portfolio\'s base currency',
   ],
   a_field_the_panel_does_not_know: 'still shown',
   status: 'staged',
@@ -95,6 +117,42 @@ describe('StagedBatchesPanel', () => {
     fireEvent.click(row.querySelector('button')!)
     await waitFor(() => expect(screen.getByTestId('staged-detail')).toBeTruthy())
     expect(screen.queryByTestId('staged-approve')).toBeNull()
+  })
+
+  it('renders the proposal as a table a human can actually read', async () => {
+    render(<StagedBatchesPanel />)
+    const row = await screen.findByTestId(`staged-row-${HANDLE}`)
+    fireEvent.click(row.querySelector('button')!)
+
+    // The summary line: what the batch writes into, and the extremes across every asset.
+    const summary = await screen.findByTestId('staged-summary')
+    expect(summary.textContent).toContain('Depot')
+    expect(summary.textContent).toContain('EUR')
+    expect(summary.textContent).toContain('1 asset')
+    expect(summary.textContent).toContain('3 transactions')
+    expect(summary.textContent).toContain('82.34 – 91.00')
+
+    const asset = await screen.findByTestId('staged-asset-0')
+    expect(asset.textContent).toContain('IWDA')
+    expect(asset.textContent).toContain('ETF')
+    expect(asset.textContent).toContain('3')
+    // The payload carried no currency. Saying "—" would be a second lie: the row is not
+    // currency-less, it silently takes the portfolio's base currency at apply time.
+    expect(asset.textContent).toContain('assumed')
+
+    const warnings = await screen.findByTestId('staged-warnings')
+    expect(warnings.textContent).toContain('will take the portfolio')
+  })
+
+  it('names the stored fields it does not render, instead of dropping them', async () => {
+    render(<StagedBatchesPanel />)
+    const row = await screen.findByTestId(`staged-row-${HANDLE}`)
+    fireEvent.click(row.querySelector('button')!)
+
+    // A `<pre>` of the whole document could not hide anything; a table can, silently, the
+    // moment the backend grows a field. This is the price of the table and it is paid here.
+    const unknown = await screen.findByTestId('staged-unknown')
+    expect(unknown.textContent).toContain('a_field_the_panel_does_not_know')
   })
 
   it('renders the stored preview verbatim, including what it does not understand', async () => {

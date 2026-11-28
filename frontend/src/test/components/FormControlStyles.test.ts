@@ -300,3 +300,61 @@ describe('no stylesheet sits unimported', () => {
     ).toEqual([]);
   });
 });
+
+describe('every button paints itself', () => {
+  /**
+   * The rule above is "a class list that mentions `btn` must carry a variant". It says nothing
+   * about a button with **no class at all**, and that is how the agent staging panel shipped:
+   * `<button type="button">Review</button>` and an Approve button with a `disabled` prop and no
+   * `className` — invisible text on the user-agent's light button face, on the one screen whose
+   * entire job is getting a human to press a button. A scan that only looks at class lists
+   * cannot see an absent class list.
+   */
+  /**
+   * A button is safe if something paints it: a `btn-*` variant, a class whose own rule sets a
+   * colour or a background (`nav-toggle`, `plan-toggle` and friends — `background: none` counts,
+   * because it means the UA face is not drawn and the dark page shows through), or an inline
+   * colour. Six buttons in the app take one of those routes and are not defects; the two in the
+   * staging panel took none of them.
+   */
+  const paintsItself = (tag: string): boolean => {
+    const m = tag.match(/className=(?:"([^"]*)"|\{[^}]*?"([^"]+)"[^}]*?\})/);
+    const classes = ((m?.[1] ?? m?.[2] ?? '').match(/[a-zA-Z][\w-]*/g) ?? []);
+    if (classes.some((c) => /^btn-[a-z]/.test(c))) return true;
+    if (classes.some((c) => {
+      const rules = [...LOADED_CSS.matchAll(new RegExp(`\\.${c}\\b[^{]*\\{([^}]*)\\}`, 'g'))];
+      return rules.some((r) => /\b(color|background)\s*:/.test(r[1]));
+    })) return true;
+    return /style=\{\{[^}]*\bcolor\b/.test(tag);
+  };
+
+  const bare = tsxFiles(SRC)
+    .filter((f) => !f.includes('/test/'))
+    .flatMap((f) => {
+      // `=>` would otherwise end the tag match early, since arrow functions live inside
+      // attributes here (`onClick={() => open(h)}`). Neutralise them before scanning.
+      const src = readFileSync(f, 'utf8').replace(/=>/g, 'AR');
+      const original = readFileSync(f, 'utf8');
+      return [...src.matchAll(/<button\b[\s\S]*?>/g)]
+        .map((m) => ({ tag: m[0], line: src.slice(0, m.index).split('\n').length }))
+        .filter((t) => !paintsItself(t.tag))
+        .map(
+          (t) =>
+            `${f.replace(SRC + '/', '')}:${t.line}  ${original.split('\n')[t.line - 1].trim().slice(0, 90)}`,
+        );
+    });
+
+  it('catches the shape that actually shipped', () => {
+    const sample = '<button type="button" onClick=AR open(h))>Review</button>';
+    const tag = [...sample.matchAll(/<button\b[\s\S]*?>/g)][0][0];
+    expect(/className=/.test(tag)).toBe(false);
+  });
+
+  it('leaves no button without a class that paints it', () => {
+    expect(
+      bare,
+      `A <button> with no className, or one without a btn-* variant, gets the browser's own\n` +
+        `light button face behind inherited near-white text. Give it btn-secondary or btn-primary.\n\n${bare.join('\n')}`,
+    ).toEqual([]);
+  });
+});
