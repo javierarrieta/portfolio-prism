@@ -950,7 +950,8 @@ pub struct Applied {
     pub portfolio_id: i64,
     pub asset_ids: Vec<i64>,
     pub transaction_count: i64,
-    /// Rows the proposal contained that were already in the database, and so were skipped.
+    /// Rows the proposal contained beyond what the stored rows already cover, and so were
+    /// skipped — see [`apply`] for the counting rule.
     ///
     /// Reported rather than silent. An agent that staged 40 rows and gets back 37 has to be
     /// told three were skipped, or it will conclude the import lost rows — and "the import
@@ -964,6 +965,15 @@ pub struct Applied {
 /// string comparison would import both. `fee` is included, which is *stricter* than the
 /// browser importer (whose in-memory key also includes `fee`, but which never compares
 /// against stored rows at all).
+///
+/// The key is matched by **count**, not set membership: a batch that stages N rows with one
+/// key writes `max(0, N - stored)` of them, where `stored` is how many rows the database
+/// already holds under that key. Set membership would be wrong here — real broker statements
+/// contain fills identical across all five fields (Degiro splits one order into several
+/// fills on one day at one price, and per-fill fees can round to the same amount), and a
+/// set would make the second identical fill unimportable forever (#83). Counting keeps the
+/// double-import guard — re-staging the same statement still writes nothing — while letting
+/// every row of a statement land exactly once.
 ///
 /// The `fee` stored for a `SPLIT` is always zero — `services::transactions::insert`
 /// discards it, because a split is a ratio and a per-share fee is meaningless. The key is
@@ -1142,19 +1152,26 @@ pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied,
         let asset_id = resolve_asset(&mut tx, portfolio_id, &base_currency, pa).await?;
         asset_ids.push(asset_id);
 
-        // Seeded from the database, then extended with whatever this batch writes, so a row
-        // duplicated *within* the proposal is skipped by the same rule as one already
-        // stored. Both are "this row is already there" from the importer's point of view.
-        let mut seen = existing_keys(&mut tx, asset_id).await?;
+        // How many rows the database already holds per key — the coverage budget, read
+        // once per asset before this batch writes anything. Each staged row consumes one
+        // unit of coverage for its key if any is left, and is written only when none is
+        // left; a row this batch writes adds no coverage of its own. A key staged N times
+        // against M stored rows therefore writes `max(0, N - M)`: N identical fills all
+        // land, and re-staging the same statement still adds nothing (#83).
+        let mut covered = existing_key_counts(&mut tx, asset_id).await?;
 
         for pt in &pa.transactions {
             let key = dup_key(&pt.date, pt.r#type, &pt.quantity, &pt.price, &pt.fee).ok_or_else(|| {
                 eprintln!("ERROR: staged apply: a staged money string will not parse");
                 ApplyError::Database
             })?;
-            if seen.contains(&key) {
-                skipped += 1;
-                continue;
+            if let Some(remaining) = covered.get_mut(&key) {
+                if *remaining > 0 {
+                    // A stored row already covers this one.
+                    *remaining -= 1;
+                    skipped += 1;
+                    continue;
+                }
             }
 
             let create = TransactionCreate {
@@ -1174,7 +1191,6 @@ pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied,
                     // only has to stop, not undo.
                     ApplyError::Refused(e)
                 })?;
-            seen.insert(key);
             written += 1;
         }
     }
@@ -1351,8 +1367,17 @@ async fn resolve_asset(
     Ok(asset.id)
 }
 
-/// The rows already stored for one asset, as duplicate keys.
-async fn existing_keys(tx: &mut sqlx::PgConnection, asset_id: i64) -> Result<std::collections::HashSet<DupKey>, ApplyError> {
+/// The rows already stored for one asset, as duplicate keys with their counts.
+///
+/// A `HashMap`, not a `HashSet`, because a broker statement can legitimately contain two
+/// fills identical across all five key fields — order splitting at Degiro produces exactly
+/// that — and set membership would make the second fill unimportable through this path
+/// forever (#83). The apply loop writes a staged row only when its running count for the
+/// key exceeds the stored count.
+async fn existing_key_counts(
+    tx: &mut sqlx::PgConnection,
+    asset_id: i64,
+) -> Result<std::collections::HashMap<DupKey, i64>, ApplyError> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT date::text, upper(btrim(type)), quantity, price, fee
            FROM transactions WHERE asset_id = $1",
@@ -1362,7 +1387,7 @@ async fn existing_keys(tx: &mut sqlx::PgConnection, asset_id: i64) -> Result<std
     .await
     .map_err(|e| { eprintln!("ERROR: staged apply: {e}"); ApplyError::Database })?;
 
-    let mut out = std::collections::HashSet::new();
+    let mut out = std::collections::HashMap::new();
     for (date, ty, quantity, price, fee) in rows {
         // A stored row this code cannot parse is skipped rather than fatal: it predates the
         // closure, and refusing to import anything into an asset that holds one legacy row
@@ -1371,13 +1396,14 @@ async fn existing_keys(tx: &mut sqlx::PgConnection, asset_id: i64) -> Result<std
         let prc = Decimal::from_str_exact(&price).ok();
         let fee = Decimal::from_str_exact(&fee).ok();
         if let (Some(q), Some(p), Some(f)) = (qty, prc, fee) {
-            out.insert(DupKey {
+            *out.entry(DupKey {
                 date: date.chars().take(10).collect(),
                 tx_type: ty,
                 quantity: q,
                 price: p,
                 fee: f,
-            });
+            })
+            .or_insert(0) += 1;
         }
     }
     Ok(out)

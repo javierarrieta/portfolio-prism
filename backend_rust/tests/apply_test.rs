@@ -9,7 +9,8 @@
 //!   claim on a batch is not a burn of it, and a batch consumed by a failed apply is a batch
 //!   nobody can recover;
 //! - duplicate matching is `Decimal` equality against stored rows, so `1.5` and `1.50` are
-//!   one row and not two;
+//!   one row and not two — and it is **counted**, so N identical fills in one statement all
+//!   import while re-staging the same statement still adds nothing (#83);
 //! - a handle or a target portfolio belonging to someone else is refused, and refused
 //!   without side effects.
 
@@ -285,6 +286,78 @@ async fn a_duplicate_is_matched_on_value_and_reported_not_silent() {
     );
     let (_, _, transactions) = counts(&pool).await;
     assert_eq!(transactions, 1);
+}
+
+#[tokio::test]
+async fn identical_fills_in_one_statement_all_import() {
+    // #83: Degiro splits one order into multiple fills on the same day, at the same price,
+    // with per-fill fees that round to the same amount. Set-membership dedup skipped the
+    // second fill and then skipped it again in every later batch — the row existed in the
+    // statement but was unimportable through the MCP path forever, while the UI (no dedup
+    // at all) could add it trivially.
+    let (pool, user) = db_with_user("apply_identical_fills").await;
+    let portfolio = owned_portfolio(&pool, user).await;
+    let fill = || tx("SELL", "2024-07-24", "1", "145.04", "0.36");
+    let statement = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("IWDA", vec![fill(), fill()])],
+    };
+
+    let out = staging::apply(&pool, user, &stage_and_approve(&pool, user, &statement).await)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 2, "both identical fills land");
+    assert_eq!(out.skipped_duplicates, 0);
+    assert_eq!(counts(&pool).await.2, 2);
+
+    // Re-staging the same statement adds nothing — the double-import guard survives.
+    let out = staging::apply(&pool, user, &stage_and_approve(&pool, user, &statement).await)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 0);
+    assert_eq!(out.skipped_duplicates, 2, "both rows are reported as already there");
+    assert_eq!(counts(&pool).await.2, 2);
+}
+
+#[tokio::test]
+async fn a_partially_stored_statement_imports_only_the_missing_fills() {
+    // The counting rule per key: a batch staging N rows writes max(0, N - stored).
+    // Three identical fills stored, a later statement carries four: exactly one lands.
+    let (pool, user) = db_with_user("apply_partial_counts").await;
+    let portfolio = owned_portfolio(&pool, user).await;
+    let fill = || tx("BUY", "2024-03-01", "1.5", "82.34", "0.00");
+    let three = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("IWDA", vec![fill(), fill(), fill()])],
+    };
+    staging::apply(&pool, user, &stage_and_approve(&pool, user, &three).await)
+        .await
+        .unwrap();
+    assert_eq!(counts(&pool).await.2, 3);
+
+    let four = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("IWDA", vec![fill(), fill(), fill(), fill()])],
+    };
+    let out = staging::apply(&pool, user, &stage_and_approve(&pool, user, &four).await)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 1, "4 staged - 3 stored = 1 written");
+    assert_eq!(out.skipped_duplicates, 3);
+    assert_eq!(counts(&pool).await.2, 4);
+
+    // And a statement with FEWER rows than stored writes nothing — the guard does not
+    // depend on the batch being the larger side.
+    let one = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![asset("IWDA", vec![fill()])],
+    };
+    let out = staging::apply(&pool, user, &stage_and_approve(&pool, user, &one).await)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 0);
+    assert_eq!(out.skipped_duplicates, 1);
+    assert_eq!(counts(&pool).await.2, 4);
 }
 
 #[tokio::test]
