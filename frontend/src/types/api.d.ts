@@ -164,6 +164,18 @@ export interface components {
       sector?: string | null;
       symbol: string;
     };
+    /**
+     * @description The exact transactions an asset delete is authorized to remove.
+     *
+     * The caller names the rows a human looked at rather than waving at a category. A
+     * boolean would mean "delete whatever is here when you arrive", and between showing
+     * the human the count and the delete landing, something else can write: another tab,
+     * the browser importer, or the agent, whose whole staging surface exists to write
+     * transactions after a human approves. Naming the ids turns that race into a refusal.
+     */
+    AssetDeleteConfirm: {
+      transaction_ids: number[];
+    };
     AssetLookupResult: {
       asset_type: string;
       name: string;
@@ -683,10 +695,22 @@ export interface operations {
         id: number;
       };
     };
+    /** @description Required when the asset still has transactions: the exact ids the caller is authorizing. Omit it (or send an empty list for an asset with no transactions) to ask whether the asset can be deleted. */
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AssetDeleteConfirm"] | null;
+      };
+    };
     responses: {
       /** @description Asset deleted */
       204: {
         content: never;
+      };
+      /** @description A named transaction is not this asset's */
+      400: {
+        content: {
+          "application/json": unknown;
+        };
       };
       /** @description Not authenticated */
       401: {
@@ -695,6 +719,12 @@ export interface operations {
       /** @description Asset not found */
       404: {
         content: never;
+      };
+      /** @description The asset still has transactions, or the set named no longer matches the asset's. Nothing was deleted. */
+      409: {
+        content: {
+          "application/json": unknown;
+        };
       };
     };
   };
