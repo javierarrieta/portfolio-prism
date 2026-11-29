@@ -144,6 +144,29 @@ export type webhooks = Record<string, never>;
 
 export interface components {
   schemas: {
+    /**
+     * @description The body every refusal on this route carries: a stable code, prose for the human, and
+     * the row count when the refusal is *about* a count.
+     *
+     * The code is what a client branches on. The prose is allowed to change wording at any
+     * time, which is exactly why the count is a field and not something lifted out of the
+     * sentence — a UI that parsed `detail` to decide what a destructive confirm says would
+     * break on a copy edit.
+     */
+    ApiError: {
+      /** @description Prose for a human. Not part of the contract; do not parse it. */
+      detail: string;
+      /**
+       * @description Machine-readable and stable: `asset_not_empty`, `asset_changed`,
+       * `foreign_transaction`, `malformed_body`, `not_found`, `unauthorized`, `forbidden`.
+       */
+      error: string;
+      /**
+       * Format: int64
+       * @description How many transactions the refusal is about, when it is about a count.
+       */
+      transactions?: number | null;
+    };
     Asset: {
       asset_type: string;
       currency: string;
@@ -706,10 +729,10 @@ export interface operations {
       204: {
         content: never;
       };
-      /** @description A named transaction is not this asset's */
+      /** @description The body did not parse, or a named transaction is not this asset's. Nothing was deleted. */
       400: {
         content: {
-          "application/json": unknown;
+          "application/json": components["schemas"]["ApiError"];
         };
       };
       /** @description Not authenticated */
@@ -718,12 +741,14 @@ export interface operations {
       };
       /** @description Asset not found */
       404: {
-        content: never;
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
       };
       /** @description The asset still has transactions, or the set named no longer matches the asset's. Nothing was deleted. */
       409: {
         content: {
-          "application/json": unknown;
+          "application/json": components["schemas"]["ApiError"];
         };
       };
     };
