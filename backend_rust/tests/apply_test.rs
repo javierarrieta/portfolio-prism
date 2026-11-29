@@ -20,6 +20,7 @@ use backend_rust::agent::protocol::{Proposal, ProposalAsset, ProposalTx, Target}
 use backend_rust::agent::staging;
 use rust_decimal::Decimal;
 use serde_json::json;
+use sqlx::Connection as _;
 
 mod common;
 use common::db_with_user;
@@ -728,18 +729,21 @@ async fn apply_refuses_to_create_a_portfolio_past_the_cap_and_writes_nothing() {
 // an advisory lock or a row lock is not a timing window; it is guaranteed. So each test
 // fails the moment the lock it names is removed.
 
-/// Hold `pg_advisory_lock(user_id)` on a session of our own, run `f`, and report whether it
-/// finished while the lock was held. The connection is returned so the caller can release
-/// it by dropping.
+/// Hold `pg_advisory_lock(user_id)` on a dedicated session of our own, run `f`, and report
+/// whether it finished while the lock was held. Dropping the returned connection closes the
+/// session and releases the advisory lock.
 async fn held_user_lock<R, F: std::future::Future<Output = R>>(
     pool: &sqlx::PgPool,
     user: i64,
     f: F,
-) -> (Result<R, ()>, sqlx::pool::PoolConnection<sqlx::Postgres>) {
-    let mut conn = pool.acquire().await.unwrap();
+) -> (Result<R, ()>, sqlx::postgres::PgConnection) {
+    let connect_options = pool.connect_options();
+    let mut conn = sqlx::postgres::PgConnection::connect_with(&connect_options)
+        .await
+        .unwrap();
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(user)
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await
         .unwrap();
     let outcome = tokio::time::timeout(std::time::Duration::from_millis(400), f)
@@ -769,9 +773,27 @@ async fn apply_takes_the_user_lock_so_the_portfolio_cap_cannot_be_walked_past() 
          cap it checks inside that lock is not serialised with anything"
     );
 
-    // Release, and the same apply goes through — so the wait above was the lock and not
-    // some other refusal.
+    // Release, and prove the session lock is gone from a fresh connection before checking
+    // that the same apply goes through. Dropping a pooled connection only returns it to the
+    // pool, so this is the regression check for issue #89.
     drop(conn);
+    let mut probe = sqlx::postgres::PgConnection::connect_with(&pool.connect_options())
+        .await
+        .expect("open a fresh session to verify the advisory lock was released");
+    let (released,): (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
+        .bind(user)
+        .fetch_one(&mut probe)
+        .await
+        .expect("probe the advisory lock");
+    assert!(
+        released,
+        "dropping the lock holder must release the session advisory lock"
+    );
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(user)
+        .execute(&mut probe)
+        .await
+        .expect("release the probe lock");
     staging::apply(&pool, user, &handle)
         .await
         .expect("apply proceeds once the user lock is free");
