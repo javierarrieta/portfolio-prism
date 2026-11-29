@@ -42,7 +42,9 @@ function transport(...replies: Response[]) {
 const IDS = [11, 12, 13];
 
 describe('deleteAsset', () => {
-  it('deletes an empty asset on the probe, without asking anyone', async () => {
+  it('asks before an empty asset is deleted, then deletes on the probe', async () => {
+    // The probe is not a read: an empty asset is deleted by it. A click on a trash icon
+    // is not a confirmation, and the flow this replaced confirmed on every delete.
     const { calls, fn } = transport(reply(204));
     const asked: string[] = [];
 
@@ -52,10 +54,41 @@ describe('deleteAsset', () => {
     }, fn);
 
     expect(out).toEqual({ kind: 'deleted' });
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('VTI has no transactions');
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe('DELETE');
     expect(calls[0].body).toBeUndefined();
-    expect(asked).toEqual([]);
+  });
+
+  it('sends nothing at all when an empty asset is declined', async () => {
+    // Declining has to mean no request, not "ask the server whether it is safe".
+    const { calls, fn } = transport(reply(204));
+
+    const out = await deleteAsset(7, 'VTI', [], () => false, fn);
+
+    expect(out).toEqual({ kind: 'cancelled' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('asks again when the server contradicts the browser about an empty asset', async () => {
+    // The one two-dialog case, and the only one worth having: the browser believed there
+    // was nothing under the asset and the server says there are 4. The second dialog is
+    // the server's number, which is the one the delete acts on.
+    const { fn } = transport(
+      reply(409, { error: 'asset_not_empty', detail: '4 transaction(s)…', transactions: 4 }),
+      reply(204),
+    );
+    const asked: string[] = [];
+
+    const out = await deleteAsset(7, 'VTI', [], (m) => {
+      asked.push(m);
+      return true;
+    }, fn);
+
+    expect(out).toEqual({ kind: 'deleted' });
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).toContain('4 transactions');
   });
 
   it('asks, then names the ids it was shown', async () => {
@@ -106,10 +139,11 @@ describe('deleteAsset', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('reports a changed set as a retry rather than a deletion', async () => {
+  it('reports a changed set as changed, not as a failure to retry blindly', async () => {
     // The race the id list exists to close: something wrote between the look and the
-    // delete. The refusal is the correct outcome; the test is that it is *reported* as
-    // one, because a silent failure here reads as "the delete worked differently".
+    // delete. The refusal is the correct outcome; the claim here is that it arrives as
+    // its own kind, because the remedy is a refetch and not another attempt with the
+    // same stale ids.
     const { fn } = transport(
       reply(409, { error: 'asset_not_empty', detail: '3 transaction(s)…', transactions: 3 }),
       reply(409, { error: 'asset_changed', detail: 'the asset now has 4…', transactions: 4 }),
@@ -117,8 +151,20 @@ describe('deleteAsset', () => {
 
     const out: AssetDeleteOutcome = await deleteAsset(7, 'VTI', IDS, () => true, fn);
 
-    expect(out.kind).toBe('failed');
-    expect(out.kind === 'failed' && out.reason).toContain('while you were deciding');
+    expect(out).toEqual({ kind: 'changed' });
+  });
+
+  it('says nothing was deleted when the server could not read the request', async () => {
+    // A 400 from a body the server refused to parse is not "Failed to delete asset": the
+    // caller deserves to know the refusal came before anything was touched.
+    const { fn } = transport(
+      reply(409, { error: 'asset_not_empty', detail: '3 transaction(s)…', transactions: 3 }),
+      reply(400, { error: 'malformed_body', detail: 'not JSON' }),
+    );
+
+    const out = await deleteAsset(7, 'VTI', IDS, () => true, fn);
+
+    expect(out.kind === 'failed' && out.reason).toContain('could not read the request');
   });
 
   it('names a refused foreign transaction instead of paraphrasing it away', async () => {
