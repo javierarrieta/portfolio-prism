@@ -120,18 +120,22 @@ async fn a_transaction_that_belongs_to_another_asset_refuses_the_whole_request()
 }
 
 #[tokio::test]
-async fn a_set_that_no_longer_matches_refuses_rather_than_guessing() {
-    // The race the id list exists to close. The human saw one transaction; something
-    // wrote a second before the delete landed. A boolean would have destroyed both.
+async fn a_named_set_that_is_not_the_asset_s_set_refuses_rather_than_guessing() {
+    // The named set is a subset here: the human saw one transaction, the asset has two.
+    // A boolean would have destroyed the one nobody looked at.
+    //
+    // Named as a subset, not as a race, because that is all this can prove from one
+    // thread: the real race — a row committed *between* the route's read and its delete
+    // — needs a write injected mid-handler, and there is no seam to inject one through.
+    // What closes that window is the `FOR UPDATE` on the asset row, and what makes its
+    // absence survivable is the `23503` mapping on the asset delete. Neither is provable
+    // from a local client; both are stated in the handler rather than pretended here.
     let (pool, user) = db_with_user("asset_delete_stale_set").await;
     let pid = seed_portfolio(&pool, user, "Del", "USD").await;
     let asset = seed_asset(&pool, pid, "VTI", "Vanguard").await;
     let t1 = seed_transaction(&pool, asset, "BUY", 1.0, 100.0, 0.0).await;
-    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
-
-    // The second row arrives after the client read its list.
     let t2 = seed_transaction(&pool, asset, "SELL", 1.0, 110.0, 0.0).await;
-    let _ = t2;
+    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
 
     let resp = client
         .delete(format!("/api/assets/{asset}"))
@@ -142,7 +146,52 @@ async fn a_set_that_no_longer_matches_refuses_rather_than_guessing() {
     assert_eq!(resp.status(), Status::Conflict);
     let body: serde_json::Value = resp.into_json().await.unwrap();
     assert_eq!(body["error"], "asset_changed");
+    assert_eq!(body["transactions"], 2, "the refusal names what is actually there");
+    // Both rows survive, including `t2` — the one nobody named, and the whole point.
     assert_eq!(counts(&pool).await, (1, 2, 0), "a refusal deletes nothing");
+    assert_eq!(
+        sqlx::query_scalar!("SELECT COUNT(*) FROM transactions WHERE id = $1", t2)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        Some(1),
+        "the row nobody named has to survive the refusal"
+    );
+}
+
+#[tokio::test]
+async fn naming_the_same_id_twice_is_the_same_set() {
+    // The set is a set. A caller that sent `[t1, t1]` did not authorize two rows, and
+    // refusing it would be a refusal the caller cannot fix: the ids they were given are
+    // the ids they sent.
+    let (pool, user) = db_with_user("asset_delete_duplicate_ids").await;
+    let pid = seed_portfolio(&pool, user, "Del", "USD").await;
+    let asset = seed_asset(&pool, pid, "VTI", "Vanguard").await;
+    let t1 = seed_transaction(&pool, asset, "BUY", 1.0, 100.0, 0.0).await;
+    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
+
+    let resp = client
+        .delete(format!("/api/assets/{asset}"))
+        .header(ContentType::JSON)
+        .body(json!({"transaction_ids": [t1, t1, t1]}).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::NoContent);
+    assert_eq!(counts(&pool).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn an_asset_that_is_not_there_is_a_404_not_a_question() {
+    // A missing asset must not read as a question. A caller retrying a delete for an
+    // asset someone else already removed would otherwise be told `asset_not_empty` —
+    // "go ahead and delete it" — about a thing that is gone.
+    let (pool, user) = db_with_user("asset_delete_missing_asset").await;
+    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
+
+    let resp = client.delete("/api/assets/999999").dispatch().await;
+    assert_eq!(resp.status(), Status::NotFound);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    assert_eq!(body["error"], "not_found");
 }
 
 #[tokio::test]
@@ -169,11 +218,11 @@ async fn an_empty_list_on_an_asset_with_transactions_deletes_nothing() {
 }
 
 #[tokio::test]
-async fn a_malformed_body_is_read_as_a_probe_and_deletes_nothing() {
-    // `Option<Json<_>>` swallows the parse failure, so a broken body reads as the
-    // question rather than a 400. Accepted deliberately — the other direction is the
-    // dangerous one — and pinned so that a future refactor which "fixes" this by making
-    // the body required has to notice what it is trading away.
+async fn a_body_that_did_not_parse_is_refused_not_read_as_a_probe() {
+    // Rocket's `Option<Json<_>>` would have turned this into `None`, which on this route
+    // means "the question" — so a caller with a typo in its body got `409
+    // asset_not_empty`, a response that reads as "now you may proceed". `DeleteBody`
+    // keeps the safe half (nothing is deleted) and drops the misleading half.
     let (pool, user) = db_with_user("asset_delete_malformed").await;
     let pid = seed_portfolio(&pool, user, "Del", "USD").await;
     let asset = seed_asset(&pool, pid, "VTI", "Vanguard").await;
@@ -186,10 +235,35 @@ async fn a_malformed_body_is_read_as_a_probe_and_deletes_nothing() {
         .body("{\"transaction_ids\": \"not-a-list\"}")
         .dispatch()
         .await;
-    assert_eq!(resp.status(), Status::Conflict);
+    assert_eq!(resp.status(), Status::BadRequest);
     assert_eq!(
         resp.into_json::<serde_json::Value>().await.unwrap()["error"],
-        "asset_not_empty"
+        "malformed_body"
+    );
+    assert_eq!(counts(&pool).await, (1, 1, 0));
+}
+
+#[tokio::test]
+async fn a_body_missing_the_field_is_refused_too() {
+    // `{}` is not "no transactions named" — that is `{"transaction_ids":[]}`, and that
+    // one is a set the server can compare. A body missing the field is a body the caller
+    // did not finish writing.
+    let (pool, user) = db_with_user("asset_delete_missing_field").await;
+    let pid = seed_portfolio(&pool, user, "Del", "USD").await;
+    let asset = seed_asset(&pool, pid, "VTI", "Vanguard").await;
+    seed_transaction(&pool, asset, "BUY", 1.0, 100.0, 0.0).await;
+    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
+
+    let resp = client
+        .delete(format!("/api/assets/{asset}"))
+        .header(ContentType::JSON)
+        .body("{}")
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::BadRequest);
+    assert_eq!(
+        resp.into_json::<serde_json::Value>().await.unwrap()["error"],
+        "malformed_body"
     );
     assert_eq!(counts(&pool).await, (1, 1, 0));
 }
