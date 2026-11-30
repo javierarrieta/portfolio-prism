@@ -313,12 +313,18 @@ fn chart_error_code(body: &str) -> Option<String> {
 /// price, and the tax report renders it as a 422 that names the symbol. A broker export
 /// hands you these constantly — the exchange's ticker is often not the provider's.
 ///
-/// Everything else stays an outage: a 5xx, a rate limit that outlived the retries, and a
-/// 404 that does not carry the envelope — which is what a proxy fronting
-/// `YAHOO_BASE_URL` answers when the endpoint has moved, and retrying *that* is the
-/// right first guess. Collapsing the two is what made a permanent condition read as a
-/// transient one; the live case is written up in
+/// Everything else stays an outage: a 5xx, and a 404 that does not carry the envelope —
+/// which is what a proxy fronting `YAHOO_BASE_URL` answers when the endpoint has moved,
+/// and retrying *that* is the right first guess. The envelope has to be nested under
+/// `chart`: a flat `{"error":{"code":"Not Found"}}` is another endpoint's shape, not the
+/// chart API's, so it stays an outage rather than being guessed at. Collapsing the two is
+/// what made a permanent condition read as a transient one; the live case is written up in
 /// `docs/roadmap/pricing-identity.md`.
+///
+/// A 429 never reaches this function. `fetch_with_retry` consumes the rate limit itself and
+/// returns `Err("Max retries exceeded")`, which its caller maps to
+/// `ProviderUnavailable` without asking here — so a 429 that outlived the retries is still
+/// a retryable outage, just not one this classifier produced.
 pub(crate) fn classify_chart_failure(status: reqwest::StatusCode, body: &str) -> PricingError {
     if status == reqwest::StatusCode::NOT_FOUND
         && chart_error_code(body).as_deref() == Some("Not Found")

@@ -49,7 +49,10 @@ The order is load-bearing. Step 2 is a prerequisite for step 3, not a follow-up 
    not-found envelope is `NoData`, so the report answers 422 naming the symbol rather than
    a retryable 503 naming Yahoo. Until a wrong ticker can be *distinguished* from a provider
    being down, nothing downstream can be validated, because the check cannot tell "bad" from
-   "unreachable".
+   "unreachable". Not yet covered: `sync_splits_for_asset` answers `Ok(0)` for *any*
+   non-success, so a bad ticker reads as "no splits, all caught up" on that path — a wrong
+   number rather than a legible failure. The pre-flight check below is what closes it; until
+   then step 1 holds for the tax report and not for split sync.
 
 2. **Re-key `historical_prices` on `asset_id`.** While price history is keyed by a string
    that is also the human's name for the asset, any second identity added afterwards walks

@@ -22,11 +22,16 @@ not a `503`, and not dressed up as a missing price.
 ## Behaviour changes worth knowing about
 
 - **The split is the provider's own answer, not a status code.** `404` *plus* Yahoo's chart
-  error envelope (`chart.error.code == "Not Found"`) is `NoData`. Everything else stays an
-  outage — a 5xx, a 429 that outlived the retries, and a 404 that does not carry that
-  envelope. The last case matters: `YAHOO_BASE_URL` is configurable, and a proxy answers a
-  plain 404 when the endpoint has moved. Retrying that is the right first guess, so it is
-  not reclassified as missing data.
+  error envelope (`chart.error.code == "Not Found"`, nested under `chart`) is `NoData`.
+  Everything else stays an outage — a 5xx, and a 404 that does not carry that envelope. The
+  last case matters: `YAHOO_BASE_URL` is configurable, and a proxy answers a plain 404 when
+  the endpoint has moved. Retrying that is the right first guess, so it is not reclassified
+  as missing data. The nesting is required for the same reason: a flat
+  `{"error":{"code":"Not Found"}}` is another endpoint's shape, and guessing on it would
+  turn a real outage into a confident "your symbol is wrong".
+- **A 429 is still a retryable outage, but not through this code.** The retry loop consumes
+  the rate limit itself and reports `Max retries exceeded` before any status is classified,
+  so the classifier never sees a 429. Same user-visible answer, different path.
 - **The envelope is parsed, not string-matched.** A body that merely contains `Not Found`, or
   a chart envelope whose `error.code` is anything else, is an outage. The status and the code
   are checked together.
