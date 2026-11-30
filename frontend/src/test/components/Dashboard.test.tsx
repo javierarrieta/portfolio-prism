@@ -3,10 +3,28 @@ import { render, screen, waitFor } from '@testing-library/react'
 import Dashboard from '../../components/Dashboard'
 import type { PortfolioPerformance, TaxSummary } from '../../types'
 
-const makePerformance = (portfolioValue: number, unrealizedPnl: number, realizedPnl: number = 0): PortfolioPerformance => ({
-  history: [
-    { date: '2024-01-01', value: portfolioValue, daily_return: 0, twr: 0, cash_flow: 0 },
-  ],
+/**
+ * A performance payload.
+ *
+ * `values` is a series rather than one number because the value axis needs a span to label:
+ * given a single point, recharts has one value to work with and the tick set is whatever it
+ * decides to invent. Dates are `YYYY-MM-DD` because that is the shape the server actually
+ * sends — `stats_engine.rs` builds them with `NaiveDate::to_string()` — and the XAxis has no
+ * `tickFormatter`, so it prints them verbatim.
+ */
+const makePerformance = (
+  portfolioValue: number,
+  unrealizedPnl: number,
+  realizedPnl: number = 0,
+  values: number[] = [portfolioValue],
+): PortfolioPerformance => ({
+  history: values.map((value, i) => ({
+    date: new Date(Date.UTC(2024, i, 1)).toISOString().slice(0, 10),
+    value,
+    daily_return: 0,
+    twr: 0,
+    cash_flow: 0,
+  })),
   correlation_matrix: {},
   metrics: {
     volatility: 0,
@@ -74,10 +92,6 @@ afterAll(() => {
   ;(globalThis as Record<string, unknown>).ResizeObserver = REAL_RESIZE_OBSERVER
 })
 
-/** Every text node recharts drew, axis labels included. */
-const chartText = (container: HTMLElement): string[] =>
-  [...container.querySelectorAll('svg text')].map((node) => node.textContent ?? '')
-
 describe('Dashboard', () => {
   it('shows 0% allocation instead of Infinity when totalValue is zero', () => {
     const performance = makePerformance(0, 0)
@@ -114,33 +128,43 @@ describe('Dashboard', () => {
     expect(zeroValues.length).toBeGreaterThanOrEqual(1)
   })
 
-  // The performance series is computed in `portfolio.base_currency` (analytics.rs, 
-  // get_portfolio_performance → StatsEngine), and `taxSummary.currency` is that same
-  // base_currency, so the axis has the right currency available and had no business
-  // hardcoding one. Issue #91.
-  //
-  // A money tick is anything the axis labelled that is not a date. Deliberately not
-  // "anything ending in K/M/B": that would tie the currency assertion to the compact
-  // notation, so a change of abbreviation style would fail these with a confusing message
-  // instead of the true one. Whether a tick is compact is `Formatters.test.ts`'s business.
-  const moneyAxis = (container: HTMLElement) =>
-    chartText(container).filter((t) => /\d/.test(t) && !/^\d{4}-\d{2}-\d{2}$/.test(t))
-
-  const twoPointPerformance = (): PortfolioPerformance => ({
-    history: [
-      { date: '2024-01-01', value: 1000000, daily_return: 0, twr: 0, cash_flow: 0 },
-      { date: '2024-02-01', value: 1234567, daily_return: 0.23, twr: 0.23, cash_flow: 0 },
-    ],
-    correlation_matrix: {},
-    metrics: {
-      volatility: 0, sharpe_ratio: 0, beta: 1, portfolio_value: 1234567,
-      beta_adjusted_exposure: 1234567, unrealized_pnl: 234567, realized_pnl: 0,
-    },
-  })
+  /**
+   * The labels the value axis actually drew.
+   *
+   * The axis had a hardcoded dollar while every card around it used the portfolio's currency
+   * (#91). The performance series is computed in `portfolio.base_currency` (analytics.rs,
+   * get_portfolio_performance → StatsEngine) and `taxSummary.currency` is that same
+   * base_currency, so the right value was already in scope and the axis had no business
+   * picking one.
+   *
+   * Selected by which axis recharts put them in, not by the shape of the text. The first
+   * version was "every `<text>` in the component with a digit that is not a date", which was
+   * wrong twice over: it swept in every SVG in the component — the allocation pie included,
+   * the moment anyone gives it a label — and it recognised a date by its shape, which only
+   * holds while the server sends `2024-01-01` and not the `2024-01-01T00:00:00Z` a `DATE`
+   * column serialises to elsewhere in this API. The pie has no cartesian axis, so it cannot
+   * reach this selector.
+   *
+   * `.recharts-yAxis-tick-labels`, not `.recharts-yAxis`: recharts 3 draws tick labels in a
+   * `recharts-zIndex-layer_*` sibling of the axis group rather than inside it, so the obvious
+   * selector matches nothing — and the `waitFor` in each case below is what turns that into a
+   * loud failure instead of a vacuous pass.
+   *
+   * Deliberately not filtered to "ends in K/M/B" either: that would tie the currency
+   * assertion to the compact notation, so a change of abbreviation style would fail these
+   * with a confusing message instead of the true one. Whether a tick is compact is
+   * `Formatters.test.ts`'s business.
+   */
+  const moneyAxis = (container: HTMLElement): string[] =>
+    [...container.querySelectorAll('.recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value')]
+      .map((node) => node.textContent ?? '')
 
   it('draws the value axis in the portfolio currency', async () => {
     const { container } = render(
-      <Dashboard performance={twoPointPerformance()} taxSummary={makeTaxSummary(1234567, 'EUR')} />,
+      <Dashboard
+        performance={makePerformance(1234567, 234567, 0, [1000000, 1234567])}
+        taxSummary={makeTaxSummary(1234567, 'EUR')}
+      />,
     )
     await waitFor(() => expect(moneyAxis(container).length).toBeGreaterThan(0))
 
@@ -157,7 +181,10 @@ describe('Dashboard', () => {
     // The overcorrection check. A fix that dropped the symbol for a bare number would pass
     // the EUR case and quietly make USD portfolios ambiguous instead.
     const { container } = render(
-      <Dashboard performance={twoPointPerformance()} taxSummary={makeTaxSummary(1234567, 'USD')} />,
+      <Dashboard
+        performance={makePerformance(1234567, 234567, 0, [1000000, 1234567])}
+        taxSummary={makeTaxSummary(1234567, 'USD')}
+      />,
     )
     await waitFor(() => expect(moneyAxis(container).length).toBeGreaterThan(0))
 
