@@ -35,6 +35,7 @@ import SellPnlModal from './components/SellPnlModal';
 import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, normalizeAssetList } from './utils/decimal';
 import { apiFetch, API_BASE } from './utils/apiFetch';
 import { deleteAsset } from './utils/assetDelete';
+import { mergeLoadedAssets } from './utils/portfolioMerge';
 import { 
   Portfolio, 
   PortfolioPerformance, 
@@ -247,7 +248,11 @@ export default function App() {
       const res = await apiFetch(`${API_BASE}/portfolios/`);
       if (!res.ok) throw new Error('Failed to fetch portfolios');
       const data = await res.json();
-      setPortfolios(data);
+      // Not `setPortfolios(data)`. This list carries no transaction rows and this fetch
+      // re-runs on every portfolio switch, so it can land after the detail load whose rows
+      // it would erase -- and the asset-delete confirm quotes those rows back to the human.
+      // See `utils/portfolioMerge.ts`.
+      setPortfolios(prev => mergeLoadedAssets(prev, data));
       if (data.length > 0 && !selectedId) {
         setSelectedId(data[0].id);
       }
@@ -286,12 +291,19 @@ export default function App() {
       const txData = await txRes.json();
       setTransactions(normalizeTransactionList(txData));
 
-      // 4. Refresh portfolio object to keep assets list in sync
+      // 4. Refresh portfolio object to keep assets list in sync.
+      //
+      // This one used to be `if (portfolioRes.ok)` with no else, which was harmless while
+      // nothing read the payload it fills in. The asset-delete confirm does now: it quotes
+      // `asset.transactions` back to the human as the number about to be destroyed, and
+      // `GET /portfolios/` — the list that first populates this state — answers every
+      // asset with `transactions: []`. So a step 4 that quietly failed left every asset
+      // looking empty until the next good load, and the dialog would have promised an
+      // emptiness it had not checked. Fail like the three steps above it instead.
       const portfolioRes = await apiFetch(`${API_BASE}/portfolios/${id}`);
-      if (portfolioRes.ok) {
-        const portfolioData = await portfolioRes.json();
-        setPortfolios(prev => prev.map(p => p.id === id ? { ...p, assets: normalizeAssetList(portfolioData.assets) } : p));
-      }
+      if (!portfolioRes.ok) throw new Error('Failed to load portfolio assets');
+      const portfolioData = await portfolioRes.json();
+      setPortfolios(prev => prev.map(p => p.id === id ? { ...p, assets: normalizeAssetList(portfolioData.assets) } : p));
 
       setLoading(false);
     } catch (err) {
@@ -417,10 +429,10 @@ export default function App() {
   };
 
   const handleDeleteAsset = async (assetId: number, symbol: string, transactionIds: number[]) => {
-    // The two-request flow, and the confirm it needs, live in `utils/assetDelete.ts` so
-    // they can be tested without a rendered App. This function only decides what a human
-    // sees, and it leaves no spinner running on any path — including the success path
-    // with nothing selected, where `fetchPortfolioData` never runs to clear it.
+    // The confirm and the request that follows it live in `utils/assetDelete.ts` so they
+    // can be tested without a rendered App. This function only decides what a human sees,
+    // and it leaves no spinner running on any path — including the success path with
+    // nothing selected, where `fetchPortfolioData` never runs to clear it.
     setLoading(true);
     try {
       const outcome = await deleteAsset(assetId, symbol, transactionIds);
@@ -432,11 +444,18 @@ export default function App() {
         // The ids this attempt named are stale, so repeating it with the same list fails
         // the same way. Reload before offering "try again" — the retry has to name what
         // is actually on the server now, not what was here when the page rendered.
+        // Unlike the confirm, this sentence may state a server fact: the server just
+        // refused on exactly that ground, so it is earned rather than assumed.
+        //
+        // Reload *first*, then say so. The sentence below claims the list has been
+        // refreshed, and an alert raised before the refetch is a claim about work that has
+        // not happened yet — the human reads "refreshed; delete it again" over a screen
+        // still showing the stale rows.
+        if (selectedId) await fetchPortfolioData(selectedId);
         alert(
-          'The transactions on that asset changed while you were deciding — nothing was ' +
+          'That asset no longer holds the transactions this screen showed — nothing was ' +
             'deleted. The list has been refreshed; delete it again if you still want to.',
         );
-        if (selectedId) await fetchPortfolioData(selectedId);
       } else if (outcome.kind === 'failed') {
         alert(`Error deleting asset: ${outcome.reason}`);
       }

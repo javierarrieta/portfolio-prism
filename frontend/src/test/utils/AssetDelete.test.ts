@@ -1,13 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { deleteAsset, confirmMessage, type AssetDeleteOutcome } from '../../utils/assetDelete';
+import { deleteAsset, confirmMessage, emptyAssetMessage, type AssetDeleteOutcome } from '../../utils/assetDelete';
 
 /**
  * The asset-delete flow, and specifically the part of it that destroys tax history.
  *
- * What this file replaced: one `DELETE`, a dialog promising "All associated transactions
- * will be removed", and a 500 when the schema refused — because `transactions.asset_id`
- * has no `ON DELETE CASCADE` and the promise was never true. The flow is two requests
- * now, and the interesting failures are all about what happens *between* them.
+ * What this file replaced, in two steps. First: one `DELETE`, a dialog promising "All
+ * associated transactions will be removed", and a 500 when the schema refused — because
+ * `transactions.asset_id` has no `ON DELETE CASCADE` and the promise was never true.
+ * Then, in the rewrite that fixed that: the dialog moved *after* a probe request, so the
+ * confirmation waited on a network round-trip and a slow one looked like a dead button.
+ * Both mistakes are pinned here — the second one by `the dialog opens before a single
+ * byte is sent`, which is the only test in the suite that looks at the order rather than
+ * the outcome.
  */
 
 interface Recorded {
@@ -25,7 +29,7 @@ function reply(status: number, body?: unknown) {
 }
 
 /**
- * @param replies one per request, in order
+ * @param replies one per request, in order; the last one repeats
  */
 function transport(...replies: Response[]) {
   const calls: Recorded[] = [];
@@ -42,11 +46,49 @@ function transport(...replies: Response[]) {
 const IDS = [11, 12, 13];
 
 describe('deleteAsset', () => {
-  it('asks before an empty asset is deleted, then deletes on the probe', async () => {
-    // The probe is not a read: an empty asset is deleted by it. A click on a trash icon
-    // is not a confirmation, and the flow this replaced confirmed on every delete.
-    const { calls, fn } = transport(reply(204));
+  it('the dialog opens before a single byte is sent', async () => {
+    // The regression this whole file exists for now. A confirm that waits on a request is
+    // a confirm the browser may suppress and the user may read as a dead button, so the
+    // contract is not just "question before network" — it is "question in the click's own
+    // task", because that is what a native dialog needs and what makes a click visibly
+    // answered.
+    const order: string[] = [];
+    const { fn } = transport(reply(204));
+
+    const pending = deleteAsset(7, 'VTI', IDS, () => {
+      order.push('confirm');
+      return true;
+    }, async (input, init) => {
+      order.push('fetch');
+      return fn(input, init);
+    });
+
+    // No `await` between the call and this line, which is the whole point: `deleteAsset`
+    // has already run the confirm before it reaches its first `await`. Relative order
+    // alone would not prove it — `['confirm', 'fetch']` is also what you get if an
+    // `await` sits in front of the confirm, and that is exactly the shipped bug. Putting
+    // a `await new Promise(r => setTimeout(r, 250))` above the confirm fails here with
+    // `expected undefined to be 'confirm'`.
+    expect(order[0]).toBe('confirm');
+    await pending;
+    expect(order).toEqual(['confirm', 'fetch']);
+  });
+
+  it('sends nothing at all when the human says no', async () => {
+    for (const ids of [IDS, []]) {
+      const { calls, fn } = transport(reply(204));
+      const out = await deleteAsset(7, 'VTI', ids, () => false, fn);
+      expect(out).toEqual({ kind: 'cancelled' });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('asks what an empty asset is giving up, then deletes it', async () => {
+    // An empty asset is deleted by the same authorized call as any other, with an empty
+    // id list — the server's set equality holds against nothing. It is still confirmed:
+    // a click on a trash icon has never been a confirmation.
     const asked: string[] = [];
+    const { calls, fn } = transport(reply(204));
 
     const out = await deleteAsset(7, 'VTI', [], (m) => {
       asked.push(m);
@@ -55,48 +97,17 @@ describe('deleteAsset', () => {
 
     expect(out).toEqual({ kind: 'deleted' });
     expect(asked).toHaveLength(1);
-    expect(asked[0]).toContain('VTI has no transactions');
+    expect(asked[0]).toContain('VTI');
+    expect(asked[0]).toContain('no transactions');
+    expect(asked[0]).toContain('cannot be undone');
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe('DELETE');
-    expect(calls[0].body).toBeUndefined();
+    expect(JSON.parse(calls[0].body!)).toEqual({ transaction_ids: [] });
   });
 
-  it('sends nothing at all when an empty asset is declined', async () => {
-    // Declining has to mean no request, not "ask the server whether it is safe".
+  it('names the ids it was shown, in one request', async () => {
+    const asked: string[] = [];
     const { calls, fn } = transport(reply(204));
-
-    const out = await deleteAsset(7, 'VTI', [], () => false, fn);
-
-    expect(out).toEqual({ kind: 'cancelled' });
-    expect(calls).toHaveLength(0);
-  });
-
-  it('asks again when the server contradicts the browser about an empty asset', async () => {
-    // The one two-dialog case, and the only one worth having: the browser believed there
-    // was nothing under the asset and the server says there are 4. The second dialog is
-    // the server's number, which is the one the delete acts on.
-    const { fn } = transport(
-      reply(409, { error: 'asset_not_empty', detail: '4 transaction(s)…', transactions: 4 }),
-      reply(204),
-    );
-    const asked: string[] = [];
-
-    const out = await deleteAsset(7, 'VTI', [], (m) => {
-      asked.push(m);
-      return true;
-    }, fn);
-
-    expect(out).toEqual({ kind: 'deleted' });
-    expect(asked).toHaveLength(2);
-    expect(asked[1]).toContain('4 transactions');
-  });
-
-  it('asks, then names the ids it was shown', async () => {
-    const { calls, fn } = transport(
-      reply(409, { error: 'asset_not_empty', detail: '3 transaction(s)…', transactions: 3 }),
-      reply(204),
-    );
-    const asked: string[] = [];
 
     const out = await deleteAsset(7, 'VTI', IDS, (m) => {
       asked.push(m);
@@ -104,134 +115,137 @@ describe('deleteAsset', () => {
     }, fn);
 
     expect(out).toEqual({ kind: 'deleted' });
-    expect(calls).toHaveLength(2);
-    expect(asked).toHaveLength(1);
-    expect(JSON.parse(calls[1].body ?? '{}')).toEqual({ transaction_ids: IDS });
-  });
-
-  it('sends the count the server reported, not the length of the client list', async () => {
-    // The client's copy is a rendering, and it can be stale. The number a human confirms
-    // against has to be the number the delete will act on.
-    const { fn } = transport(
-      reply(409, { error: 'asset_not_empty', detail: '9 transaction(s)…', transactions: 9 }),
-      reply(204),
-    );
-    const asked: string[] = [];
-
-    await deleteAsset(7, 'VTI', IDS, (m) => {
-      asked.push(m);
-      return true;
-    }, fn);
-
-    expect(asked[0]).toContain('9 transactions');
-    expect(asked[0]).not.toContain('3 transactions');
-  });
-
-  it('sends nothing when the human says no', async () => {
-    const { calls, fn } = transport(
-      reply(409, { error: 'asset_not_empty', detail: '3 transaction(s)…', transactions: 3 }),
-      reply(204),
-    );
-
-    const out = await deleteAsset(7, 'VTI', IDS, () => false, fn);
-
-    expect(out).toEqual({ kind: 'cancelled' });
+    expect(asked).toEqual([confirmMessage('VTI', 3)]);
     expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('/api/assets/7');
+    expect(JSON.parse(calls[0].body!)).toEqual({ transaction_ids: IDS });
+  });
+
+  it('confirms exactly the count it is about to send', async () => {
+    // The safety of the whole flow is that the number in the message and the set in the
+    // body are the same number. Drift between them is the bug the two-request flow had.
+    for (const ids of [[5], [5, 6], [5, 6, 7, 8]]) {
+      const { calls, fn } = transport(reply(204));
+      const asked: string[] = [];
+      await deleteAsset(7, 'VTI', ids, (m) => {
+        asked.push(m);
+        return true;
+      }, fn);
+      // Asserted after the call, not inside the dialog: a flow that never asked would
+      // otherwise fail here only by accident.
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toContain(`shows ${ids.length} transaction${ids.length === 1 ? '' : 's'} for VTI.`);
+      expect(JSON.parse(calls[0].body!).transaction_ids).toEqual(ids);
+    }
   });
 
   it('reports a changed set as changed, not as a failure to retry blindly', async () => {
-    // The race the id list exists to close: something wrote between the look and the
-    // delete. The refusal is the correct outcome; the claim here is that it arrives as
-    // its own kind, because the remedy is a refetch and not another attempt with the
-    // same stale ids.
-    const { fn } = transport(
-      reply(409, { error: 'asset_not_empty', detail: '3 transaction(s)…', transactions: 3 }),
-      reply(409, { error: 'asset_changed', detail: 'the asset now has 4…', transactions: 4 }),
-    );
-
-    const out: AssetDeleteOutcome = await deleteAsset(7, 'VTI', IDS, () => true, fn);
-
+    // The rows moved between the look and the click. The remedy is a refetch, so the
+    // outcome has to be distinguishable from a plain failure the caller would retry.
+    const { fn } = transport(reply(409, { error: 'asset_changed', detail: 'the asset now has 5 transaction(s)', transactions: 5 }));
+    const out = await deleteAsset(7, 'VTI', IDS, () => true, fn);
     expect(out).toEqual({ kind: 'changed' });
   });
 
-  it('says nothing was deleted when the server could not read the request', async () => {
-    // A 400 from a body the server refused to parse is not "Failed to delete asset": the
-    // caller deserves to know the refusal came before anything was touched.
-    const { fn } = transport(
-      reply(409, { error: 'asset_not_empty', detail: '3 transaction(s)…', transactions: 3 }),
-      reply(400, { error: 'malformed_body', detail: 'not JSON' }),
+  it('reports a server that contradicts an empty list as changed', async () => {
+    // The case the two-request flow used to catch with a second dialog: this screen showed
+    // nothing under the asset and the server has four rows. Naming nothing fails the set
+    // equality, so the answer is `changed` — a refetch, never a deletion of four rows
+    // nobody was shown. This is the whole reason the empty confirm is allowed to quote the
+    // client's count at all.
+    const { calls, fn } = transport(
+      reply(409, { error: 'asset_changed', detail: 'the asset now has 4 transaction(s)', transactions: 4 }),
     );
+    const out = await deleteAsset(7, 'VTI', [], () => true, fn);
 
+    expect(out).toEqual({ kind: 'changed' });
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0].body!)).toEqual({ transaction_ids: [] });
+  });
+
+  it('does not read just any conflict as a changed set', async () => {
+    // A 409 that is not `asset_changed` is not permission to refresh and try again.
+    // Notably this is `asset_not_empty` — the answer to a bodiless probe this client no
+    // longer sends. If a body ever went missing on the way, the safe reading is "failed",
+    // not "the server wants the transactions gone".
+    for (const error of ['asset_not_empty', 'something_else']) {
+      const { fn } = transport(reply(409, { error, detail: 'no' }));
+      const out = await deleteAsset(7, 'VTI', IDS, () => true, fn);
+      expect(out).toEqual({ kind: 'failed', reason: 'Failed to delete asset' });
+    }
+  });
+
+  it('says nothing was deleted when the server could not read the request', async () => {
+    const { fn } = transport(reply(400, { error: 'malformed_body', detail: 'the body was not `{"transaction_ids":[…]}` JSON' }));
     const out = await deleteAsset(7, 'VTI', IDS, () => true, fn);
-
-    expect(out.kind === 'failed' && out.reason).toContain('could not read the request');
+    expect(out).toEqual({ kind: 'failed', reason: 'the server could not read the request — nothing was deleted' });
   });
 
   it('names a refused foreign transaction instead of paraphrasing it away', async () => {
-    const { fn } = transport(
-      reply(409, { error: 'asset_not_empty', detail: '3 transaction(s)…', transactions: 3 }),
-      reply(400, { error: 'foreign_transaction', detail: 'transaction 99 is not asset 7’s' }),
-    );
-
+    const { fn } = transport(reply(400, { error: 'foreign_transaction', detail: 'transaction 99 is not a transaction of asset 7' }));
     const out = await deleteAsset(7, 'VTI', IDS, () => true, fn);
-
-    expect(out.kind === 'failed' && out.reason).toContain('did not belong to this asset');
+    expect(out).toEqual({ kind: 'failed', reason: 'the server refused because a transaction did not belong to this asset — nothing was deleted' });
   });
 
-  it('does not offer a confirm for a refusal that is not a question', async () => {
-    // A 404 is not "tell me more about your decision". Putting a confirm in front of an
-    // inactionable error is how a user ends up clicking through into a failure.
-    const { calls, fn } = transport(reply(404, { error: 'not_found' }));
-    const asked: string[] = [];
-
-    const out = await deleteAsset(7, 'VTI', IDS, (m) => {
-      asked.push(m);
-      return true;
-    }, fn);
-
-    expect(out).toEqual({ kind: 'failed', reason: 'Failed to delete asset' });
-    expect(asked).toEqual([]);
-    expect(calls).toHaveLength(1);
-  });
-
-  it('does not read just any conflict as permission to cascade', async () => {
-    // The half the 404 case cannot reach: a 409 that is *not* "this asset still has
-    // transactions". Treating every conflict as that one would put a "delete N
-    // transactions?" dialog in front of an unrelated conflict and then send a cascade
-    // nobody authorized against the reason the server actually gave.
-    const { calls, fn } = transport(reply(409, { error: 'something_else', detail: 'unrelated' }));
-    const asked: string[] = [];
-
-    const out = await deleteAsset(7, 'VTI', IDS, (m) => {
-      asked.push(m);
-      return true;
-    }, fn);
-
-    expect(out.kind).toBe('failed');
-    expect(asked).toEqual([]);
-    expect(calls).toHaveLength(1);
+  it('asks exactly once, before the response, whatever the answer is', async () => {
+    // One dialog, always. A 403, a 404 or a 500 is not something a human can approve past,
+    // and the old flow's second dialog used to sit in front of exactly that.
+    for (const status of [403, 404, 500]) {
+      let asks = 0;
+      const { fn } = transport(reply(status, { error: 'no' }));
+      const out = await deleteAsset(7, 'VTI', IDS, () => {
+        asks += 1;
+        return true;
+      }, fn);
+      expect(asks).toBe(1);
+      expect(out).toEqual({ kind: 'failed', reason: 'Failed to delete asset' });
+    }
   });
 
   it('survives a transport failure without claiming success', async () => {
-    const fn = (async () => {
-      throw new Error('network down');
-    }) as unknown as typeof fetch;
-
-    const out = await deleteAsset(7, 'VTI', IDS, () => true, fn);
+    const out: AssetDeleteOutcome = await deleteAsset(7, 'VTI', IDS, () => true, () => {
+      throw new Error('offline');
+    });
     expect(out).toEqual({ kind: 'failed', reason: 'Failed to delete asset' });
   });
 });
 
 describe('confirmMessage', () => {
   it('says what is being destroyed, in numbers', () => {
-    const m = confirmMessage('DEGIRO AAPL', 412);
-    expect(m).toContain('DEGIRO AAPL');
-    expect(m).toContain('412 transactions');
-    expect(m).toContain('tax lots');
-    expect(m).toContain('cannot be undone');
+    const msg = confirmMessage('VTI', 412);
+    expect(msg).toContain('VTI');
+    expect(msg).toContain('412 transactions');
+    expect(msg).toContain('tax lots');
+    expect(msg).toContain('cannot be undone');
+  });
+
+  it('claims only what the screen can know', () => {
+    // The same stance as `emptyAssetMessage`, and for the same reason: the count is the
+    // caller's array, and a full array is as much a rendering as an empty one. Nothing on
+    // the holdings table prints a transaction count, so a human cannot recount this number
+    // either — the client gets to say what it is showing, and the server gets to say
+    // whether that is still what it holds.
+    const msg = confirmMessage('VTI', 412);
+    expect(msg).toContain('This screen shows 412 transactions for VTI.');
+    expect(msg).not.toContain('has 412 transactions');
   });
 
   it('is not "1 transactions"', () => {
-    expect(confirmMessage('VTI', 1)).toContain('1 transaction.');
+    expect(confirmMessage('VTI', 1)).toContain('1 transaction for VTI.');
+    expect(confirmMessage('VTI', 2)).toContain('2 transactions for VTI.');
+  });
+});
+
+describe('emptyAssetMessage', () => {
+  it('claims only what the screen can know', () => {
+    // The count this flow confirms against is rendered state, and `GET /portfolios/`
+    // answers every asset with `transactions: []`, so an empty list is not proof of an
+    // empty asset. "has no transactions" would be a fact this client cannot check; "this
+    // screen shows no transactions" is one it can. The server is the one that gets to say
+    // otherwise, and it does so with `asset_changed`.
+    const msg = emptyAssetMessage('VTI');
+    expect(msg).toContain('This screen shows no transactions');
+    expect(msg).not.toContain('has no transactions');
+    expect(msg).toContain('cannot be undone');
   });
 });
