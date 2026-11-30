@@ -11,7 +11,7 @@ Full-stack portfolio management application with tax lot tracking (FIFO/LIFO/Hyb
 
 ```bash
 # Install prerequisites
-# Rust toolchain, Node.js 20+
+# Rust toolchain, Node.js 24 — the major frontend/Dockerfile builds on
 
 # Run everything (backend on :8000, frontend on :5173)
 ./start.sh
