@@ -932,10 +932,10 @@ impl TaxLotEngine {
         }
 
         let mut fx_rate_date_used = None;
-        // Case-insensitive on purpose, to match `get_rate`'s own identity rule
-        // (it uppercases and short-circuits equal currencies): an asset stored as "usd" in a "USD" portfolio
-        // needs no conversion, and `get_rate` short-circuits it to rate 1 with
-        // `date_used = valuation_date`. A plain `!=` here would take the branch and then
+        // Case-insensitive on purpose, to match `get_rate`'s own identity rule: it
+        // uppercases both sides and short-circuits equal currencies. An asset stored as
+        // "usd" in a "USD" portfolio needs no conversion, and `get_rate` returns rate 1
+        // with `date_used = valuation_date`. A plain `!=` here would take the branch and then
         // report `fx_rate_date_used = Some(valuation_date)` — "a conversion happened on
         // this date" when none did. Money is unaffected either way; only the provenance
         // cell would lie. `replay` (:621) and `calculate_lots` (:778) still use a plain

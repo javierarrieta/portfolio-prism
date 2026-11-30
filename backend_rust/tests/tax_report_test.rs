@@ -16,7 +16,9 @@ use backend_rust::models::{Asset, Portfolio, Transaction};
 use backend_rust::schemas::{DatedLot, LotMatch, PriceSource, ReportRow, RowKind, SellBreakdown};
 use backend_rust::services::currency_service::PricingError;
 use chrono::{DateTime, NaiveDate, Utc};
-use common::{build_rocket, build_rocket_pricing, db_with_user, offline_pricing_service, seed_split_sync};
+use common::{
+    build_rocket, build_rocket_pricing, db_with_user, offline_pricing_service, seed_split_sync,
+};
 use common::MockYahoo;
 use rocket::http::Status;
 use rocket::local::asynchronous::Client;

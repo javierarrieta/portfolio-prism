@@ -26,12 +26,17 @@ use std::thread::JoinHandle;
 /// test is the one production sees. `chart.result` is a `Vec` in the deserialising
 /// struct, so a real 404 never reaches the parser — the status check returns first,
 /// exactly as it does against the live host.
-const YAHOO_NOT_FOUND: &str = r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#;
+///
+/// `pub` because the classifier's own table asserts against this same body. Two copies of
+/// a fixture described as "copied from a live response" is how the two drift apart.
+pub const YAHOO_NOT_FOUND: &str = r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#;
 
 /// A Yahoo 5xx. It is a chart envelope whose `error.code` is *not* `Not Found`, so a
 /// test that reaches an outage through this body also proves the classifier keys on the
 /// status and the code together rather than on the envelope's presence.
-const YAHOO_UNAVAILABLE: &str = r#"{"chart":{"result":null,"error":{"code":"internal.server.error","description":"The service is temporarily unavailable"}}}"#;
+///
+/// `pub` for the same reason as [`YAHOO_NOT_FOUND`].
+pub const YAHOO_UNAVAILABLE: &str = r#"{"chart":{"result":null,"error":{"code":"internal.server.error","description":"The service is temporarily unavailable"}}}"#;
 
 /// A stand-in for the Yahoo chart API, on an ephemeral loopback port.
 ///

@@ -22,7 +22,9 @@ mod common;
 
 use backend_rust::engines::stats_engine::StatsEngine;
 use backend_rust::models::{Asset, Transaction};
-use backend_rust::services::currency_service::{CurrencyService, PricingError, PRICE_WINDOW_FRESH_DAYS};
+use backend_rust::services::currency_service::{
+    CurrencyService, PricingError, PRICE_WINDOW_FRESH_DAYS,
+};
 use chrono::{DateTime, Utc};
 use common::MockYahoo;
 use rust_decimal::Decimal;

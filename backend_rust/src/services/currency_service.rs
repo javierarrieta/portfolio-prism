@@ -1123,11 +1123,8 @@ impl CurrencyService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_provider::{YAHOO_NOT_FOUND, YAHOO_UNAVAILABLE};
     use std::str::FromStr;
-
-    /// Yahoo's own 404 envelope, copied from a live response for a ticker it does not
-    /// know.
-    const YAHOO_NOT_FOUND: &str = r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#;
 
     #[test]
     fn an_unknown_symbol_404_is_no_data_and_every_other_failure_is_an_outage() {
@@ -1139,17 +1136,24 @@ mod tests {
 
         // Everything else stays an outage, including a 404 that does not carry Yahoo's
         // envelope: that is what a proxy fronting `YAHOO_BASE_URL` answers when the
-        // endpoint has moved, and retrying that is the right first guess. The last two
-        // rows pin that the split keys on the status *and* the code together — a 5xx
-        // wearing the not-found envelope is still an outage.
+        // endpoint has moved, and retrying that is the right first guess. The flat
+        // `{"error": …}` row pins that the envelope must be nested under `chart` — that
+        // shape is another endpoint's, and guessing on it would turn a real outage into a
+        // confident "your symbol is wrong". The two 5xx rows pin that the split keys on
+        // the status *and* the code together: a 5xx wearing the not-found envelope is
+        // still an outage.
+        //
+        // The 429 row is the truth table being complete, not a live path: a 429 is
+        // consumed by `fetch_with_retry`, which gives up with its own "Max retries
+        // exceeded" and never asks this function what to make of it. It stays because the
+        // function is total, and because "a rate limit is an outage" is the rule worth
+        // pinning wherever it can be pinned cheaply. The live path costs three backoff
+        // sleeps to reach, which is the same reason a refused connection is unpinned.
         for (status, body) in [
             (reqwest::StatusCode::NOT_FOUND, "<html>404 Not Found</html>"),
             (reqwest::StatusCode::NOT_FOUND, r#"{"error":{"code":"Not Found"}}"#),
             (reqwest::StatusCode::INTERNAL_SERVER_ERROR, YAHOO_NOT_FOUND),
-            (
-                reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"chart":{"result":null,"error":{"code":"internal.server.error","description":"The service is temporarily unavailable"}}}"#,
-            ),
+            (reqwest::StatusCode::SERVICE_UNAVAILABLE, YAHOO_UNAVAILABLE),
             (reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
         ] {
             match classify_chart_failure(status, body) {

@@ -418,7 +418,7 @@ pub async fn get_transaction_sell_pnl(
     let threshold_val = threshold_days.unwrap_or(30);
     // Case-insensitive, deliberately, to match the two places that actually decide whether a
     // conversion is needed: `get_rate` uppercases both sides before comparing, and
-    // `replay_at` uses `eq_ignore_ascii_case` (`tax_engine.rs:940`). A case-sensitive `!=`
+    // `replay_at` compares with `eq_ignore_ascii_case`. A case-sensitive `!=`
     // here takes the FX branch for an asset stored `usd` in a `USD` portfolio, demands a
     // `USDUSD=X` series that does not exist, and refuses with 422/503 a report the undated
     // path serves without complaint.
