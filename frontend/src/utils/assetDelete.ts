@@ -1,29 +1,33 @@
 import { apiFetch, API_BASE } from './apiFetch';
 
 /**
- * Deleting an asset, and the two requests it takes.
+ * Deleting an asset: one question, asked inside the click, and one request.
  *
  * The schema will not cascade quietly: `transactions.asset_id` references `assets(id)`
  * with no `ON DELETE CASCADE`, so an asset with transactions cannot be removed from
  * underneath them. The dialog used to promise "All associated transactions will be
  * removed" and then failed with a 500 — the promise was the bug, not the failure.
  *
- * So the flow asks, shows a human what is about to be destroyed, and then authorizes
- * the specific rows:
+ * So the flow says, in numbers, what is about to be destroyed, and then authorizes the
+ * specific rows: `DELETE /assets/<id>` naming the transaction ids this screen is
+ * showing. The server deletes exactly those and refuses if the set no longer matches,
+ * so a stale list here costs a retry, never a surprise deletion.
  *
- * 1. If the browser's copy says the asset is empty, confirm that first — the probe below
- *    *deletes* an empty asset, and a click on a trash icon has never been a confirmation.
- * 2. `DELETE /assets/<id>` with no body. If the asset is empty the server deletes it and
- *    answers 204. If it is not, the server answers 409 with the count **it** has.
- * 3. The human confirms against that count — not against one rendered from a list the
- *    browser may have had open for ten minutes.
- * 4. `DELETE /assets/<id>` again, naming the transaction ids. The server deletes exactly
- *    those, and refuses if the set no longer matches, so a transaction that arrived
- *    between the look and the delete is a refusal rather than a casualty.
+ * **The confirm is synchronous and precedes every request.** It used to sit after a
+ * bodiless probe `DELETE`, which made the dialog wait on a network round-trip: on a
+ * cold connection the click simply looked dead — the report this came from was
+ * "clicking delete does nothing, it just sits there" — and a probe that failed outright
+ * replaced the question with an error. A confirmation that arrives late is
+ * indistinguishable from one that never arrives, so the question now has no `await` in
+ * front of it and no network in front of it either.
  *
- * Two dialogs happen in exactly one case: the browser believed the asset was empty and
- * the server says it is not. That is the browser being wrong about its own data, and a
- * second look is the correct price for it.
+ * The probe went with the reason it existed. It was there to fetch the server's count so
+ * the human could confirm a number the browser had not rendered; asked synchronously,
+ * the dialog cannot show a number a probe returned. What was left was a round-trip whose
+ * only job was to notice that the rows had moved — which the delete itself already
+ * notices, with the same answer (`asset_changed`) and the same remedy (refresh, then ask
+ * again). The endpoint still accepts a bodiless `DELETE` as the question, for any client
+ * that wants to ask before committing; nothing in this app does.
  *
  * `confirmDialog` and `fetchImpl` are parameters rather than globals for the same reason
  * `csv.ts` takes a fetch: the destructive decision is the thing worth testing, and it
@@ -32,12 +36,12 @@ import { apiFetch, API_BASE } from './apiFetch';
 export type AssetDeleteOutcome =
   /** The asset is gone. */
   | { kind: 'deleted' }
-  /** A human said no. Nothing was sent, or nothing after the question. */
+  /** A human said no. Nothing was sent. */
   | { kind: 'cancelled' }
   /**
-   * The rows moved while the human was deciding, so the ids this module has are no
-   * longer the ids on the server. Retrying with the same list fails the same way — the
-   * caller has to refetch before a second attempt can mean anything.
+   * The rows on the server are not the rows this screen showed, so the ids this module
+   * has are no longer the ids on the server. Retrying with the same list fails the same
+   * way — the caller has to refetch before a second attempt can mean anything.
    */
   | { kind: 'changed' }
   | { kind: 'failed'; reason: string };
@@ -58,11 +62,11 @@ export function confirmMessage(symbol: string, transactions: number): string {
 }
 
 /**
- * What a human agrees to when the browser believes there is nothing under the asset.
+ * What a human agrees to when this screen shows nothing under the asset.
  *
- * Needed because the probe is not a read: an empty asset is deleted by it. Without this
- * the flow deletes on the first click, which is one click fewer than the flow this
- * function replaced ever allowed.
+ * A separate message because the thing being given up is different — no lots, no P&L —
+ * and because "has 0 transactions" is not something anyone should have to parse while
+ * deciding whether to destroy a holding.
  */
 export function emptyAssetMessage(symbol: string): string {
   return `${symbol} has no transactions. Deleting the asset removes it. This cannot be undone.`;
@@ -90,39 +94,23 @@ export async function deleteAsset(
   confirmDialog: (message: string) => boolean = confirm,
   fetchImpl: typeof apiFetch = apiFetch,
 ): Promise<AssetDeleteOutcome> {
-  const url = `${API_BASE}/assets/${assetId}`;
   const failed = (reason: string): AssetDeleteOutcome => ({ kind: 'failed', reason });
 
-  // The probe deletes an empty asset, so it cannot also be the thing that asks.
-  if (transactionIds.length === 0 && !confirmDialog(emptyAssetMessage(symbol))) {
-    return { kind: 'cancelled' };
-  }
-
-  let probe: Response;
-  try {
-    probe = await fetchImpl(url, { method: 'DELETE' });
-  } catch {
-    return failed('Failed to delete asset');
-  }
-  if (probe.ok) return { kind: 'deleted' };
-
-  const probeBody = (await probe.json().catch(() => null)) as ErrorBody | null;
-
-  // Only the "this asset still has transactions" refusal is recoverable by asking a
-  // human. A 404, a 403, or a 500 is not a question, and pretending otherwise would put
-  // a confirm dialog in front of an error the user cannot act on.
-  if (probe.status !== 409 || probeBody?.error !== 'asset_not_empty') {
-    return failed(failureReason(probe.status, probeBody));
-  }
-
-  // The server's count when it has one. Falling back to the client's list is a last
-  // resort for a body that arrived without the field, not the normal path.
-  const count = probeBody.transactions ?? transactionIds.length;
-  if (!confirmDialog(confirmMessage(symbol, count))) return { kind: 'cancelled' };
+  // The question, with nothing before it: no `await`, no request, no round-trip. This is
+  // the user-activation window a native dialog wants, and it is also the only way the
+  // click is ever visibly *answered*.
+  //
+  // The number offered is the one this screen is showing, which is the number the human
+  // can actually check their eyes against. That is not the caution it sounds like: the
+  // server deletes the named set only if it still matches exactly, so a stale count here
+  // produces `changed` and a refresh rather than a deletion nobody approved.
+  const count = transactionIds.length;
+  const question = count === 0 ? emptyAssetMessage(symbol) : confirmMessage(symbol, count);
+  if (!confirmDialog(question)) return { kind: 'cancelled' };
 
   let res: Response;
   try {
-    res = await fetchImpl(url, {
+    res = await fetchImpl(`${API_BASE}/assets/${assetId}`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ transaction_ids: transactionIds }),
