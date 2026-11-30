@@ -321,12 +321,17 @@ jobs:
         # v4 runs the action itself on Node 20, which GitHub is retiring; the runner
         # prints a warning annotation on every frontend job because of it. v7 targets
         # Node 24 and takes the same inputs used here (`node-version`, `cache`,
-        # `cache-dependency-path`). This is the action's runtime, not the app's —
-        # `node-version: '20'` below stays, because frontend/Dockerfile builds on
-        # node:20-alpine and CI must keep matching the image it tests.
+        # `cache-dependency-path`). That is the action's own runtime, not the app's.
+        #
+        # The version below IS the app's, and it has to be the same major as the
+        # `FROM node:` tag in frontend/Dockerfile. CI that tests an engine the image does
+        # not ship tests nothing — which is how #98 got as far as it did: the pin was
+        # defended by a comment naming the version, so it read as deliberate long after the
+        # version was EOL. NodePin.test.ts now enforces the match from both files, so this
+        # comment no longer has to be believed. Bump the two numbers in one commit.
         uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
@@ -415,12 +420,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Node.js
-        # v7 for the action's own runtime, for the reason recorded on `frontend-tests`. The app
-        # stays on Node 20 because frontend/Dockerfile builds on node:20-alpine and this job has
-        # to match the image it is testing.
+        # v7 for the action's own runtime, for the reason recorded on `frontend-tests`.
+        # The app version below is the same major as frontend/Dockerfile's `FROM node:` tag,
+        # for the reason recorded there and enforced by NodePin.test.ts: this job boots the
+        # real stack and drives a browser at the bundle that image builds, so a different
+        # engine means testing a build nobody ships.
         uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
