@@ -1,12 +1,17 @@
-use rocket::{State, serde::json::Json, http::Status};
+use rocket::{
+    State,
+    data::{self, Data, FromData, Limits},
+    http::Status,
+    outcome::Outcome,
+    request::Request,
+    serde::json::Json,
+};
 use crate::db::DbPool;
 use crate::models::{Asset, Transaction};
-use crate::schemas::{AssetCreate, AssetOut, AssetUpdate, TransactionCreate, TransactionOut};
-use crate::api_routes::lookup::is_valid_isin;
+use crate::schemas::{ApiError, AssetCreate, AssetDeleteConfirm, AssetOut, AssetUpdate, TransactionCreate, TransactionOut};
 use crate::services::currency_service::CurrencyService;
 use crate::access::{require, require_asset, require_asset_in, require_transaction, Access};
 use crate::auth::guard::AuthedUser;
-use rust_decimal::Decimal;
 
 #[utoipa::path(
     post,
@@ -22,7 +27,7 @@ pub async fn create_asset(
     user: AuthedUser,
     portfolio_id: i64,
     pool: &State<DbPool>,
-    _currency_service: &State<CurrencyService>,
+    _currency_service: &State<std::sync::Arc<CurrencyService>>,
     asset: Json<AssetCreate>
 ) -> Result<Json<AssetOut>, Status> {
     // This also fixes a pre-existing hole: the insert used to accept any
@@ -30,62 +35,12 @@ pub async fn create_asset(
     // exist. A nonexistent portfolio is now 404 instead of 201-with-a-dangling-row.
     require(pool.inner(), user.id, portfolio_id, Access::Editor).await?;
 
-    let existing = sqlx::query_as!(
-        Asset,
-        "SELECT * FROM assets WHERE portfolio_id = $1 AND symbol = $2",
-        portfolio_id,
-        asset.symbol.to_uppercase()
-    )
-    .fetch_optional(pool.inner())
-    .await
-    .map_err(|_| Status::InternalServerError)?;
-
-    if existing.is_some() {
-        return Err(Status::BadRequest);
-    }
-
-    if !asset.isin.is_empty() {
-        let isin_upper = asset.isin.to_uppercase();
-        if !is_valid_isin(&isin_upper) {
-            return Err(Status::BadRequest);
-        }
-        // `assets.id` is BIGINT; reading it as `i32` is a runtime mismatched-types
-        // error under sqlx-postgres, not a compile error. The value is only tested for
-        // presence, but the row still has to decode.
-        let isin_exists: Option<i64> = sqlx::query_scalar!(
-            "SELECT id FROM assets WHERE portfolio_id = $1 AND isin = $2",
-            portfolio_id,
-            &isin_upper
-        )
-        .fetch_optional(pool.inner())
+    let mut conn = pool
+        .inner()
+        .acquire()
         .await
         .map_err(|_| Status::InternalServerError)?;
-        if isin_exists.is_some() {
-            return Err(Status::Conflict);
-        }
-    }
-
-    let resolved_currency = if asset.currency.is_empty() {
-        CurrencyService::detect_currency(&asset.symbol)
-    } else {
-        asset.currency.clone()
-    };
-
-    let res = sqlx::query_as!(
-        Asset,
-        "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
-        portfolio_id,
-        asset.symbol.to_uppercase(),
-        &asset.name,
-        asset.asset_type.to_uppercase(),
-        asset.sector.as_deref(),
-        &resolved_currency,
-        if asset.isin.is_empty() { None } else { Some(asset.isin.to_uppercase()) }
-    )
-    .fetch_one(pool.inner())
-    .await
-    .map_err(|_| Status::InternalServerError)?;
+    let res = crate::services::assets::insert(&mut conn, portfolio_id, &asset).await?;
 
     Ok(Json(AssetOut {
         id: res.id,
@@ -157,48 +112,311 @@ pub async fn update_asset(
     }
 }
 
+/// The body of `DELETE /api/assets/<id>`, in the three states the route must tell apart.
+///
+/// Rocket's own `Option<Json<T>>` collapses all three into `None` (`rocket-0.5.1`,
+/// `data/from_data.rs`: `Error(..) | Forward(..) => Success(None)`), and on this route
+/// `None` means "the question". A request whose body failed to parse would therefore be
+/// answered with `409 asset_not_empty`, which reads to a programmatic caller as "now you
+/// may proceed" — the opposite of what happened. The safe half of that behaviour is kept
+/// (a body that did not parse deletes nothing); only the silence about it goes.
+///
+/// The content type is deliberately not consulted. The parse is the check, and a
+/// destructive endpoint that refuses a well-formed body because the caller forgot a
+/// header is a stricter contract than the rest of this API holds anyone to.
+pub enum DeleteBody {
+    /// No body at all: the question, "may I delete this?"
+    Absent,
+    /// The answer: "yes, exactly these rows."
+    Confirmed(Vec<i64>),
+    /// A body arrived and it was not `{"transaction_ids":[…]}` JSON, or it was too large
+    /// to read whole. Nothing was parsed and nothing will be deleted.
+    Malformed,
+}
+
+#[rocket::async_trait]
+impl<'r> FromData<'r> for DeleteBody {
+    type Error = std::convert::Infallible;
+
+    async fn from_data(req: &'r Request<'_>, data: Data<'r>) -> data::Outcome<'r, Self> {
+        // The limit `Json` would have applied, so the bodies this guard cannot read are
+        // the ones `Json` could not have read either.
+        let limit = req.limits().get("json").unwrap_or(Limits::JSON);
+        let capped = match data.open(limit).into_bytes().await {
+            Ok(c) => c,
+            // An I/O failure is not the caller's bad JSON, but it is equally unreadable,
+            // and the answer to an unreadable body is the same either way.
+            Err(_) => return Outcome::Success(DeleteBody::Malformed),
+        };
+        if capped.value.is_empty() {
+            Outcome::Success(DeleteBody::Absent)
+        } else if !capped.is_complete() {
+            Outcome::Success(DeleteBody::Malformed)
+        } else {
+            match serde_json::from_slice::<AssetDeleteConfirm>(&capped.value) {
+                Ok(c) => Outcome::Success(DeleteBody::Confirmed(c.transaction_ids)),
+                Err(_) => Outcome::Success(DeleteBody::Malformed),
+            }
+        }
+    }
+}
+
+/// Postgres' `foreign_key_violation`.
+fn is_fk_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(|d| d.code().as_deref() == Some("23503"))
+}
+
 #[utoipa::path(
     delete,
     path = "/api/assets/<id>",
+    request_body(
+        content = Option<AssetDeleteConfirm>,
+        description = "Required when the asset still has transactions: the exact ids the caller is authorizing. Omit it (or send an empty list for an asset with no transactions) to ask whether the asset can be deleted.",
+        content_type = "application/json"
+    ),
     responses(
         (status = 204, description = "Asset deleted"),
-        (status = 404, description = "Asset not found")
+        (status = 400, description = "The body did not parse, or a named transaction is not this asset's. Nothing was deleted.", body = ApiError),
+        (status = 404, description = "Asset not found", body = ApiError),
+        (status = 409, description = "The asset still has transactions, or the set named no longer matches the asset's. Nothing was deleted.", body = ApiError)
     )
 )]
-#[delete("/assets/<id>")]
-pub async fn delete_asset(user: AuthedUser, id: i64, pool: &State<DbPool>) -> Result<Status, Status> {
-    require_asset(pool.inner(), user.id, id, Access::Owner).await?;
+#[delete("/assets/<id>", data = "<body>")]
+pub async fn delete_asset(
+    user: AuthedUser,
+    id: i64,
+    pool: &State<DbPool>,
+    body: DeleteBody,
+) -> Result<Status, (Status, Json<ApiError>)> {
+    // A bare `Status` used to be the error type here, which is how a foreign-key violation
+    // reached the browser as a nameless 500: the UI could only say "Failed to delete
+    // asset" about a refusal that was really "this asset has transactions". Every refusal
+    // now carries the `{error, detail}` shape `delete_portfolio` and the staged-batch
+    // routes already give theirs.
+    let reject = |status: Status, code: &'static str, detail: String| {
+        (
+            status,
+            Json(ApiError {
+                error: code,
+                detail,
+                transactions: None,
+            }),
+        )
+    };
+    // The count goes as a field as well as in the prose. A UI that lifted the number out
+    // of `detail` would be parsing a sentence to decide what a destructive confirm says,
+    // and the sentence is allowed to change.
+    let reject_count = |status: Status, code: &'static str, detail: String, transactions: usize| {
+        (
+            status,
+            Json(ApiError {
+                error: code,
+                detail,
+                transactions: Some(transactions as i64),
+            }),
+        )
+    };
+    let as_reject = |status: Status| {
+        let code = match status.code {
+            401 => "unauthorized",
+            403 => "forbidden",
+            404 => "not_found",
+            _ => "error",
+        };
+        reject(status, code, status.reason().unwrap_or("refused").to_string())
+    };
 
-    // Both deletes are one transaction. `split_sync.asset_id` references `assets(id)`
-    // and `0001_init.sql` gives it no `ON DELETE CASCADE`, so the throttle row has to
-    // go first. The SQLite table had no foreign key here at all
-    // (`migrate_split_sync_key`, lib.rs:530 at the merge base), so the old order —
-    // asset first, throttle row second — did work, and worked reliably; it was simply
-    // unchecked. The constraint arrived with the Postgres schema and the ordering
-    // became load-bearing, which is what `tests/foreign_keys_test.rs` pins. And the
-    // throttle row has to go first *inside* this transaction: if it went first outside
-    // one, a failed asset delete would still have destroyed it.
-    let mut tx = pool.begin().await.map_err(|_| Status::InternalServerError)?;
+    require_asset(pool.inner(), user.id, id, Access::Owner)
+        .await
+        .map_err(as_reject)?;
 
-    // Drop the asset's split-sync throttle row with it. Not a correctness
-    // requirement — `assets.id` is an identity column, so the id is never handed to a
-    // later asset and a stale row cannot mis-throttle anything. This just stops the
-    // throttle table keeping one permanent row per asset the user ever deleted.
+    // One route answers both halves: no body is the question ("may I delete this?"), a
+    // body is the answer ("yes, these"). `DeleteBody` is what keeps a third state — a
+    // body that arrived and did not parse — from being mistaken for the question.
+    let confirm = match body {
+        DeleteBody::Absent => None,
+        DeleteBody::Confirmed(ids) => Some(ids),
+        DeleteBody::Malformed => {
+            return Err(reject(
+                Status::BadRequest,
+                "malformed_body",
+                "the body was not `{\"transaction_ids\":[…]}` JSON; nothing was deleted".to_string(),
+            ));
+        }
+    };
+
+    // One transaction from here to the end, and it opens by locking the asset row.
+    // `SELECT … FOR UPDATE` is not tidiness: an INSERT into `transactions` takes
+    // `KEY SHARE` on the parent `assets` row, which `FOR UPDATE` conflicts with, so
+    // holding it is what keeps the set read below from growing underneath the delete.
+    // Read the set *outside* the transaction and the race the id list exists to close
+    // comes straight back — a row committed after the read passes the equality check,
+    // is not named so is not deleted, and the asset delete then dies on the foreign key
+    // with a 500. That is the exact nameless-500 failure this route was rewritten to
+    // remove, so the ordering is load-bearing and not stylistic.
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| as_reject(Status::InternalServerError))?;
+
+    // The lock doubles as the existence check: no row to lock means the asset went away
+    // after `require_asset`, which is a 404 and not a delete.
+    if sqlx::query!("SELECT id FROM assets WHERE id = $1 FOR UPDATE", id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| as_reject(Status::InternalServerError))?
+        .is_none()
+    {
+        return Err(as_reject(Status::NotFound));
+    }
+
+    // Read the asset's own transactions, in full, rather than a count. The set is both
+    // halves of the design: it is what a refusal names, and it is what the named set is
+    // checked against. Asking the server rather than trusting the client's copy is the
+    // point — the client's copy is a rendering, and this is the destructive path.
+    // No `ORDER BY`: `have` is sorted below, and a sort on every probe to save a sort on
+    // the rarer half is the wrong trade.
+    let actual: Vec<i64> = sqlx::query_scalar!("SELECT id FROM transactions WHERE asset_id = $1", id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| as_reject(Status::InternalServerError))?;
+
+    let named = match confirm {
+        None => {
+            // The probe. Nothing is deleted on this path, ever.
+            if actual.is_empty() {
+                Vec::new()
+            } else {
+                return Err(reject_count(
+                    Status::Conflict,
+                    "asset_not_empty",
+                    format!(
+                        "{} transaction(s) reference this asset; repeat with the ids you are authorizing",
+                        actual.len()
+                    ),
+                    actual.len(),
+                ));
+            }
+        }
+        Some(ids) => {
+            let mut have = actual.clone();
+            have.sort_unstable();
+
+            // `require_asset` proved the caller owns *the asset*. It says nothing about
+            // the ids in the body, and without this check the route would be a bulk
+            // transaction-delete for any id anyone guessed. Rejected whole, not
+            // filtered: a request that names a stranger's row is not a request with one
+            // row too many, it is a request that should not be honored at all.
+            //
+            // Binary search rather than `actual.contains`, which is quadratic in a shape
+            // where both sides are legitimately large — a single imported broker account
+            // is thousands of rows, and a confirm dialog that takes half a second to
+            // refuse is a dialog people blame the browser for.
+            if let Some(foreign) = ids.iter().find(|t| have.binary_search(t).is_err()) {
+                return Err(reject(
+                    Status::BadRequest,
+                    "foreign_transaction",
+                    format!("transaction {foreign} is not a transaction of asset {id}"),
+                ));
+            }
+
+            // Exact set equality, both directions. Rows the caller did not name means
+            // something arrived after they looked; named rows that are gone means their
+            // view is stale. Either way the human re-looks; the delete does not guess.
+            let mut want = ids.clone();
+            want.sort_unstable();
+            want.dedup();
+            if have != want {
+                return Err(reject_count(
+                    Status::Conflict,
+                    "asset_changed",
+                    format!(
+                        "the asset now has {} transaction(s); the {} named are no longer the set",
+                        actual.len(),
+                        want.len()
+                    ),
+                    actual.len(),
+                ));
+            }
+            want
+        }
+    };
+
+    // Inside that transaction the order is load-bearing rather than tidy:
+    // `split_sync.asset_id` and `transactions.asset_id` both reference `assets(id)`
+    // with no `ON DELETE CASCADE` (`0001_init.sql:63`, `:113`), and
+    // `tests/foreign_keys_test.rs` pins that none of the six foreign keys cascades. The
+    // SQLite schema had no foreign key on `split_sync` at all, so the old order — asset
+    // first, throttle row second — did work; the constraint arrived with Postgres and
+    // made the ordering a fact instead of a habit.
+
+    // The asset's split-sync throttle row goes with it. Not a correctness requirement —
+    // `assets.id` is an identity column, so the id is never handed to a later asset and
+    // a stale row cannot mis-throttle anything. This just stops the throttle table
+    // keeping one permanent row per asset the user ever deleted.
     sqlx::query!("DELETE FROM split_sync WHERE asset_id = $1", id)
         .execute(&mut *tx)
         .await
-        .map_err(|_| Status::InternalServerError)?;
+        .map_err(|_| as_reject(Status::InternalServerError))?;
+
+    // Deleted by the named ids, not by `WHERE asset_id = $1`, even though the check
+    // above just proved the two are the same set. They stop being the same set the
+    // moment anything writes between the check and this statement, and the whole point
+    // of the id list is that a row nobody named survives. The row lock taken above is
+    // what makes that moment impossible today; the scope is what keeps it impossible if
+    // someone later moves the lock or the read.
+    //
+    // Stated plainly because it is not covered: no test in `asset_delete_test.rs` fails
+    // if this line becomes `WHERE asset_id = $1`, because proving the difference needs a
+    // write injected between the equality check and this statement, and there is no seam
+    // to inject one through. It is defense in depth behind a check that is tested, not a
+    // guarantee this suite holds.
+    //
+    // `= ANY($2)` with an array bind rather than a hand-built `IN ($1,$2,…)`:
+    // `portfolios.rs:158` builds its placeholder list by hand and can afford to, because
+    // it is a read of a portfolio's assets. This is the destructive path, and a built
+    // list inherits Postgres' 65535-parameter ceiling — an asset with more transactions
+    // than that would fail here forever, with no way to name them. An array bind has one
+    // parameter, no `format!`, and stays a compile-time-checked macro.
+    if !named.is_empty() {
+        sqlx::query!(
+            "DELETE FROM transactions WHERE asset_id = $1 AND id = ANY($2)",
+            id,
+            &named
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| as_reject(Status::InternalServerError))?;
+    }
 
     let res = sqlx::query!("DELETE FROM assets WHERE id = $1", id)
         .execute(&mut *tx)
         .await
-        .map_err(|_| Status::InternalServerError)?;
+        .map_err(|e| {
+            // Unreachable while the row lock is held, and still worth naming: a 23503
+            // here means a transaction exists that nobody authorized, which is the
+            // `asset_changed` refusal wearing a stack trace. It must not become the
+            // nameless 500 this route used to answer with.
+            if is_fk_violation(&e) {
+                reject(
+                    Status::Conflict,
+                    "asset_changed",
+                    "a transaction appeared while the delete was running; nothing was deleted"
+                        .to_string(),
+                )
+            } else {
+                as_reject(Status::InternalServerError)
+            }
+        })?;
 
     if res.rows_affected() == 0 {
-        return Err(Status::NotFound);
+        return Err(as_reject(Status::NotFound));
     }
 
-    tx.commit().await.map_err(|_| Status::InternalServerError)?;
+    tx.commit()
+        .await
+        .map_err(|_| as_reject(Status::InternalServerError))?;
     Ok(Status::NoContent)
 }
 
@@ -236,36 +454,12 @@ pub async fn create_transaction(
         return Err(Status::NotFound);
     }
 
-    let tx_type = tx.r#type.to_uppercase();
-    if tx_type == "SPLIT" {
-        if tx.quantity <= Decimal::ZERO || tx.price <= Decimal::ZERO {
-            return Err(Status::BadRequest);
-        }
-    }
-    let tx_fee = if tx_type == "SPLIT" { Decimal::ZERO } else { tx.fee };
-
-    // Validate date is within reasonable range
-    let tx_date = tx.date.date_naive();
-    let min_date = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).ok_or(Status::BadRequest)?;
-    let max_date = chrono::NaiveDate::from_ymd_opt(2100, 1, 1).ok_or(Status::BadRequest)?;
-    if tx_date < min_date || tx_date > max_date {
-        return Err(Status::BadRequest);
-    }
-
-    let res = sqlx::query_as!(
-        Transaction,
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
-        asset_id,
-        &tx_type,
-        tx.quantity.to_string(),
-        tx.price.to_string(),
-        tx_fee.to_string(),
-        tx.date
-    )
-    .fetch_one(pool.inner())
-    .await
-    .map_err(|_| Status::InternalServerError)?;
+    let mut conn = pool
+        .inner()
+        .acquire()
+        .await
+        .map_err(|_| Status::InternalServerError)?;
+    let res = crate::services::transactions::insert(&mut conn, asset_id, &tx).await?;
 
     Ok(Json(TransactionOut {
         id: res.id,

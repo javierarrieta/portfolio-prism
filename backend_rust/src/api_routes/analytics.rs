@@ -53,7 +53,7 @@ pub async fn get_portfolio_tax_summary(
     user: AuthedUser,
     id: i64,
     pool: &State<DbPool>,
-    currency_service: &State<CurrencyService>,
+    currency_service: &State<std::sync::Arc<CurrencyService>>,
     strategy: Option<String>,
     threshold_days: Option<i64>,
     from: Option<String>,
@@ -116,7 +116,7 @@ pub async fn get_portfolio_tax_summary(
     }
 }
 
-async fn load_portfolio(pool: &DbPool, id: i64) -> Result<Portfolio, ReportError> {
+pub(crate) async fn load_portfolio(pool: &DbPool, id: i64) -> Result<Portfolio, ReportError> {
     // Column list, not `SELECT *`: `owner_id` is an authorization column and is not a
     // field of `models::Portfolio`.
     sqlx::query_as!(
@@ -130,7 +130,7 @@ async fn load_portfolio(pool: &DbPool, id: i64) -> Result<Portfolio, ReportError
     .ok_or_else(ReportError::not_found)
 }
 
-async fn load_assets(pool: &DbPool, portfolio_id: i64) -> Result<Vec<Asset>, ReportError> {
+pub(crate) async fn load_assets(pool: &DbPool, portfolio_id: i64) -> Result<Vec<Asset>, ReportError> {
     // `ORDER BY id` so a report lists assets in the order they were created, as the
     // file-backed build did; see the note on `portfolios::fetch_assets_for_portfolio`.
     sqlx::query_as!(Asset, "SELECT * FROM assets WHERE portfolio_id = $1 ORDER BY id", portfolio_id)
@@ -144,7 +144,7 @@ async fn load_assets(pool: &DbPool, portfolio_id: i64) -> Result<Vec<Asset>, Rep
 /// endpoint has always performed before reading. The dated path deliberately does not
 /// sync splits (issue #50). `strategy` is the normalized value the handler chose, so
 /// this response can never name a matching method the engine did not use.
-async fn undated_summary(
+pub(crate) async fn undated_summary(
     pool: &DbPool,
     currency_service: &CurrencyService,
     portfolio: &Portfolio,
@@ -252,7 +252,7 @@ pub async fn sync_portfolio_splits(
     user: AuthedUser,
     id: i64,
     pool: &State<DbPool>,
-    currency_service: &State<CurrencyService>,
+    currency_service: &State<std::sync::Arc<CurrencyService>>,
 ) -> Result<Json<SyncSplitsOut>, ReportError> {
     // Editor, not Viewer: this writes rows that change cost basis.
     require(pool.inner(), user.id, id, Access::Editor)
@@ -305,7 +305,7 @@ pub async fn get_portfolio_performance(
     user: AuthedUser,
     id: i64,
     pool: &State<DbPool>,
-    currency_service: &State<CurrencyService>,
+    currency_service: &State<std::sync::Arc<CurrencyService>>,
 ) -> Result<Json<serde_json::Value>, Status> {
     // Before the `WHERE asset_id IN (SELECT id FROM assets WHERE portfolio_id = $1)`
     // subquery: that shape is invisible to the gate script's grep, so this call is
@@ -372,7 +372,7 @@ pub async fn get_transaction_sell_pnl(
     user: AuthedUser,
     id: i64,
     pool: &State<DbPool>,
-    currency_service: &State<CurrencyService>,
+    currency_service: &State<std::sync::Arc<CurrencyService>>,
     strategy: Option<String>,
     threshold_days: Option<i64>,
 ) -> Result<Json<SellPnlResponse>, Status> {
@@ -417,8 +417,8 @@ pub async fn get_transaction_sell_pnl(
     };
     let threshold_val = threshold_days.unwrap_or(30);
     // Case-insensitive, deliberately, to match the two places that actually decide whether a
-    // conversion is needed: `get_rate` uppercases (`currency_service.rs:401-403`) and
-    // `replay_at` uses `eq_ignore_ascii_case` (`tax_engine.rs:940`). A case-sensitive `!=`
+    // conversion is needed: `get_rate` uppercases both sides before comparing, and
+    // `replay_at` compares with `eq_ignore_ascii_case`. A case-sensitive `!=`
     // here takes the FX branch for an asset stored `usd` in a `USD` portfolio, demands a
     // `USDUSD=X` series that does not exist, and refuses with 422/503 a report the undated
     // path serves without complaint.
@@ -725,7 +725,7 @@ impl<'r> Responder<'r, 'static> for TaxSummaryResponse {
 /// statement and `PortfolioDetail` read. `from` alone means through today and `to` alone
 /// means from inception — both-or-neither was rejected because it forces every caller to
 /// invent a start date, and an invented start silently changes the number.
-fn parse_window(
+pub(crate) fn parse_window(
     from: Option<&str>,
     to: Option<&str>,
     today: NaiveDate,
@@ -802,7 +802,7 @@ fn parse_date_param(param: &str, raw: &str) -> Result<NaiveDate, ReportError> {
 /// Strict on the dated path: a present-but-unrecognized strategy is a 422 naming the
 /// accepted values, rather than the silent fallback to FIFO that both this endpoint and
 /// the single-sell route used to run. Dated-path only (decision D6).
-fn strict_strategy(strategy: Option<&str>) -> Result<String, ReportError> {
+pub(crate) fn strict_strategy(strategy: Option<&str>) -> Result<String, ReportError> {
     match strategy {
         None => Ok("FIFO".to_string()),
         Some(raw) => match raw.to_uppercase().as_str() {
@@ -822,7 +822,7 @@ fn strict_strategy(strategy: Option<&str>) -> Result<String, ReportError> {
 /// so the response can never name a matching method the engine did not use. It still
 /// falls back to FIFO rather than rejecting: "absent parameters reproduce today's
 /// behaviour" holds for an unrecognized one too.
-fn normalize_strategy(strategy: Option<&str>) -> String {
+pub(crate) fn normalize_strategy(strategy: Option<&str>) -> String {
     match strategy.unwrap_or_default().to_uppercase().as_str() {
         "LIFO" => "LIFO".to_string(),
         "HYBRID" => "HYBRID".to_string(),
@@ -844,8 +844,8 @@ enum CloseFailure {
 /// which source answered.
 ///
 /// The read order is the pricing layer's, reused rather than re-invented:
-/// `stored_window_is_fresh` is the *same* predicate `get_historical_prices` applies
-/// (`currency_service.rs:713-717`), so the route's rule and the layer's cannot drift, and
+/// `stored_window_is_fresh` is the *same* predicate `get_historical_prices` applies, so
+/// the route's rule and the layer's cannot drift, and
 /// the provider is asked only when the stored window stops short of the requested date.
 /// The one thing this adds over calling `get_historical_prices` alone is the source flag
 /// Goal 4 requires: the layer returns a series, not where it came from.
@@ -887,14 +887,14 @@ async fn resolve_close(
 /// order is one pair prefetch, then one close, each preceded by a deadline check.
 ///
 /// The pair prefetch avoids the network only when the stored pair window is already fresh at
-/// `to` (`currency_service.rs:712-717` returns stored rows without fetching on that condition).
+/// `to` (`stored_window_is_fresh` answers from the database on that condition).
 /// It does **not** check that the stored window reaches back over the transactions, and when it
 /// is fresh-but-short `replay_at`'s per-transaction `get_rate` still falls through to the
-/// provider for the uncovered dates (`currency_service.rs:434-441`) — after the last deadline
+/// provider for the uncovered dates (the `select_rate` miss in `get_rate`) — after the last deadline
 /// check here. So a slow-but-succeeding provider can still push total elapsed past the ingress
 /// bound in that state. No route-local fix exists: `get_historical_prices` owns the fetch
 /// decision, and coverage of the stored window is the pricing layer's own stated follow-up
-/// (`currency_service.rs:392-394`). Fail-closed is unaffected — an in-replay provider failure
+/// (`get_rate`'s note on the bounds it can answer exactly). Fail-closed is unaffected — an in-replay provider failure
 /// still returns 503 or 422 rather than a partial payload.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_tax_report(
@@ -1002,8 +1002,8 @@ pub async fn build_tax_report(
             Err(e) => {
                 // `replay_at` can fail three ways and they are enumerated rather than
                 // inferred: the pricing layer's typed errors, a `sqlx` error, and
-                // `no_rate_error` — a plain `anyhow!` from that layer with no type tag
-                // (`currency_service.rs:277`), which is "this pair has no close near that
+                // `no_rate_error` — a plain `anyhow!` from that layer with no type tag,
+                // which is "this pair has no close near that
                 // date". The last one is the only remaining case.
                 if let Some(sq) = e.downcast_ref::<sqlx::Error>() {
                     return Err(ReportError::internal(sq.to_string()));

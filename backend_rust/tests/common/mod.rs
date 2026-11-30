@@ -14,6 +14,7 @@
 //! database, so moving them would relocate a single copy, not collapse two.
 #![allow(dead_code)]
 
+use backend_rust::agent::AgentConfig;
 use backend_rust::auth::{AuthMode, OidcConfig, StartupConfig};
 use backend_rust::backup::BackupConfig;
 use backend_rust::db::DbPool;
@@ -49,6 +50,23 @@ pub use test_provider::{MockYahoo, mock_pricing_url};
 // is exactly what the call sites no longer need.
 #[allow(unused_imports)]
 pub use test_db::{pool_options, test_pool, test_pool_url};
+
+/// Serializes `/mcp` dispatches across the tests in one binary.
+///
+/// `mount.rs` bounds concurrent `/mcp` requests with a **process-global** semaphore
+/// (`MAX_CONCURRENT_MCP`, three) and `try_acquire`s rather than queueing, so an over-limit
+/// request is answered 503 immediately. That is correct in production and wrong inside a
+/// test run: `cargo test` runs every `#[tokio::test]` in a binary on parallel threads of one
+/// process, and `mcp_mount_test.rs` alone holds 22 of them. Whichever request happens to
+/// overlap three others is refused for a reason that has nothing to do with what it asserts,
+/// and which one loses moves from run to run — it has been observed taking down two different
+/// tests in `mcp_host_test.rs` with a 503 where a 200 and a 403 were expected.
+///
+/// Held across the dispatch, not the whole test: the slow half of every one of these tests is
+/// `db_with_user`, which creates a database, and that stays parallel. Only the sub-second
+/// request is serialized, which is enough because one request in flight can never exhaust
+/// three permits.
+pub static MCP_ROUTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A `StartupConfig` asking for `disabled` mode, built through the injectable
 /// environment source rather than by mutating the process environment (which is
@@ -113,7 +131,7 @@ fn rocket_with_service(
     let cors = get_cors_options(vec!["http://localhost:5173".to_string()]);
     #[cfg(debug_assertions)]
     let mode = AuthMode::Disabled { as_user };
-    lib_build_rocket(pool, currency_service, cors, mode, BackupConfig::default())
+    lib_build_rocket(pool, currency_service, cors, mode, BackupConfig::default(), AgentConfig::default())
 }
 
 /// `build_rocket` with a specific `BackupConfig`. There is no other way to set the
@@ -130,7 +148,29 @@ pub fn build_rocket_with_backup_config(
     let cors = get_cors_options(vec!["http://localhost:5173".to_string()]);
     #[cfg(debug_assertions)]
     let mode = AuthMode::Disabled { as_user };
-    lib_build_rocket(pool, offline_pricing_service(), cors, mode, backup_cfg)
+    lib_build_rocket(pool, offline_pricing_service(), cors, mode, backup_cfg, AgentConfig::default())
+}
+
+/// `build_rocket` with a specific `AgentConfig`. Same reason as
+/// `build_rocket_with_backup_config`: the environment is not a test seam, so whether
+/// `/mcp` is mounted has to be settable through the builder.
+#[allow(dead_code)]
+pub fn build_rocket_with_agent_config(
+    pool: DbPool,
+    as_user: i64,
+    agent_cfg: AgentConfig,
+) -> Rocket<Build> {
+    let cors = get_cors_options(vec!["http://localhost:5173".to_string()]);
+    #[cfg(debug_assertions)]
+    let mode = AuthMode::Disabled { as_user };
+    lib_build_rocket(
+        pool,
+        offline_pricing_service(),
+        cors,
+        mode,
+        BackupConfig::default(),
+        agent_cfg,
+    )
 }
 
 /// Build the app in OIDC mode — the mode production runs in, and the only one in
@@ -144,6 +184,7 @@ pub fn build_rocket_oidc(pool: DbPool) -> Rocket<Build> {
         cors,
         AuthMode::Oidc(oidc_cfg()),
         BackupConfig::default(),
+        AgentConfig::default(),
     )
 }
 
@@ -159,6 +200,7 @@ pub fn build_rocket_oidc_with_cors(pool: DbPool, origins: Vec<String>) -> Rocket
         cors,
         AuthMode::Oidc(oidc_cfg()),
         BackupConfig::default(),
+        AgentConfig::default(),
     )
 }
 
@@ -494,11 +536,11 @@ pub async fn seed_transaction_at(
 /// One stored close. The pricing layer reads `historical_prices` before the provider, so
 /// a seeded row is what makes a test hermetic. Which row is needed depends on the path:
 ///
-/// * `get_price` (`currency_service.rs:511-535`) answers only from a row whose `date`
+/// * `get_price` answers only from a row whose `date`
 ///   equals the date asked for, and today's tax-summary route asks for
 ///   `Utc::now().date_naive()`. Seed **exactly today** or the provider is called.
-/// * The dated series path is governed by `stored_window_is_fresh`
-///   (`currency_service.rs:65`), which accepts any row within
+/// * The dated series path is governed by `stored_window_is_fresh`,
+///   which accepts any row within
 ///   `PRICE_WINDOW_FRESH_DAYS` of the date asked for.
 ///
 /// Do not assume the window rule covers a `get_price` call: a row two days old satisfies

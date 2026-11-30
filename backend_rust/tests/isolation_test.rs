@@ -109,21 +109,23 @@ async fn b_cannot_delete_a_s_asset_but_a_can() {
 }
 
 #[tokio::test]
-async fn deleting_an_asset_that_has_transactions_fails_today() {
-    // Pre-existing, and deliberately left as-is: `delete_asset` issues a bare
-    // `DELETE FROM assets`, `transactions.asset_id` is a foreign key with no cascade,
-    // and nothing maps the resulting `23503` to a 409 the way `delete_portfolio` does,
-    // so the handler reports 500. Deferred on purpose — the fix is an error mapping,
-    // not a schema change. The database half is pinned by
-    // `tests/foreign_keys_test.rs::an_asset_with_a_transaction_cannot_be_deleted_underneath_it`;
-    // this is the route half. Recorded here so the behaviour is visible rather than
-    // mistaken for an access-control regression.
-    let (pool, _) = db_with_user("deleting_an_asset_that_has_transactions_fails_today").await;
+async fn deleting_an_asset_that_has_transactions_is_refused_with_a_reason() {
+    // This is where the deferred product bug used to be recorded: `delete_asset` issued a
+    // bare `DELETE FROM assets`, `transactions.asset_id` is a foreign key with no
+    // cascade, nothing mapped the resulting `23503`, and the handler reported 500. It is
+    // closed now — the route answers 409 with the count, and names the transaction ids it
+    // will take. `tests/asset_delete_test.rs` is the full matrix; this stays because the
+    // refusal is worth seeing from the isolation file, where the question is what an
+    // owner is allowed to do to their own asset and the answer is "not silently".
+    let (pool, _) = db_with_user("deleting_an_asset_that_has_transactions_is_refused").await;
     let u = seed_two_users(&pool).await;
     let path = format!("/api/assets/{}", u.a_asset);
 
     let a = client_as(pool, u.a).await;
-    assert_eq!(a.delete(&path).dispatch().await.status(), Status::InternalServerError);
+    let resp = a.delete(&path).dispatch().await;
+    assert_eq!(resp.status(), Status::Conflict);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    assert_eq!(body["error"], "asset_not_empty");
 }
 
 #[tokio::test]
@@ -163,7 +165,7 @@ async fn b_cannot_add_an_asset_to_a_s_portfolio() {
 async fn b_cannot_write_a_transaction_into_a_s_asset() {
     let (pool, _) = db_with_user("b_cannot_write_a_transaction_into_a_s_asset").await;
     let u = seed_two_users(&pool).await;
-    let body = r#"{"quantity":1.0,"price":10.0,"fee":0.0,"date":"2024-01-01T00:00:00Z","type":"BUY"}"#;
+    let body = r#"{"quantity": "1","price": "10","fee": "0","date":"2024-01-01T00:00:00Z","type":"BUY"}"#;
     let b_path = format!("/api/portfolios/{}/assets/{}/transactions", u.b_portfolio, u.a_asset);
     let a_path = format!("/api/portfolios/{}/assets/{}/transactions", u.a_portfolio, u.a_asset);
 

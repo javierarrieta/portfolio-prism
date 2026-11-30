@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT COUNT(*) AS \"count!\" FROM portfolios WHERE owner_id = $1",
+  "query": "SELECT user_id FROM api_token WHERE id = $1",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "count!",
+        "name": "user_id",
         "type_info": "Int8"
       }
     ],
@@ -15,8 +15,8 @@
       ]
     },
     "nullable": [
-      null
+      false
     ]
   },
-  "hash": "d843310e78d8e87419895f55bcb729ce66296d6973435362a04930fd75b3dc6f"
+  "hash": "a2ae6ccd237754cc42b98f28f992d8d36195ea8ec8634fa77d1ecd7e5175de93"
 }

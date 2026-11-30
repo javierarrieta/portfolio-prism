@@ -37,6 +37,14 @@ From root:
 ### Frontend
 - **Dev Server**: `npm run dev` (run from `frontend/`)
 - **Lint**: `npm run lint` (run from `frontend/`)
+- **PWA icons**: `npm run icons:pwa` (run from `frontend/`) re-renders `public/icons/*.png`
+  from `public/logo.svg` with `rsvg-convert`, so it needs librsvg on PATH:
+  `nix-shell -p librsvg --run 'npm run icons:pwa'`. The PNGs are committed and the build never
+  regenerates them; `src/test/utils/PwaManifest.test.ts` fails if a committed PNG stops
+  matching the size `public/manifest.webmanifest` declares, if `index.html` stops linking the
+  manifest, or if the `location = /manifest.webmanifest` block is removed from
+  `frontend/nginx.conf`. The install story — and why there is a manifest but no service
+  worker — is `frontend/README.md`.
 
 ## Key Context
 - **Authentication**: OIDC via Authentik. `backend_rust/src/auth/` holds the flow
@@ -54,9 +62,14 @@ From root:
   prints; `start.sh` exports it if the environment does not already set one. Schema comes
   from `backend_rust/migrations/` via `sqlx::migrate!` at startup, not from any
   create-if-not-exists code. There is no `backend/` directory. The cutover procedure is
-  `docs/postgres-cutover.md`. **`k8s/configmap.yaml` still ships a `sqlite:` DSN on
-  purpose** — a live deployment consumes that manifest, and changing it is an ordered
-  cutover step (database and Secret first, image last), not a commit; see the runbook and
+  `docs/postgres-cutover.md`. **`k8s/configmap.yaml` still ships a `sqlite:` DSN, and it is
+  inert** — nothing applies anything in `k8s/`. No cluster has a `backend-config` ConfigMap or
+  a `backend-secrets` Secret, and no cluster has the `investment-portfolio-manager` namespace
+  these manifests name (measured 2026-11-27; see `k8s/README.md`). The live deployment is
+  `apps/portfolio-prism` on **titan**, defined in the `k8s-titan` repo
+  (`apply/50-apps/portfolio-prism/`), and it takes `DATABASE_URL` from the
+  `portfolio-prism-secrets` Secret. The ordered cutover (database and Secret first, image
+  last) is a rule about **that** manifest, not about `k8s/`; see the runbook and
   `docs/superpowers/specs/2026-11-14-postgres-gitops-followup.md`. The image itself no
   longer ships one: `backend_rust/Dockerfile` has no `DATABASE_URL` and no SQLite runtime
   dependency, so a container without an injected URL exits and names the variable.
@@ -67,6 +80,19 @@ From root:
   `stats_engine.rs:383` asserts the Sharpe is `"0.0"`. The correlation matrix is returned
   empty for the same reason. Do not write a test or a doc that treats those four as real
   measurements without changing the engine first.
+- **Dates are ISO 8601 (`YYYY-MM-DD`), everywhere, built from UTC parts.** Use `formatDate` /
+  `formatDateTime` from `frontend/src/utils/dates.ts`; `isoDate` in that module is the same
+  value the report window sends the server. `toLocaleDateString()`, `toDateString()` and
+  `new Date(x).toLocaleString()` are banned by a scan test
+  (`frontend/src/test/utils/DateFormat.test.ts`), for two reasons. Locale output makes a printed
+  tax statement read `11/09/2026` in one country and `09/11/2026` in another — and hardcoding
+  `'en-US'` does not fix that, it just picks the winner. And the backend serialises a `DATE`
+  column as `2026-10-01T00:00:00Z`, so formatting it in the browser's zone shows every user
+  west of UTC their own transaction on the day before it happened. The suite pins `TZ=UTC`
+  (`frontend/src/test/setup.ts`), which is why that shift is invisible to any test that does not
+  set a zone deliberately — the date tests flip `process.env.TZ` to `America/Los_Angeles` and
+  assert `getDate()` and `getUTCDate()` disagree. Timestamps print as `YYYY-MM-DD HH:MM` in
+  UTC; a panel that prints them says "(UTC)" once in its header rather than on every row.
 - **macOS Tip**: Use `127.0.0.1` instead of `localhost` for the API to avoid IPv6 resolution issues.
 
 ## Branching Workflow
@@ -92,12 +118,13 @@ From root:
   the last; `cargo build --release` is the `release-build` job:
   `sqlx migrate run --no-dotenv`, `cargo sqlx prepare --check -- --all-targets`,
   `cargo test`, `bash scripts/check_access_gate.sh`, `bash scripts/check_pricing_seam.sh`,
-  `bash scripts/check_backup_portability.sh`, `bash scripts/check_migrations.sh`,
+  `bash scripts/check_backup_portability.sh`, `bash scripts/check_upload_path.sh`,
+  `bash scripts/check_migrations.sh`,
   `bash scripts/check_sqlx_cache.sh`, `cargo clippy --all-targets`,
   `cargo build --release` — all from `backend_rust/`.
-  **Five of the ten need `DATABASE_URL`** — migrate, prepare, `cargo test` (which creates
+  **Five of the eleven need `DATABASE_URL`** — migrate, prepare, `cargo test` (which creates
   one real database per test, `src/test_db.rs`), `check_migrations.sh` and
-  `check_sqlx_cache.sh`. `scripts/dev-db.sh` prints the URL to export. The three static
+  `check_sqlx_cache.sh`. `scripts/dev-db.sh` prints the URL to export. The four static
   gates do not read it, and neither do the two compiles: with no `DATABASE_URL` a
   `sqlx::query!` macro resolves from the committed `.sqlx/` prepare cache, which is also
   how `backend_rust/Dockerfile` builds with no database in reach.
@@ -130,6 +157,45 @@ From root:
   (see `.auth-test.env.example`). Not validated — the authoring workspace has no docker.
 
 ## Roadmap / Current Focus
+- **`asset_type` is unconstrained at the database.** `assets.asset_type` is `TEXT` with no
+  `CHECK`. No engine *branches* on it, which is most of why that is tolerable — but not all
+  of it: `tax_engine::calculate_lots` takes it and echoes it into every tax-summary
+  response (`tax_engine.rs:797`, `:873`), so a junk value stored in the column is shown to
+  the user even though nothing computes with it. It is constrained at the bundle boundary
+  (`backup/mod.rs:452-455` and
+  `docs/backup-schema/v1.json:6-15`), so a restore cannot introduce junk even today.
+  Constraining it needs an inventory of live values first: `SELECT DISTINCT asset_type FROM
+  assets` across real databases, because a `CHECK` written from the enum in the bundle schema
+  rather than from what is actually stored would refuse rows on migration and take the app
+  down at boot (`sqlx::migrate!` runs at startup). Contrast `transactions.type`, which got a
+  `CHECK` in `0002` only after the same question was answered — and which still refuses to
+  rewrite anything it does not recognise. Do not treat that migration as a template to copy
+  without doing the inventory.
+- **`assets (portfolio_id, upper(symbol))` is unique as of `0006`; `isin` is not.** Asset
+  identity inside a portfolio used to be software-only — `services::assets::insert` and
+  `agent::staging::resolve_asset` each `SELECT`ed the uppercased symbol and `INSERT`ed if
+  absent, with a window in the middle and no constraint underneath, so two concurrent writers
+  could both store a row for one symbol and split its cost basis. `0006_asset_symbol_unique.sql`
+  adds `uq_assets_portfolio_symbol` and refuses to apply if the live data already violates it,
+  so **run `backend_rust/scripts/audit_asset_symbols.sh` before the deploy that carries it** —
+  `sqlx::migrate!` runs at startup, so a migration that raises is a crashloop with the reason
+  in a container log. Two things to keep in mind here:
+  - **The index is on `upper(symbol)`, and the lookups were changed to match it**
+    (`upper(symbol) = $2`, not `symbol = $2`). An index on the bare column would enforce a
+    different rule than the code applies and would still admit `aapl` beside `AAPL`.
+    `check_migrations.sh` pins the exact expression for that reason.
+  - **Do not normalize `assets.symbol` in a migration.** `historical_prices` is keyed by the
+    symbol string, not by `asset_id` (`PRIMARY KEY (symbol, date)`, read back via the asset's
+    symbol in `stats_engine.rs:154`), so rewriting an asset's symbol silently detaches its
+    price history — no error, just an empty chart. `0006` step (2) explains this at length and
+    deliberately does nothing. The same reasoning applies to any future `isin` index, which is
+    still unconstrained and whose existing collisions the audit script reports without fixing.
+  - **Restore now refuses a bundle that puts one symbol in one portfolio twice**, naming the
+    asset path (`backup::validate`, "duplicate symbol"). Before the index such a bundle
+    restored and left a split cost basis; after the index alone it would have been a 500 from a
+    raw violation mid-transaction. Consequence worth knowing: `backup/detail.rs`'s
+    `duplicate_symbol` flag now has **one** producer, `detail_from_bundle`. The `owned_detail`
+    half was deleted because `0006` makes it unreachable, not because it was in the way.
 - **Postgres cutover, the deferred half**: the application side is merged (engine, tests,
   gates, runbook). The cluster side is
   `docs/superpowers/specs/2026-11-14-postgres-gitops-followup.md` — a CNPG `Database`,

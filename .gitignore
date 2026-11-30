@@ -40,3 +40,6 @@ backend_rust/target/
 
 # SDD scratch (ledger, task briefs, reports)
 .superpowers/
+
+# Git worktrees
+.worktrees/

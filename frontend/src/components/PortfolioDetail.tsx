@@ -8,9 +8,11 @@ import {
   TransactionType, 
   AssetType
 } from '../types';
-import { isValidIsin } from '../utils/isinValidator';
+import { isinProblem } from '../utils/isinValidator';
+import { parseDecimal } from '../utils/csvValidator';
 import { apiFetch } from '../utils/apiFetch';
 import CsvImportModal from './CsvImportModal';
+import { formatDate } from '../utils/dates';
 
 export interface CreateTxPayload {
   type: TransactionType;
@@ -48,7 +50,7 @@ interface PortfolioDetailProps {
   portfolio: Portfolio;
   taxSummary: TaxSummary;
   onAddAsset: (assetData: Partial<Asset>) => Promise<void>;
-  onDeleteAsset: (assetId: number) => Promise<void>;
+  onDeleteAsset: (assetId: number, symbol: string, transactionIds: number[]) => Promise<void>;
   onDeletePortfolio: () => Promise<void>;
   onFetchPortfolioData: () => Promise<void>;
   onAddTransaction: (assetId: number, txData: CreateTxPayload) => Promise<void>;
@@ -130,8 +132,18 @@ export default function PortfolioDetail({
 
   const handleIsinLookup = async (isin: string) => {
     const upper = isin.toUpperCase();
-    if (!isValidIsin(upper)) {
+    const problem = isinProblem(upper);
+    if (problem === 'shape') {
       setLookupError('ISIN must be 12 alphanumeric characters');
+      return;
+    }
+    if (problem === 'checkDigit') {
+      // Named separately because the API refuses this too — `is_valid_isin` answers a
+      // wrong digit with a bare 400, which without this branch surfaces as
+      // "ISIN not found" after a round trip to providers that cannot resolve it
+      // either. The digit is computed locally, so the user learns which character is
+      // wrong without leaving the form.
+      setLookupError('ISIN check digit is invalid — one character is mistyped');
       return;
     }
     if (lastLookedUpIsin.current === upper) return;
@@ -159,10 +171,30 @@ export default function PortfolioDetail({
     const isSplit = txForm.type === 'SPLIT';
     if (!txForm.asset_id) { setTxError('Select an asset'); return; }
     if (!txForm.quantity || !txForm.price) { setTxError('Quantity and price are required'); return; }
+
+    // Money is canonicalized before it is sent, with the same function the CSV importer
+    // uses. The API refuses a JSON number for these three fields (`strict_decimal_json`),
+    // and it also refuses a decimal comma, an exponent, a leading `+` and more than twelve
+    // fractional digits — so this form, which used to post the raw input of a text box,
+    // turned a German-locale `1,5` or a pasted `1e3` into a 422 carrying serde's sentence.
+    // Two write paths, one rule: `parseDecimal` is that rule.
+    const canonical = (raw: string, what: string): string | null => {
+      const value = parseDecimal(raw);
+      if (value === null) {
+        setTxError(`${what} must be a plain decimal such as 10 or 10.50 — got "${raw}"`);
+      }
+      return value;
+    };
+    const quantity = canonical(txForm.quantity, 'Quantity');
+    if (quantity === null) return;
+    const price = canonical(txForm.price, 'Price');
+    if (price === null) return;
+    const fee = canonical(isSplit ? '0' : txForm.fee || '0', 'Fee');
+    if (fee === null) return;
+
     if (isSplit) {
-      const qty = parseFloat(txForm.quantity);
-      const price = parseFloat(txForm.price);
-      if (!(qty > 0) || !(price > 0)) {
+      // `Number()` for the sign test only; the strings above are what get sent.
+      if (!(Number(quantity) > 0) || !(Number(price) > 0)) {
         setTxError('Split ratio must be positive (shares after : shares before)');
         return;
       }
@@ -170,9 +202,9 @@ export default function PortfolioDetail({
     setTxError(null);
     const payload: CreateTxPayload = {
       type: txForm.type,
-      quantity: txForm.quantity,
-      price: txForm.price,
-      fee: isSplit ? '0' : txForm.fee,
+      quantity,
+      price,
+      fee,
       date: new Date(txForm.date).toISOString()
     };
     await onAddTransaction(Number(txForm.asset_id), payload);
@@ -356,7 +388,15 @@ export default function PortfolioDetail({
                       <td>
                         {assetModel && (
                           <button 
-                            onClick={() => onDeleteAsset(assetModel.id)} 
+                            onClick={() => onDeleteAsset(
+                              assetModel.id,
+                              assetModel.symbol,
+                              // The rows the human is about to authorize, taken from what this
+                              // row is actually showing. The server re-checks the set and refuses
+                              // if it has moved, so a stale list here costs a retry, not a
+                              // surprise deletion.
+                              (assetModel.transactions ?? []).map(t => t.id),
+                            )} 
                             style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
                             title="Delete Asset"
                           >
@@ -389,7 +429,7 @@ export default function PortfolioDetail({
                                 <tbody>
                                   {a.tax_lots.map((lot, index) => (
                                     <tr key={index}>
-                                      <td>{new Date(lot.buy_date).toLocaleDateString()}</td>
+                                      <td>{formatDate(lot.buy_date)}</td>
                                       <td>{formatCurrency(lot.buy_price, displayCurrency)}</td>
                                       <td>{lot.remaining_qty.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
                                       <td>{lot.original_qty.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>

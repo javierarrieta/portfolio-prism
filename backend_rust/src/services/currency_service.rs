@@ -107,9 +107,11 @@ fn f64_to_decimal(v: f64) -> Decimal {
 /// `numerator : denominator` (shares after : shares before). Splits dated before
 /// `earliest_tx_date` are skipped (they would be no-ops since no lots existed).
 /// A split already recorded for the asset on the same calendar day is not
-/// duplicated — enforced by `uq_split_asset_date`, so a concurrent writer cannot
-/// slip a second row in between a check and this insert. Returns the number of
-/// transactions actually inserted, which is zero when every event was already there.
+/// duplicated — enforced by the unique index `uq_split_asset_date`, which is the **only**
+/// dedupe here: there is no read before the insert, deliberately. A `SELECT COUNT(*)`
+/// guard let two concurrent callers both see zero and both write, doubling the adjustment;
+/// migration `0005` documents the hole that closed. Returns the number of transactions
+/// actually inserted, which is zero when every event was already there.
 pub async fn apply_split_events(
     asset_id: i64,
     earliest_tx_date: Option<NaiveDate>,
@@ -278,6 +280,74 @@ impl std::fmt::Display for PricingError {
 }
 
 impl std::error::Error for PricingError {}
+
+/// The `chart.error.code` of a Yahoo chart-API error envelope, if `body` is one.
+///
+/// A separate deserialiser from [`Chart`] because the two shapes are incompatible: on a
+/// failure `chart.result` is `null`, where `Chart` expects a `Vec`.
+fn chart_error_code(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        chart: EnvelopeChart,
+    }
+    #[derive(Deserialize)]
+    struct EnvelopeChart {
+        #[serde(default)]
+        error: Option<EnvelopeCode>,
+    }
+    #[derive(Deserialize)]
+    struct EnvelopeCode {
+        code: String,
+    }
+
+    serde_json::from_str::<Envelope>(body)
+        .ok()
+        .and_then(|e| e.chart.error.map(|e| e.code))
+}
+
+/// What a non-success chart response actually means.
+///
+/// `404` carrying Yahoo's own not-found envelope (`chart.error.code == "Not Found"`) is
+/// a **data** answer: the provider replied, and there is nothing to give. The same
+/// request fails the same way forever, the action is to correct the symbol or record a
+/// price, and the tax report renders it as a 422 that names the symbol. A broker export
+/// hands you these constantly — the exchange's ticker is often not the provider's.
+///
+/// Everything else stays an outage: a 5xx, and a 404 that does not carry the envelope —
+/// which is what a proxy fronting `YAHOO_BASE_URL` answers when the endpoint has moved,
+/// and retrying *that* is the right first guess. The envelope has to be nested under
+/// `chart`: a flat `{"error":{"code":"Not Found"}}` is another endpoint's shape, not the
+/// chart API's, so it stays an outage rather than being guessed at. Collapsing the two is
+/// what made a permanent condition read as a transient one; the live case is written up in
+/// `docs/roadmap/pricing-identity.md`.
+///
+/// A 429 never reaches this function. `fetch_with_retry` consumes the rate limit itself and
+/// returns `Err("Max retries exceeded")`, which its caller maps to
+/// `ProviderUnavailable` without asking here — so a 429 that outlived the retries is still
+/// a retryable outage, just not one this classifier produced.
+pub(crate) fn classify_chart_failure(status: reqwest::StatusCode, body: &str) -> PricingError {
+    if status == reqwest::StatusCode::NOT_FOUND
+        && chart_error_code(body).as_deref() == Some("Not Found")
+    {
+        return PricingError::NoData;
+    }
+    PricingError::ProviderUnavailable(format!("status {status}"))
+}
+
+/// The first ~500 bytes of a provider body, for a log line.
+///
+/// Never a bare slice and never a bare `get`. A slice panics when the byte offset lands
+/// inside a multi-byte character; `get(..500)` returns `None` for that same body, and
+/// `unwrap_or(body)` would hand back a proxy's whole HTML error page — the opposite of a
+/// preview, on the path that logs the most. So the bound walks to the last character
+/// boundary at or before 500 bytes, which is what `get` wanted to do and could not.
+fn body_preview(body: &str) -> &str {
+    let end = body
+        .char_indices()
+        .find(|(i, _)| *i >= 500)
+        .map_or(body.len(), |(i, _)| i);
+    &body[..end]
+}
 
 /// The error for "this pair has no close near that date", built separately from the
 /// `ok_or_else` in `get_rate` so the message is testable without a provider. Public so
@@ -604,13 +674,13 @@ impl CurrencyService {
 
         let status = response.status();
         if !status.is_success() {
-            let body_preview = response.text().await.unwrap_or_default();
+            let body = response.text().await.unwrap_or_default();
             eprintln!(
                 "WARN: Yahoo Finance returned status {} for {}. Body: {}",
                 status, symbol,
-                &body_preview[..body_preview.len().min(500)]
+                body_preview(&body)
             );
-            return Err(PricingError::ProviderUnavailable(format!("status {status}")));
+            return Err(classify_chart_failure(status, &body));
         }
 
         let body_bytes = match response.bytes().await {
@@ -624,11 +694,11 @@ impl CurrencyService {
         let yahoo_resp: YahooChartResponse = match serde_json::from_slice(&body_bytes) {
             Ok(r) => r,
             Err(e) => {
-                let body_preview = String::from_utf8_lossy(&body_bytes);
+                let body = String::from_utf8_lossy(&body_bytes);
                 eprintln!(
                     "WARN: Failed to parse Yahoo response for {}: {}. Body: {}",
                     symbol, e,
-                    &body_preview[..body_preview.len().min(500)]
+                    body_preview(&body)
                 );
                 return Err(PricingError::ProviderUnavailable(e.to_string()));
             }
@@ -773,14 +843,14 @@ impl CurrencyService {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body_preview = response.text().await.unwrap_or_default();
+            let body = response.text().await.unwrap_or_default();
             eprintln!(
                 "WARN: Yahoo Finance returned status {} for symbol {}. Body: {}",
                 status,
                 symbol,
-                &body_preview[..body_preview.len().min(500)]
+                body_preview(&body)
             );
-            return Err(PricingError::ProviderUnavailable(format!("status {status}")));
+            return Err(classify_chart_failure(status, &body));
         }
 
         let yahoo_resp: YahooChartResponse = match response.json().await {
@@ -967,12 +1037,12 @@ impl CurrencyService {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body_preview = response.text().await.unwrap_or_default();
+            let body = response.text().await.unwrap_or_default();
             eprintln!(
                 "WARN: Yahoo Finance returned status {} for splits of {}. Body: {}",
                 status,
                 asset.symbol,
-                &body_preview[..body_preview.len().min(500)]
+                body_preview(&body)
             );
             return Ok(0);
         }
@@ -1053,7 +1123,75 @@ impl CurrencyService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_provider::{YAHOO_NOT_FOUND, YAHOO_UNAVAILABLE};
     use std::str::FromStr;
+
+    #[test]
+    fn an_unknown_symbol_404_is_no_data_and_every_other_failure_is_an_outage() {
+        assert_eq!(
+            classify_chart_failure(reqwest::StatusCode::NOT_FOUND, YAHOO_NOT_FOUND),
+            PricingError::NoData,
+            "a symbol the provider has never heard of must not be reported as a retryable outage"
+        );
+
+        // Everything else stays an outage, including a 404 that does not carry Yahoo's
+        // envelope: that is what a proxy fronting `YAHOO_BASE_URL` answers when the
+        // endpoint has moved, and retrying that is the right first guess. The flat
+        // `{"error": …}` row pins that the envelope must be nested under `chart` — that
+        // shape is another endpoint's, and guessing on it would turn a real outage into a
+        // confident "your symbol is wrong". The two 5xx rows pin that the split keys on
+        // the status *and* the code together: a 5xx wearing the not-found envelope is
+        // still an outage.
+        //
+        // The 429 row is the truth table being complete, not a live path: a 429 is
+        // consumed by `fetch_with_retry`, which gives up with its own "Max retries
+        // exceeded" and never asks this function what to make of it. It stays because the
+        // function is total, and because "a rate limit is an outage" is the rule worth
+        // pinning wherever it can be pinned cheaply. The live path costs three backoff
+        // sleeps to reach, which is the same reason a refused connection is unpinned.
+        for (status, body) in [
+            (reqwest::StatusCode::NOT_FOUND, "<html>404 Not Found</html>"),
+            (reqwest::StatusCode::NOT_FOUND, r#"{"error":{"code":"Not Found"}}"#),
+            (reqwest::StatusCode::INTERNAL_SERVER_ERROR, YAHOO_NOT_FOUND),
+            (reqwest::StatusCode::SERVICE_UNAVAILABLE, YAHOO_UNAVAILABLE),
+            (reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
+        ] {
+            match classify_chart_failure(status, body) {
+                PricingError::ProviderUnavailable(detail) => assert_eq!(
+                    detail,
+                    format!("status {status}"),
+                    "status {status}"
+                ),
+                other => panic!("{status} with body {body:?} must be an outage, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn body_preview_stops_at_the_bound_without_cutting_a_character() {
+        // The defect this replaced was a panic: `&body[..500]` indexes a byte offset, and
+        // the provider's *failure* body is exactly where unexpected bytes turn up. The
+        // first fix — `get(..500).unwrap_or(body)` — did not panic, but `get` returns
+        // `None` for precisely the body that used to panic, and `unwrap_or` handed the
+        // whole thing back: a proxy's HTML error page, in full, on the error path.
+        let ascii = "a".repeat(1200);
+        assert_eq!(body_preview(&ascii).len(), 500, "a plain body cuts at the bound");
+
+        // A multi-byte character straddling byte 500: the case that panicked, and the
+        // case a bare `get` silently gave up on. The preview lands on the next boundary,
+        // one character over the bound at worst, not on the whole body.
+        let straddling = format!("{}{}{}", "x".repeat(499), "\u{e9}", "y".repeat(700));
+        let preview = body_preview(&straddling);
+        assert!(
+            preview.len() < 600,
+            "a preview must stay near the bound, not fall back to the whole body; got {} bytes",
+            preview.len()
+        );
+        assert!(preview.len() >= 499, "and it must still be a preview of the body");
+
+        assert_eq!(body_preview("short"), "short", "a short body comes back whole");
+        assert_eq!(body_preview(""), "", "and empty is not a special case");
+    }
 
     #[test]
     fn f64_to_decimal_round_trips_cleanly() {

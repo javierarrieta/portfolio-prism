@@ -1,4 +1,4 @@
-import React, { useState, useEffect, ChangeEvent, FormEvent, useCallback } from 'react';
+import React, { useRef, useState, useEffect, ChangeEvent, FormEvent, useCallback } from 'react';
 import { 
   LayoutDashboard, 
   Briefcase, 
@@ -13,6 +13,12 @@ import {
   Printer,
   Receipt,
   FolderSync,
+  Bot,
+  PanelLeftClose,
+  PanelLeftOpen,
+  KeyRound,
+  Wallet,
+  type LucideIcon,
 } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import PortfolioDetail, { CreateTxPayload } from './components/PortfolioDetail';
@@ -20,12 +26,16 @@ import AnalyticsView from './components/AnalyticsView';
 import TransactionLedger from './components/TransactionLedger';
 import PortfolioStatement from './components/PortfolioStatement';
 import ReportControls, { TaxReportTable } from './components/ReportControls';
+import AccessTokensPanel from './components/AccessTokensPanel';
 import BackupPanel from './components/BackupPanel';
+import StagedBatchesPanel from './components/StagedBatchesPanel';
 import { currentYearToDate, buildReportQuery } from './utils/reportWindow';
 import type { ReportWindow } from './utils/reportWindow';
 import SellPnlModal from './components/SellPnlModal';
 import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, normalizeAssetList } from './utils/decimal';
 import { apiFetch, API_BASE } from './utils/apiFetch';
+import { deleteAsset } from './utils/assetDelete';
+import { mergeLoadedAssets } from './utils/portfolioMerge';
 import { 
   Portfolio, 
   PortfolioPerformance, 
@@ -39,6 +49,61 @@ import {
 
 // dashboard, portfolios, analytics, ledger, statement, report
 const DEFAULT_TAB = 'dashboard';
+
+/**
+ * The rail, in the order it renders. One list rather than seven hand-written `<li>`s
+ * because the collapsed state adds three things to every item -- the clipped label, the
+ * `title` that explains the icon once the label is clipped, and the keyboard handler --
+ * and seven copies of those is seven chances to give one of them a different spelling.
+ */
+const NAV_ITEMS: { id: string; label: string; Icon: LucideIcon }[] = [
+  { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
+  { id: 'portfolios', label: 'Holdings & Tax lots', Icon: Briefcase },
+  { id: 'analytics', label: 'Risk & Correlation', Icon: BarChart3 },
+  { id: 'ledger', label: 'Transaction Ledger', Icon: History },
+  { id: 'statement', label: 'Printable Statement', Icon: Printer },
+  { id: 'report', label: 'Tax Report', Icon: Receipt },
+  { id: 'backup', label: 'Backup', Icon: FolderSync },
+  // Outside the portfolio branch like Backup: a staged batch may create the portfolio it
+  // is going to fill, so there may be no portfolio to select yet when there is something
+  // to approve.
+  { id: 'staged', label: 'Agent staging', Icon: Bot },
+  // Account-level, like Backup: neither is about the selected portfolio, which is why
+  // both sit outside the `currentPortfolio` branch below rather than inside it.
+  { id: 'access', label: 'Access tokens', Icon: KeyRound },
+];
+
+/**
+ * Namespaced because `localStorage` is one flat bag shared by everything on the origin; a
+ * bare `collapsed` key is a collision waiting for the next app on the port.
+ */
+const NAV_COLLAPSED_KEY = 'portfolio-prism:nav-collapsed';
+
+/**
+ * The stored rail preference, read once at startup. Only the exact string `"true"` means
+ * collapsed -- absent, garbage, or a value some other build wrote all mean expanded, which
+ * is the only state this app had before the rail existed.
+ *
+ * The read is wrapped because `localStorage` does not merely return nothing when it is
+ * unavailable, it throws (Safari private mode, a blocked third-party origin). A preference
+ * store that is broken is a reason to show the wide sidebar, not a reason to render nothing.
+ */
+const readNavCollapsed = (): boolean => {
+  try {
+    return window.localStorage.getItem(NAV_COLLAPSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+};
+
+/** The same rule on the way out: some browsers throw on write, and forgetting is survivable. */
+const writeNavCollapsed = (collapsed: boolean): void => {
+  try {
+    window.localStorage.setItem(NAV_COLLAPSED_KEY, String(collapsed));
+  } catch {
+    // Nothing to do. The next load falls back to expanded, which is the default anyway.
+  }
+};
 
 /**
  * The identity of a report request: the portfolio it is about and the window, strategy and
@@ -129,6 +194,17 @@ export default function App() {
   const [authFailed] = useState(
     () => new URLSearchParams(window.location.search).get('auth_error') === 'auth_failed',
   );
+  // The nav rail: expanded (icons and labels) or collapsed to an icon rail. Read once
+  // during initialisation for the reason `authFailed` above gives -- the answer is known
+  // before the first paint, and setting it from an effect would flash the wide sidebar and
+  // then correct it.
+  const [navCollapsed, setNavCollapsed] = useState(readNavCollapsed);
+  // The real portfolio <select> only exists while the rail is expanded, so the collapsed
+  // rail's portfolio button cannot focus it in the click that expands the rail. This says
+  // "focus it as soon as it exists". A ref, not state: nothing needs a second render to
+  // notice the request, and the consumer is the DOM, not the tree.
+  const pendingPortfolioFocus = useRef(false);
+  const portfolioSelectRef = useRef<HTMLSelectElement>(null);
 
   const [showNewPortfolioModal, setShowNewPortfolioModal] = useState(false);
   // Which sell's breakdown is open, and which portfolio it belonged to. The modal
@@ -145,6 +221,22 @@ export default function App() {
     setActiveTab(tab);
     setSellPnl(null);
   };
+  // `role="button"` on a nav item means Space activates it as well as Enter, and Space has
+  // to keep its no-scroll promise while it is doing so -- hence the preventDefault.
+  const activateNavItem = (tab: string, event: React.KeyboardEvent) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    selectTab(tab);
+  };
+  const setRailCollapsed = (collapsed: boolean) => {
+    setNavCollapsed(collapsed);
+    writeNavCollapsed(collapsed);
+  };
+  useEffect(() => {
+    if (!pendingPortfolioFocus.current || navCollapsed) return;
+    pendingPortfolioFocus.current = false;
+    portfolioSelectRef.current?.focus();
+  }, [navCollapsed]);
   const [newPortfolioName, setNewPortfolioName] = useState('');
   const [newPortfolioDesc, setNewPortfolioDesc] = useState('');
   const [newPortfolioCurrency, setNewPortfolioCurrency] = useState('USD');
@@ -156,7 +248,11 @@ export default function App() {
       const res = await apiFetch(`${API_BASE}/portfolios/`);
       if (!res.ok) throw new Error('Failed to fetch portfolios');
       const data = await res.json();
-      setPortfolios(data);
+      // Not `setPortfolios(data)`. This list carries no transaction rows and this fetch
+      // re-runs on every portfolio switch, so it can land after the detail load whose rows
+      // it would erase -- and the asset-delete confirm quotes those rows back to the human.
+      // See `utils/portfolioMerge.ts`.
+      setPortfolios(prev => mergeLoadedAssets(prev, data));
       if (data.length > 0 && !selectedId) {
         setSelectedId(data[0].id);
       }
@@ -195,12 +291,19 @@ export default function App() {
       const txData = await txRes.json();
       setTransactions(normalizeTransactionList(txData));
 
-      // 4. Refresh portfolio object to keep assets list in sync
+      // 4. Refresh portfolio object to keep assets list in sync.
+      //
+      // This one used to be `if (portfolioRes.ok)` with no else, which was harmless while
+      // nothing read the payload it fills in. The asset-delete confirm does now: it quotes
+      // `asset.transactions` back to the human as the number about to be destroyed, and
+      // `GET /portfolios/` — the list that first populates this state — answers every
+      // asset with `transactions: []`. So a step 4 that quietly failed left every asset
+      // looking empty until the next good load, and the dialog would have promised an
+      // emptiness it had not checked. Fail like the three steps above it instead.
       const portfolioRes = await apiFetch(`${API_BASE}/portfolios/${id}`);
-      if (portfolioRes.ok) {
-        const portfolioData = await portfolioRes.json();
-        setPortfolios(prev => prev.map(p => p.id === id ? { ...p, assets: normalizeAssetList(portfolioData.assets) } : p));
-      }
+      if (!portfolioRes.ok) throw new Error('Failed to load portfolio assets');
+      const portfolioData = await portfolioRes.json();
+      setPortfolios(prev => prev.map(p => p.id === id ? { ...p, assets: normalizeAssetList(portfolioData.assets) } : p));
 
       setLoading(false);
     } catch (err) {
@@ -325,15 +428,38 @@ export default function App() {
     }
   };
 
-  const handleDeleteAsset = async (assetId: number) => {
-    if (!confirm('Are you sure you want to delete this asset? All associated transactions will be removed.')) return;
+  const handleDeleteAsset = async (assetId: number, symbol: string, transactionIds: number[]) => {
+    // The confirm and the request that follows it live in `utils/assetDelete.ts` so they
+    // can be tested without a rendered App. This function only decides what a human sees,
+    // and it leaves no spinner running on any path — including the success path with
+    // nothing selected, where `fetchPortfolioData` never runs to clear it.
+    setLoading(true);
     try {
-      setLoading(true);
-      const res = await apiFetch(`${API_BASE}/assets/${assetId}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error('Failed to delete asset');
-      if (selectedId) await fetchPortfolioData(selectedId);
-    } catch (err) {
-      alert(`Error deleting asset: ${err instanceof Error ? err.message : String(err)}`);
+      const outcome = await deleteAsset(assetId, symbol, transactionIds);
+      if (outcome.kind === 'deleted') {
+        if (selectedId) await fetchPortfolioData(selectedId);
+        return;
+      }
+      if (outcome.kind === 'changed') {
+        // The ids this attempt named are stale, so repeating it with the same list fails
+        // the same way. Reload before offering "try again" — the retry has to name what
+        // is actually on the server now, not what was here when the page rendered.
+        // Unlike the confirm, this sentence may state a server fact: the server just
+        // refused on exactly that ground, so it is earned rather than assumed.
+        //
+        // Reload *first*, then say so. The sentence below claims the list has been
+        // refreshed, and an alert raised before the refetch is a claim about work that has
+        // not happened yet — the human reads "refreshed; delete it again" over a screen
+        // still showing the stale rows.
+        if (selectedId) await fetchPortfolioData(selectedId);
+        alert(
+          'That asset no longer holds the transactions this screen showed — nothing was ' +
+            'deleted. The list has been refreshed; delete it again if you still want to.',
+        );
+      } else if (outcome.kind === 'failed') {
+        alert(`Error deleting asset: ${outcome.reason}`);
+      }
+    } finally {
       setLoading(false);
     }
   };
@@ -395,15 +521,30 @@ export default function App() {
       setLoading(true);
       setError(null);
 
-      // 1. Create portfolio
+      // Rocket answers a rejected request with an HTML error page, and `.json()` on that
+      // throws "Unexpected token '<'". That is what made a missing required field take a
+      // manual click to find: the real status was thrown away before anyone could read it.
+      const ensureOk = async (res: Response, what: string) => {
+        if (res.ok) return;
+        const detail = (await res.text()).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+        throw new Error(`could not ${what}: HTTP ${res.status}${detail ? ` — ${detail}` : ''}`);
+      };
+
+      // 1. Create portfolio.
+      // `currency` is not optional on PortfolioCreate — the server answers 422 without it,
+      // and the test double defaulted it, so nothing ever complained here. The fund holds
+      // USD and EUR assets, but this field is the currency the portfolio's own totals are
+      // reported in, so USD.
       const pRes = await apiFetch(`${API_BASE}/portfolios/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
           name: 'Global Retirement Fund', 
-          description: 'Diverse core tactical allocation comprising stocks, cryptos, and ETFs.' 
+          description: 'Diverse core tactical allocation comprising stocks, cryptos, and ETFs.',
+          currency: 'USD'
         })
       });
+      await ensureOk(pRes, 'create the demo portfolio');
        const p: Portfolio = await pRes.json();
 
       // 2. Add symbols: AAPL (Stock), BTC-USD (Crypto), SPY (ETF)
@@ -421,36 +562,37 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(s)
         });
+        await ensureOk(aRes, `add ${s.symbol}`);
          const a: Asset = await aRes.json();
         createdAssets[s.symbol] = a.id;
       }
 
       // 3. Log transactions over the past months to build history
       const now = new Date();
-       const txs: Array<{ symbol: string; type: TransactionType; qty: number; price: number; fee: number; daysAgo: number }> = [
+       const txs: Array<{ symbol: string; type: TransactionType; qty: string; price: string; fee: string; daysAgo: number }> = [
         // AAPL Buys
-        { symbol: 'AAPL', type: 'BUY', qty: 20, price: 175.0, fee: 5.0, daysAgo: 60 },
-        { symbol: 'AAPL', type: 'BUY', qty: 15, price: 185.0, fee: 5.0, daysAgo: 30 },
-        { symbol: 'AAPL', type: 'BUY', qty: 10, price: 190.0, fee: 5.0, daysAgo: 10 },
-        { symbol: 'AAPL', type: 'SELL', qty: 8, price: 210.0, fee: 8.0, daysAgo: 2 }, // triggers tax matching
+        { symbol: 'AAPL', type: 'BUY', qty: '20', price: '175', fee: '5', daysAgo: 60 },
+        { symbol: 'AAPL', type: 'BUY', qty: '15', price: '185', fee: '5', daysAgo: 30 },
+        { symbol: 'AAPL', type: 'BUY', qty: '10', price: '190', fee: '5', daysAgo: 10 },
+        { symbol: 'AAPL', type: 'SELL', qty: '8', price: '210', fee: '8', daysAgo: 2 }, // triggers tax matching
         
         // BTC Buys
-        { symbol: 'BTC-USD', type: 'BUY', qty: 0.25, price: 60000.0, fee: 15.0, daysAgo: 45 },
-        { symbol: 'BTC-USD', type: 'BUY', qty: 0.15, price: 65000.0, fee: 10.0, daysAgo: 15 },
-        { symbol: 'BTC-USD', type: 'SELL', qty: 0.10, price: 69000.0, fee: 12.0, daysAgo: 1 },
+        { symbol: 'BTC-USD', type: 'BUY', qty: '0.25', price: '60000', fee: '15', daysAgo: 45 },
+        { symbol: 'BTC-USD', type: 'BUY', qty: '0.15', price: '65000', fee: '10', daysAgo: 15 },
+        { symbol: 'BTC-USD', type: 'SELL', qty: '0.1', price: '69000', fee: '12', daysAgo: 1 },
 
          // SPY Buys
-         { symbol: 'SPY', type: 'BUY', qty: 30, price: 500.0, fee: 0.0, daysAgo: 90 },
-         { symbol: 'SPY', type: 'BUY', qty: 10, price: 520.0, fee: 0.0, daysAgo: 25 },
+         { symbol: 'SPY', type: 'BUY', qty: '30', price: '500', fee: '0', daysAgo: 90 },
+         { symbol: 'SPY', type: 'BUY', qty: '10', price: '520', fee: '0', daysAgo: 25 },
 
          // SAP.DE Buys
-         { symbol: 'SAP.DE', type: 'BUY', qty: 5, price: 170.0, fee: 2.0, daysAgo: 40 },
-         { symbol: 'SAP.DE', type: 'BUY', qty: 5, price: 175.0, fee: 2.0, daysAgo: 10 }
+         { symbol: 'SAP.DE', type: 'BUY', qty: '5', price: '170', fee: '2', daysAgo: 40 },
+         { symbol: 'SAP.DE', type: 'BUY', qty: '5', price: '175', fee: '2', daysAgo: 10 }
        ];
 
       for (const tx of txs) {
         const txDate = new Date(now.getTime() - tx.daysAgo * 24 * 60 * 60 * 1000);
-        await apiFetch(`${API_BASE}/portfolios/${p.id}/assets/${createdAssets[tx.symbol]}/transactions/`, {
+        const txRes = await apiFetch(`${API_BASE}/portfolios/${p.id}/assets/${createdAssets[tx.symbol]}/transactions/`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -461,6 +603,9 @@ export default function App() {
             date: txDate.toISOString()
           })
         });
+        // This one discarded the response entirely: eleven transactions could all have
+        // been refused and the button would still have reported success.
+        await ensureOk(txRes, `log ${tx.type} ${tx.symbol}`);
       }
 
       // Reload portfolios list and set active
@@ -498,6 +643,13 @@ export default function App() {
   const reportCsvHref = currentReport !== null && !reportLoading && reportQuery !== ''
     ? `${API_BASE}${reportQuery}&format=csv`
     : '';
+  // What the collapsed rail says about the portfolio everything on screen belongs to. The
+  // rail cannot show a <select>, and it must not pretend there is no portfolio while still
+  // acting on one, so the name travels with the icon and the control that changes it is one
+  // activation away.
+  const portfolioRailHint = currentPortfolio
+    ? `Active portfolio: ${currentPortfolio.name} — expand to change`
+    : 'No active portfolio — expand to change';
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -511,7 +663,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="app-container">
+    <div className={`app-container${navCollapsed ? ' app-container--nav-collapsed' : ''}`}>
       {authFailed && (
         <div
           role="alert"
@@ -522,7 +674,7 @@ export default function App() {
             right: 0,
             zIndex: 1000,
             padding: '12px 16px',
-            background: 'var(--danger-color, #b3261e)',
+            background: 'var(--color-danger)',
             color: '#fff',
             textAlign: 'center',
             fontWeight: 600,
@@ -533,58 +685,106 @@ export default function App() {
       )}
       {/* Sidebar Navigation */}
       <aside className="sidebar">
-        <div className="brand">
-          <img src="/logo.svg" alt="Logo" className="brand-logo" />
-          <span>Portfolio Prism</span>
+        <div className="sidebar-head">
+          <div className="brand">
+            <img src="/logo.svg" alt="Logo" className="brand-logo" />
+            <span className="nav-label">Portfolio Prism</span>
+          </div>
+          {/*
+            A button, not a clickable div, showing only the glyph. The words are still
+            there -- in `aria-label`, which is the accessible name a screen reader reads,
+            and in `title`, which is the tooltip a sighted user hovers for. An icon-only
+            control still has to be named; the icon is a hint, not a name.
+            `aria-expanded` carries the state, so the label stays an instruction rather
+            than a status. The glyph is PanelLeftClose/Open rather than a hamburger because
+            a hamburger means "open a menu that is hidden"; this menu is always present and
+            only narrows, which is what the panel glyph says.
+          */}
+          <button
+            type="button"
+            className="nav-toggle"
+            aria-expanded={!navCollapsed}
+            aria-controls="app-nav"
+            aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+            title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+            onClick={() => setRailCollapsed(!navCollapsed)}
+          >
+            {navCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </button>
         </div>
 
-        <ul className="nav-menu">
-          <li className={`nav-item ${activeTab === 'dashboard' ? 'active' : ''}`} onClick={() => selectTab('dashboard')}>
-            <LayoutDashboard size={18} /> Dashboard
-          </li>
-          <li className={`nav-item ${activeTab === 'portfolios' ? 'active' : ''}`} onClick={() => selectTab('portfolios')}>
-            <Briefcase size={18} /> Holdings & Tax lots
-          </li>
-          <li className={`nav-item ${activeTab === 'analytics' ? 'active' : ''}`} onClick={() => selectTab('analytics')}>
-            <BarChart3 size={18} /> Risk & Correlation
-          </li>
-          <li className={`nav-item ${activeTab === 'ledger' ? 'active' : ''}`} onClick={() => selectTab('ledger')}>
-            <History size={18} /> Transaction Ledger
-          </li>
-          <li className={`nav-item ${activeTab === 'statement' ? 'active' : ''}`} onClick={() => selectTab('statement')}>
-            <Printer size={18} /> Printable Statement
-          </li>
-          <li className={`nav-item ${activeTab === 'report' ? 'active' : ''}`} onClick={() => selectTab('report')}>
-            <Receipt size={18} /> Tax Report
-          </li>
-          <li className={`nav-item ${activeTab === 'backup' ? 'active' : ''}`} onClick={() => selectTab('backup')}>
-            <FolderSync size={18} /> Backup
-          </li>
+        {/*
+          The items are <li role="button" tabIndex={0}>: they were already clickable, and a
+          control that only a mouse can reach is not a control. The label is a clipped span,
+          never a conditional render and never `display: none`, so collapsing the rail hides
+          the words and keeps the accessible name -- and the `title` is what explains the
+          icon to a pointer once the words are out of the way.
+        */}
+        <ul className="nav-menu" id="app-nav">
+          {NAV_ITEMS.map(({ id, label, Icon }) => (
+            <li
+              key={id}
+              className={`nav-item ${activeTab === id ? 'active' : ''}`}
+              role="button"
+              tabIndex={0}
+              title={label}
+              onClick={() => selectTab(id)}
+              onKeyDown={(event) => activateNavItem(id, event)}
+            >
+              <Icon size={18} />
+              <span className="nav-label">{label}</span>
+            </li>
+          ))}
         </ul>
 
         {/* Portfolio Switcher */}
         <div style={{ marginTop: 'auto', paddingTop: '24px', borderTop: '1px solid var(--border-color)' }}>
-          <label style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600, display: 'block', marginBottom: '8px' }}>ACTIVE PORTFOLIO</label>
-          {portfolios.length > 0 ? (
-            <select 
-              value={selectedId || ''} 
-               onChange={(e: ChangeEvent<HTMLSelectElement>) => setSelectedId(parseInt(e.target.value))}
-              className="form-control"
-              style={{ marginBottom: '12px' }}
+          {navCollapsed ? (
+            <button
+              type="button"
+              className="switcher-rail-btn"
+              title={portfolioRailHint}
+              onClick={() => {
+                pendingPortfolioFocus.current = true;
+                setRailCollapsed(false);
+              }}
             >
-              {portfolios.map(p => (
-                <option key={p.id} value={p.id}>{p.name}</option>
-              ))}
-            </select>
+              <Wallet size={18} />
+              <span className="nav-label">{portfolioRailHint}</span>
+            </button>
           ) : (
-            <p style={{ fontSize: '0.875rem', color: 'var(--text-muted)', marginBottom: '12px' }}>No portfolios found</p>
+            <>
+              <label style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600, display: 'block', marginBottom: '8px' }}>ACTIVE PORTFOLIO</label>
+              {portfolios.length > 0 ? (
+                <select 
+                  ref={portfolioSelectRef}
+                  value={selectedId || ''} 
+                   onChange={(e: ChangeEvent<HTMLSelectElement>) => setSelectedId(parseInt(e.target.value))}
+                  className="form-control"
+                  style={{ marginBottom: '12px' }}
+                >
+                  {portfolios.map(p => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              ) : (
+                <p style={{ fontSize: '0.875rem', color: 'var(--text-muted)', marginBottom: '12px' }}>No portfolios found</p>
+              )}
+            </>
           )}
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <button onClick={() => setShowNewPortfolioModal(true)} className="btn btn-secondary" style={{ width: '100%', justifyContent: 'center', fontSize: '0.875rem' }}>
-              <Plus size={14} /> New Portfolio
-            </button>
-            {portfolios.length === 0 && (
+            {/*
+              Creation is a deliberate visit, not a glance: while the rail is collapsed these
+              are gone rather than squashed to a 40px sliver, and they are not left in the
+              tab order invisible. One click on the toggle brings them back.
+            */}
+            {!navCollapsed && (
+              <button onClick={() => setShowNewPortfolioModal(true)} className="btn btn-secondary" style={{ width: '100%', justifyContent: 'center', fontSize: '0.875rem' }}>
+                <Plus size={14} /> New Portfolio
+              </button>
+            )}
+            {!navCollapsed && portfolios.length === 0 && (
               <button onClick={handleLoadDemo} className="btn btn-primary" style={{ width: '100%', justifyContent: 'center', fontSize: '0.875rem' }}>
                 <Sparkles size={14} /> Load Demo Fund
               </button>
@@ -596,8 +796,13 @@ export default function App() {
               there. The backend clears the cookie and forwards to the provider's
               end-session endpoint.
             */}
-            <a href="/auth/logout" className="btn btn-secondary" style={{ width: '100%', justifyContent: 'center', fontSize: '0.875rem' }}>
-              <LogOut size={14} /> Sign out
+            {/*
+              Sign out stays in the rail. An account action that disappears depending on a
+              layout preference is not an account action; here the icon is always visible and
+              only its words are clipped, so the link keeps its name and its tab stop.
+            */}
+            <a href="/auth/logout" className="btn btn-secondary sign-out" style={{ width: '100%', justifyContent: 'center', fontSize: '0.875rem' }}>
+              <LogOut size={14} /> <span className="nav-label">Sign out</span>
             </a>
             {/*
               Measured against the live provider, not guessed: this clears the app
@@ -609,10 +814,12 @@ export default function App() {
               able to re-enter. Kept outside the anchor so the link's accessible name
               stays "Sign out".
             */}
-            <p style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '6px', lineHeight: 1.4 }}>
-              Ends this app&apos;s session. Your sign-in provider stays signed in —
-              choose its log-out option on the page that follows to end that too.
-            </p>
+            {!navCollapsed && (
+              <p style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '6px', lineHeight: 1.4 }}>
+                Ends this app&apos;s session. Your sign-in provider stays signed in —
+                choose its log-out option on the page that follows to end that too.
+              </p>
+            )}
           </div>
         </div>
       </aside>
@@ -649,6 +856,10 @@ export default function App() {
         */}
         {activeTab === 'backup' ? (
           <BackupPanel portfolios={portfolios.map((p) => ({ id: p.id, name: p.name }))} />
+        ) : activeTab === 'staged' ? (
+          <StagedBatchesPanel />
+        ) : activeTab === 'access' ? (
+          <AccessTokensPanel />
         ) : currentPortfolio ? (
           <>
             {activeTab === 'dashboard' && (
