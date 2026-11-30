@@ -286,12 +286,19 @@ export default function App() {
       const txData = await txRes.json();
       setTransactions(normalizeTransactionList(txData));
 
-      // 4. Refresh portfolio object to keep assets list in sync
+      // 4. Refresh portfolio object to keep assets list in sync.
+      //
+      // This one used to be `if (portfolioRes.ok)` with no else, which was harmless while
+      // nothing read the payload it fills in. The asset-delete confirm does now: it quotes
+      // `asset.transactions` back to the human as the number about to be destroyed, and
+      // `GET /portfolios/` — the list that first populates this state — answers every
+      // asset with `transactions: []`. So a step 4 that quietly failed left every asset
+      // looking empty until the next good load, and the dialog would have promised an
+      // emptiness it had not checked. Fail like the three steps above it instead.
       const portfolioRes = await apiFetch(`${API_BASE}/portfolios/${id}`);
-      if (portfolioRes.ok) {
-        const portfolioData = await portfolioRes.json();
-        setPortfolios(prev => prev.map(p => p.id === id ? { ...p, assets: normalizeAssetList(portfolioData.assets) } : p));
-      }
+      if (!portfolioRes.ok) throw new Error('Failed to load portfolio assets');
+      const portfolioData = await portfolioRes.json();
+      setPortfolios(prev => prev.map(p => p.id === id ? { ...p, assets: normalizeAssetList(portfolioData.assets) } : p));
 
       setLoading(false);
     } catch (err) {
@@ -432,6 +439,8 @@ export default function App() {
         // The ids this attempt named are stale, so repeating it with the same list fails
         // the same way. Reload before offering "try again" — the retry has to name what
         // is actually on the server now, not what was here when the page rendered.
+        // Unlike the confirm, this sentence may state a server fact: the server just
+        // refused on exactly that ground, so it is earned rather than assumed.
         alert(
           'That asset no longer holds the transactions this screen showed — nothing was ' +
             'deleted. The list has been refreshed; delete it again if you still want to.',

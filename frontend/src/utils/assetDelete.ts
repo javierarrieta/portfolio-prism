@@ -26,8 +26,10 @@ import { apiFetch, API_BASE } from './apiFetch';
  * the dialog cannot show a number a probe returned. What was left was a round-trip whose
  * only job was to notice that the rows had moved — which the delete itself already
  * notices, with the same answer (`asset_changed`) and the same remedy (refresh, then ask
- * again). The endpoint still accepts a bodiless `DELETE` as the question, for any client
- * that wants to ask before committing; nothing in this app does.
+ * again). The endpoint still answers a bodiless `DELETE` as the question and
+ * `asset_delete_test.rs` still pins that, but nothing in this app sends one any more, so
+ * `asset_not_empty` is unreachable from here. That is why a 409 which is not
+ * `asset_changed` is read as a plain failure rather than as an invitation to refresh.
  *
  * `confirmDialog` and `fetchImpl` are parameters rather than globals for the same reason
  * `csv.ts` takes a fetch: the destructive decision is the thing worth testing, and it
@@ -67,9 +69,20 @@ export function confirmMessage(symbol: string, transactions: number): string {
  * A separate message because the thing being given up is different — no lots, no P&L —
  * and because "has 0 transactions" is not something anyone should have to parse while
  * deciding whether to destroy a holding.
+ *
+ * It says "this screen shows" rather than "it has" on purpose. The count this whole flow
+ * confirms against is the caller's array, and the caller reads it from rendered state:
+ * `GET /portfolios/` answers every asset with `transactions: []` and only the detail
+ * route fills it in, so an empty list can mean "nothing under this asset" or "this page
+ * never got the rows". The client cannot tell those apart and must not claim it can. The
+ * server can, and does: naming nothing against a non-empty asset fails the set equality
+ * with `asset_changed`, so the worst a wrong emptiness can buy is a refusal and a refresh.
  */
 export function emptyAssetMessage(symbol: string): string {
-  return `${symbol} has no transactions. Deleting the asset removes it. This cannot be undone.`;
+  return (
+    `This screen shows no transactions for ${symbol}. Deleting the asset removes it. ` +
+    'This cannot be undone.'
+  );
 }
 
 /**
@@ -103,7 +116,9 @@ export async function deleteAsset(
   // The number offered is the one this screen is showing, which is the number the human
   // can actually check their eyes against. That is not the caution it sounds like: the
   // server deletes the named set only if it still matches exactly, so a stale count here
-  // produces `changed` and a refresh rather than a deletion nobody approved.
+  // produces `changed` and a refresh rather than a deletion nobody approved. It is also
+  // why both messages say *this screen shows* — the caller's array is rendered state, and
+  // an empty one is not proof of an empty asset.
   const count = transactionIds.length;
   const question = count === 0 ? emptyAssetMessage(symbol) : confirmMessage(symbol, count);
   if (!confirmDialog(question)) return { kind: 'cancelled' };

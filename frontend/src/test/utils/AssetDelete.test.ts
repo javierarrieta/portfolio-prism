@@ -86,7 +86,10 @@ describe('deleteAsset', () => {
     }, fn);
 
     expect(out).toEqual({ kind: 'deleted' });
-    expect(asked).toEqual([emptyAssetMessage('VTI')]);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('VTI');
+    expect(asked[0]).toContain('no transactions');
+    expect(asked[0]).toContain('cannot be undone');
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe('DELETE');
     expect(JSON.parse(calls[0].body!)).toEqual({ transaction_ids: [] });
@@ -113,10 +116,15 @@ describe('deleteAsset', () => {
     // body are the same number. Drift between them is the bug the two-request flow had.
     for (const ids of [[5], [5, 6], [5, 6, 7, 8]]) {
       const { calls, fn } = transport(reply(204));
+      const asked: string[] = [];
       await deleteAsset(7, 'VTI', ids, (m) => {
-        expect(m).toContain(ids.length === 1 ? '1 transaction.' : `${ids.length} transactions.`);
+        asked.push(m);
         return true;
       }, fn);
+      // Asserted after the call, not inside the dialog: a flow that never asked would
+      // otherwise fail here only by accident.
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toContain(`${ids.length} transaction${ids.length === 1 ? '' : 's'}.`);
       expect(JSON.parse(calls[0].body!).transaction_ids).toEqual(ids);
     }
   });
@@ -127,6 +135,22 @@ describe('deleteAsset', () => {
     const { fn } = transport(reply(409, { error: 'asset_changed', detail: 'the asset now has 5 transaction(s)', transactions: 5 }));
     const out = await deleteAsset(7, 'VTI', IDS, () => true, fn);
     expect(out).toEqual({ kind: 'changed' });
+  });
+
+  it('reports a server that contradicts an empty list as changed', async () => {
+    // The case the two-request flow used to catch with a second dialog: this screen showed
+    // nothing under the asset and the server has four rows. Naming nothing fails the set
+    // equality, so the answer is `changed` — a refetch, never a deletion of four rows
+    // nobody was shown. This is the whole reason the empty confirm is allowed to quote the
+    // client's count at all.
+    const { calls, fn } = transport(
+      reply(409, { error: 'asset_changed', detail: 'the asset now has 4 transaction(s)', transactions: 4 }),
+    );
+    const out = await deleteAsset(7, 'VTI', [], () => true, fn);
+
+    expect(out).toEqual({ kind: 'changed' });
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0].body!)).toEqual({ transaction_ids: [] });
   });
 
   it('does not read just any conflict as a changed set', async () => {
@@ -153,9 +177,9 @@ describe('deleteAsset', () => {
     expect(out).toEqual({ kind: 'failed', reason: 'the server refused because a transaction did not belong to this asset — nothing was deleted' });
   });
 
-  it('does not offer a confirm for a refusal that is not a question', async () => {
-    // One dialog, always. A 404 or a 500 is not something a human can approve past, and
-    // the old flow's second dialog used to sit in front of exactly that.
+  it('asks exactly once, before the response, whatever the answer is', async () => {
+    // One dialog, always. A 403, a 404 or a 500 is not something a human can approve past,
+    // and the old flow's second dialog used to sit in front of exactly that.
     for (const status of [403, 404, 500]) {
       let asks = 0;
       const { fn } = transport(reply(status, { error: 'no' }));
@@ -181,11 +205,26 @@ describe('confirmMessage', () => {
     const msg = confirmMessage('VTI', 412);
     expect(msg).toContain('VTI');
     expect(msg).toContain('412 transactions');
+    expect(msg).toContain('tax lots');
     expect(msg).toContain('cannot be undone');
   });
 
   it('is not "1 transactions"', () => {
     expect(confirmMessage('VTI', 1)).toContain('1 transaction.');
     expect(confirmMessage('VTI', 2)).toContain('2 transactions.');
+  });
+});
+
+describe('emptyAssetMessage', () => {
+  it('claims only what the screen can know', () => {
+    // The count this flow confirms against is rendered state, and `GET /portfolios/`
+    // answers every asset with `transactions: []`, so an empty list is not proof of an
+    // empty asset. "has no transactions" would be a fact this client cannot check; "this
+    // screen shows no transactions" is one it can. The server is the one that gets to say
+    // otherwise, and it does so with `asset_changed`.
+    const msg = emptyAssetMessage('VTI');
+    expect(msg).toContain('This screen shows no transactions');
+    expect(msg).not.toMatch(/VTI has no transactions/);
+    expect(msg).toContain('cannot be undone');
   });
 });
