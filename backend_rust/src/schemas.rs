@@ -130,6 +130,39 @@ pub struct AssetUpdate {
     pub currency: String,
 }
 
+// --- API error ---
+/// The body every refusal on this route carries: a stable code, prose for the human, and
+/// the row count when the refusal is *about* a count.
+///
+/// The code is what a client branches on. The prose is allowed to change wording at any
+/// time, which is exactly why the count is a field and not something lifted out of the
+/// sentence — a UI that parsed `detail` to decide what a destructive confirm says would
+/// break on a copy edit.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApiError {
+    /// Machine-readable and stable: `asset_not_empty`, `asset_changed`,
+    /// `foreign_transaction`, `malformed_body`, `not_found`, `unauthorized`, `forbidden`.
+    pub error: &'static str,
+    /// Prose for a human. Not part of the contract; do not parse it.
+    pub detail: String,
+    /// How many transactions the refusal is about, when it is about a count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transactions: Option<i64>,
+}
+
+// --- Asset delete confirmation ---
+/// The exact transactions an asset delete is authorized to remove.
+///
+/// The caller names the rows a human looked at rather than waving at a category. A
+/// boolean would mean "delete whatever is here when you arrive", and between showing
+/// the human the count and the delete landing, something else can write: another tab,
+/// the browser importer, or the agent, whose whole staging surface exists to write
+/// transactions after a human approves. Naming the ids turns that race into a refusal.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct AssetDeleteConfirm {
+    pub transaction_ids: Vec<i64>,
+}
+
 // --- Tax Lot Out ---
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct TaxLot {

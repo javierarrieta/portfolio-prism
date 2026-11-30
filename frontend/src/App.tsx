@@ -34,6 +34,7 @@ import type { ReportWindow } from './utils/reportWindow';
 import SellPnlModal from './components/SellPnlModal';
 import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, normalizeAssetList } from './utils/decimal';
 import { apiFetch, API_BASE } from './utils/apiFetch';
+import { deleteAsset } from './utils/assetDelete';
 import { 
   Portfolio, 
   PortfolioPerformance, 
@@ -415,15 +416,31 @@ export default function App() {
     }
   };
 
-  const handleDeleteAsset = async (assetId: number) => {
-    if (!confirm('Are you sure you want to delete this asset? All associated transactions will be removed.')) return;
+  const handleDeleteAsset = async (assetId: number, symbol: string, transactionIds: number[]) => {
+    // The two-request flow, and the confirm it needs, live in `utils/assetDelete.ts` so
+    // they can be tested without a rendered App. This function only decides what a human
+    // sees, and it leaves no spinner running on any path — including the success path
+    // with nothing selected, where `fetchPortfolioData` never runs to clear it.
+    setLoading(true);
     try {
-      setLoading(true);
-      const res = await apiFetch(`${API_BASE}/assets/${assetId}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error('Failed to delete asset');
-      if (selectedId) await fetchPortfolioData(selectedId);
-    } catch (err) {
-      alert(`Error deleting asset: ${err instanceof Error ? err.message : String(err)}`);
+      const outcome = await deleteAsset(assetId, symbol, transactionIds);
+      if (outcome.kind === 'deleted') {
+        if (selectedId) await fetchPortfolioData(selectedId);
+        return;
+      }
+      if (outcome.kind === 'changed') {
+        // The ids this attempt named are stale, so repeating it with the same list fails
+        // the same way. Reload before offering "try again" — the retry has to name what
+        // is actually on the server now, not what was here when the page rendered.
+        alert(
+          'The transactions on that asset changed while you were deciding — nothing was ' +
+            'deleted. The list has been refreshed; delete it again if you still want to.',
+        );
+        if (selectedId) await fetchPortfolioData(selectedId);
+      } else if (outcome.kind === 'failed') {
+        alert(`Error deleting asset: ${outcome.reason}`);
+      }
+    } finally {
       setLoading(false);
     }
   };

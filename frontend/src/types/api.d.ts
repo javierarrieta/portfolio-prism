@@ -144,6 +144,29 @@ export type webhooks = Record<string, never>;
 
 export interface components {
   schemas: {
+    /**
+     * @description The body every refusal on this route carries: a stable code, prose for the human, and
+     * the row count when the refusal is *about* a count.
+     *
+     * The code is what a client branches on. The prose is allowed to change wording at any
+     * time, which is exactly why the count is a field and not something lifted out of the
+     * sentence — a UI that parsed `detail` to decide what a destructive confirm says would
+     * break on a copy edit.
+     */
+    ApiError: {
+      /** @description Prose for a human. Not part of the contract; do not parse it. */
+      detail: string;
+      /**
+       * @description Machine-readable and stable: `asset_not_empty`, `asset_changed`,
+       * `foreign_transaction`, `malformed_body`, `not_found`, `unauthorized`, `forbidden`.
+       */
+      error: string;
+      /**
+       * Format: int64
+       * @description How many transactions the refusal is about, when it is about a count.
+       */
+      transactions?: number | null;
+    };
     Asset: {
       asset_type: string;
       currency: string;
@@ -163,6 +186,18 @@ export interface components {
       name: string;
       sector?: string | null;
       symbol: string;
+    };
+    /**
+     * @description The exact transactions an asset delete is authorized to remove.
+     *
+     * The caller names the rows a human looked at rather than waving at a category. A
+     * boolean would mean "delete whatever is here when you arrive", and between showing
+     * the human the count and the delete landing, something else can write: another tab,
+     * the browser importer, or the agent, whose whole staging surface exists to write
+     * transactions after a human approves. Naming the ids turns that race into a refusal.
+     */
+    AssetDeleteConfirm: {
+      transaction_ids: number[];
     };
     AssetLookupResult: {
       asset_type: string;
@@ -683,10 +718,22 @@ export interface operations {
         id: number;
       };
     };
+    /** @description Required when the asset still has transactions: the exact ids the caller is authorizing. Omit it (or send an empty list for an asset with no transactions) to ask whether the asset can be deleted. */
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AssetDeleteConfirm"] | null;
+      };
+    };
     responses: {
       /** @description Asset deleted */
       204: {
         content: never;
+      };
+      /** @description The body did not parse, or a named transaction is not this asset's. Nothing was deleted. */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
       };
       /** @description Not authenticated */
       401: {
@@ -694,7 +741,15 @@ export interface operations {
       };
       /** @description Asset not found */
       404: {
-        content: never;
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description The asset still has transactions, or the set named no longer matches the asset's. Nothing was deleted. */
+      409: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
       };
     };
   };
