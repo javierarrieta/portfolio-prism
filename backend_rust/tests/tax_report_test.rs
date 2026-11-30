@@ -16,7 +16,8 @@ use backend_rust::models::{Asset, Portfolio, Transaction};
 use backend_rust::schemas::{DatedLot, LotMatch, PriceSource, ReportRow, RowKind, SellBreakdown};
 use backend_rust::services::currency_service::PricingError;
 use chrono::{DateTime, NaiveDate, Utc};
-use common::{build_rocket, db_with_user, offline_pricing_service, seed_split_sync};
+use common::{build_rocket, build_rocket_pricing, db_with_user, offline_pricing_service, seed_split_sync};
+use common::MockYahoo;
 use rocket::http::Status;
 use rocket::local::asynchronous::Client;
 use rust_decimal::Decimal;
@@ -532,7 +533,7 @@ async fn the_window_selects_the_sells_but_not_the_lots_behind_them() {
 ///
 /// The rate rows are the load-bearing detail. `get_rate` answers from
 /// `historical_prices` only when the newest stored row is within `PRICE_WINDOW_FRESH_DAYS`
-/// of the date asked for (`currency_service.rs:434-441`), so every date that needs a
+/// of the date asked for (`stored_window_is_fresh`), so every date that needs a
 /// rate — the buy's, the sell's and the valuation date — must have a row within four
 /// days of it, or the call reaches Yahoo and the test stops being hermetic. The newest
 /// rate row is 2024-03-28, **strictly before the window end of 2024-03-31**, so
@@ -859,10 +860,10 @@ async fn the_deadline_fails_closed_instead_of_returning_a_partial_report() {
 
 #[tokio::test]
 async fn an_unpriceable_symbol_is_a_422_that_names_the_symbol() {
-    // The live failure this reproduces: a broker export stored the Xetra ticker `GTQ1`,
-    // Yahoo answered `404 / "No data found, symbol may be delisted"`, and the report
-    // replied `503 pricing provider unavailable: status 404 Not Found` — retryable, and
-    // naming Yahoo rather than the row the user can fix.
+    // The production symptom, reproduced: an unpriceable symbol used to answer 503
+    // "pricing provider unavailable", retryable, naming the provider rather than the row
+    // the user can fix. The live case that found it is written up in
+    // `docs/roadmap/pricing-identity.md`.
     let (pool, user) = db_with_user("an_unpriceable_symbol_is_a_422_that_names_the_symbol").await;
     let port_id = common::seed_portfolio(&pool, user, "Unpriceable", "USD").await;
     let asset = common::seed_asset(&pool, port_id, "GTQ1", "Siemens Gamesa").await;
@@ -920,6 +921,44 @@ async fn a_missing_fx_pair_is_a_422_that_names_the_pair_not_a_symbol() {
     );
 }
 
+#[tokio::test]
+async fn a_provider_outage_is_still_a_503_and_names_no_symbol() {
+    // The other half of the split, through the route: the same fixture with no price, but
+    // a provider that is *down* rather than one that has never heard of the symbol. If
+    // this also became a 422, the report would tell the user their symbol is wrong while
+    // the provider was merely unreachable — the mirror image of the bug the 422 fixes.
+    let (pool, user) = db_with_user("a_provider_outage_is_still_a_503_and_names_no_symbol").await;
+    let port_id = common::seed_portfolio(&pool, user, "Outage", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "GTQ1", "Siemens Gamesa").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 18.0, 0.0, "2024-01-02T00:00:00Z").await;
+    let yahoo = MockYahoo::unavailable();
+    let client = Client::tracked(build_rocket_pricing(pool, user, yahoo.base_url()))
+        .await
+        .unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::ServiceUnavailable, "a provider that is down is not a data answer");
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    assert_eq!(body["retryable"], true, "an outage is worth another click; a bad ticker is not");
+    assert!(
+        body["missing_prices"].as_array().unwrap().is_empty(),
+        "an outage names no symbol — nothing was answered about any symbol"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("503"),
+        "the message must carry what the provider answered; got {}", body["error"]
+    );
+}
+
 // --------------------------------------------------------------------------------------
 // What cannot be tested here, and why
 // --------------------------------------------------------------------------------------
@@ -935,13 +974,17 @@ async fn a_missing_fx_pair_is_a_422_that_names_the_pair_not_a_symbol() {
 // path is not merely better-worded than the 503, it is the only one a real provider can
 // now produce, and it is exercised through the route rather than pinned at the type.
 //
-// What remains unwritable is a provider that cannot be reached at all. `MockYahoo`
-// answers 404 or 200 and nothing else, so there is no way to make it refuse a
-// connection or answer 5xx. Pinned instead: `classify_chart_failure` for the statuses
-// that must stay outages (5xx, 429, and a 404 that does not carry Yahoo's envelope —
-// which is what a proxy answers when the endpoint has moved), and
-// `the_deadline_fails_closed_instead_of_returning_a_partial_report` for the 503 body,
-// its `retryable` flag, and the no-partial-payload rule.
+// The outage side is written too: `a_provider_outage_is_still_a_503_and_names_no_symbol`
+// above, on `MockYahoo::unavailable`, with the same split pinned at the service layer by
+// `pricing_outage_test::a_provider_503_is_an_outage_rather_than_missing_data` and at the
+// classifier by its own table (5xx, 429, and a 404 that does not carry Yahoo's envelope —
+// which is what a proxy answers when the endpoint has moved — must all stay outages).
+//
+// What remains unwritable is a provider that refuses the connection. That is the one
+// failure the mock cannot stand in for: a closed port never reaches response parsing, and
+// `fetch_with_retry` would spend three backoff sleeps on it. Pinned instead by
+// `the_deadline_fails_closed_instead_of_returning_a_partial_report` for the 503 body, its
+// `retryable` flag, and the no-partial-payload rule.
 //
 // The shape of the 422 — `missing_prices`, `missing_rates`, both totals, the caps, and
 // the pair-not-symbol rule — stays pinned by the validation-failure tests and

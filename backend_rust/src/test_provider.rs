@@ -28,14 +28,25 @@ use std::thread::JoinHandle;
 /// exactly as it does against the live host.
 const YAHOO_NOT_FOUND: &str = r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#;
 
+/// A Yahoo 5xx. It is a chart envelope whose `error.code` is *not* `Not Found`, so a
+/// test that reaches an outage through this body also proves the classifier keys on the
+/// status and the code together rather than on the envelope's presence.
+const YAHOO_UNAVAILABLE: &str = r#"{"chart":{"result":null,"error":{"code":"internal.server.error","description":"The service is temporarily unavailable"}}}"#;
+
 /// A stand-in for the Yahoo chart API, on an ephemeral loopback port.
 ///
 /// Four tests used to reach `query1.finance.yahoo.com` for real. One of them was a
-/// provider-outage test whose own comment said the outage "is real whichever way
-/// the request fails" — true, and also the suite depending on the public internet
-/// to pass. This answers the same two shapes without leaving the process: a 404 in
-/// Yahoo's own envelope for any symbol not registered with
-/// [`MockYahoo::serving`], and a canned chart for one that is.
+/// provider-outage test whose own comment said the outage "is real whichever way the
+/// request fails" — true, and also the suite depending on the public internet to pass.
+/// This answers the same shapes without leaving the process: a canned chart for a symbol
+/// registered with [`MockYahoo::serving`], and for anything else either Yahoo's own 404
+/// envelope ([`MockYahoo::start`], a symbol the provider does not know) or a 503
+/// ([`MockYahoo::unavailable`], the provider is down).
+///
+/// The two failure shapes are not interchangeable and the difference is production
+/// behaviour, not test plumbing: `classify_chart_failure` turns the 404 envelope into
+/// `NoData` (a 422 naming the symbol) and the 503 into `ProviderUnavailable` (a retryable
+/// 503). A test that wants an outage must not take the 404 default.
 ///
 /// A socket rather than a trait mock, deliberately. The defect that made every
 /// foreign-currency number wrong in `v0.0.6-M5` was URL construction — the service
@@ -50,14 +61,36 @@ pub struct MockYahoo {
 }
 
 impl MockYahoo {
-    /// Every symbol answers 404, as Yahoo answers one it does not know.
+    /// Every symbol answers 404, as Yahoo answers one it does not know. That is
+    /// `NoData` to the pricing layer, **not** an outage — a test that means "the
+    /// provider is down" wants [`MockYahoo::unavailable`].
     pub fn start() -> Self {
-        Self::serving([])
+        Self::build([], "404 Not Found", YAHOO_NOT_FOUND)
+    }
+
+    /// Every symbol answers `503 Service Unavailable` with a Yahoo 5xx body — a provider
+    /// that is down, which the pricing layer reports as `ProviderUnavailable` and the tax
+    /// report as a retryable 503.
+    ///
+    /// This is the hermetic stand-in for the case a refused connection would otherwise
+    /// require. A closed port is not usable as a seam: `fetch_with_retry` would retry it
+    /// three times with backoff, seconds per call, and the request never reaches response
+    /// parsing at all.
+    pub fn unavailable() -> Self {
+        Self::build([], "503 Service Unavailable", YAHOO_UNAVAILABLE)
     }
 
     /// Each `(symbol, body)` answers 200 with `body`; anything else answers 404.
     /// The body must be Yahoo's chart envelope, not a bare price.
     pub fn serving<const N: usize>(responses: [(&str, &str); N]) -> Self {
+        Self::build(responses, "404 Not Found", YAHOO_NOT_FOUND)
+    }
+
+    fn build<const N: usize>(
+        responses: [(&str, &str); N],
+        miss_status: &'static str,
+        miss_body: &'static str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("free loopback port");
         let port = listener.local_addr().expect("loopback addr").port();
         listener.set_nonblocking(true).expect("nonblocking accept");
@@ -88,7 +121,8 @@ impl MockYahoo {
                             buf
                         };
                         paths_seen.lock().unwrap().push(line.clone());
-                        let (status, body) = route_chart_request(&line, &table);
+                        let (status, body) =
+                            route_chart_request(&line, &table, miss_status, miss_body);
                         let _ = write!(
                             stream,
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -148,8 +182,14 @@ impl Drop for MockYahoo {
 }
 
 /// Every outbound pricing call is `/v8/finance/chart/<symbol>[?query]`, so the
-/// symbol alone decides the response.
-fn route_chart_request(line: &str, table: &[(String, String)]) -> (&'static str, String) {
+/// symbol alone decides the response. A symbol that is not registered answers with the
+/// mock's miss shape — Yahoo's 404 envelope, or the 503 of [`MockYahoo::unavailable`].
+fn route_chart_request(
+    line: &str,
+    table: &[(String, String)],
+    miss_status: &'static str,
+    miss_body: &'static str,
+) -> (&'static str, String) {
     let symbol = line
         .split("/chart/")
         .nth(1)
@@ -157,6 +197,6 @@ fn route_chart_request(line: &str, table: &[(String, String)]) -> (&'static str,
         .unwrap_or("");
     match table.iter().find(|(registered, _)| registered == symbol) {
         Some((_, body)) => ("200 OK", body.clone()),
-        None => ("404 Not Found", YAHOO_NOT_FOUND.to_string()),
+        None => (miss_status, miss_body.to_string()),
     }
 }
