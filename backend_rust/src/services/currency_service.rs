@@ -307,27 +307,33 @@ fn chart_error_code(body: &str) -> Option<String> {
 
 /// What a non-success chart response actually means.
 ///
-/// Yahoo answers a symbol it does not know — delisted, or an exchange ticker that is
-/// not a Yahoo ticker, which is exactly what a European broker export hands you — with
-/// `404` and `chart.error.code == "Not Found"`. That is a **data** answer, not an
-/// outage: the same request fails the same way forever, and the action is to correct
-/// the symbol or record a price. `NoData` is what says so, and the tax report renders
-/// it as a 422 that names the symbol.
+/// `404` carrying Yahoo's own not-found envelope (`chart.error.code == "Not Found"`) is
+/// a **data** answer: the provider replied, and there is nothing to give. The same
+/// request fails the same way forever, the action is to correct the symbol or record a
+/// price, and the tax report renders it as a 422 that names the symbol. A broker export
+/// hands you these constantly — the exchange's ticker is often not the provider's.
 ///
-/// Everything else stays an outage: a 5xx, a rate limit that outlived the retries, and
-/// a 404 that does not carry Yahoo's envelope — which is what a proxy fronting
+/// Everything else stays an outage: a 5xx, a rate limit that outlived the retries, and a
+/// 404 that does not carry the envelope — which is what a proxy fronting
 /// `YAHOO_BASE_URL` answers when the endpoint has moved, and retrying *that* is the
-/// right first guess.
-///
-/// The split exists because collapsing it made a permanent condition look transient: a
-/// live deployment reported a Xetra ticker Yahoo has never heard of as
-/// `pricing provider unavailable: status 404 Not Found` — retryable, with no symbol
-/// named, for a failure no number of retries could move.
-pub fn classify_chart_failure(status: reqwest::StatusCode, body: &str) -> PricingError {
-    if status == reqwest::StatusCode::NOT_FOUND && chart_error_code(body).as_deref() == Some("Not Found") {
+/// right first guess. Collapsing the two is what made a permanent condition read as a
+/// transient one; the live case is written up in
+/// `docs/roadmap/pricing-identity.md`.
+pub(crate) fn classify_chart_failure(status: reqwest::StatusCode, body: &str) -> PricingError {
+    if status == reqwest::StatusCode::NOT_FOUND
+        && chart_error_code(body).as_deref() == Some("Not Found")
+    {
         return PricingError::NoData;
     }
     PricingError::ProviderUnavailable(format!("status {status}"))
+}
+
+/// The first 500 bytes of a provider body, for a log line.
+///
+/// `get` rather than a slice: the bound is a byte offset, and slicing a body that carries
+/// a multi-byte character near it panics in the middle of an error path.
+fn body_preview(body: &str) -> &str {
+    body.get(..500).unwrap_or(body)
 }
 
 /// The error for "this pair has no close near that date", built separately from the
@@ -655,13 +661,13 @@ impl CurrencyService {
 
         let status = response.status();
         if !status.is_success() {
-            let body_preview = response.text().await.unwrap_or_default();
+            let body = response.text().await.unwrap_or_default();
             eprintln!(
                 "WARN: Yahoo Finance returned status {} for {}. Body: {}",
                 status, symbol,
-                &body_preview[..body_preview.len().min(500)]
+                body_preview(&body)
             );
-            return Err(classify_chart_failure(status, &body_preview));
+            return Err(classify_chart_failure(status, &body));
         }
 
         let body_bytes = match response.bytes().await {
@@ -675,11 +681,11 @@ impl CurrencyService {
         let yahoo_resp: YahooChartResponse = match serde_json::from_slice(&body_bytes) {
             Ok(r) => r,
             Err(e) => {
-                let body_preview = String::from_utf8_lossy(&body_bytes);
+                let body = String::from_utf8_lossy(&body_bytes);
                 eprintln!(
                     "WARN: Failed to parse Yahoo response for {}: {}. Body: {}",
                     symbol, e,
-                    &body_preview[..body_preview.len().min(500)]
+                    body_preview(&body)
                 );
                 return Err(PricingError::ProviderUnavailable(e.to_string()));
             }
@@ -824,14 +830,14 @@ impl CurrencyService {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body_preview = response.text().await.unwrap_or_default();
+            let body = response.text().await.unwrap_or_default();
             eprintln!(
                 "WARN: Yahoo Finance returned status {} for symbol {}. Body: {}",
                 status,
                 symbol,
-                &body_preview[..body_preview.len().min(500)]
+                body_preview(&body)
             );
-            return Err(classify_chart_failure(status, &body_preview));
+            return Err(classify_chart_failure(status, &body));
         }
 
         let yahoo_resp: YahooChartResponse = match response.json().await {
@@ -1018,12 +1024,12 @@ impl CurrencyService {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body_preview = response.text().await.unwrap_or_default();
+            let body = response.text().await.unwrap_or_default();
             eprintln!(
                 "WARN: Yahoo Finance returned status {} for splits of {}. Body: {}",
                 status,
                 asset.symbol,
-                &body_preview[..body_preview.len().min(500)]
+                body_preview(&body)
             );
             return Ok(0);
         }
@@ -1120,15 +1126,25 @@ mod tests {
 
         // Everything else stays an outage, including a 404 that does not carry Yahoo's
         // envelope: that is what a proxy fronting `YAHOO_BASE_URL` answers when the
-        // endpoint has moved, and retrying that is the right first guess.
+        // endpoint has moved, and retrying that is the right first guess. The last two
+        // rows pin that the split keys on the status *and* the code together — a 5xx
+        // wearing the not-found envelope is still an outage.
         for (status, body) in [
             (reqwest::StatusCode::NOT_FOUND, "<html>404 Not Found</html>"),
             (reqwest::StatusCode::NOT_FOUND, r#"{"error":{"code":"Not Found"}}"#),
             (reqwest::StatusCode::INTERNAL_SERVER_ERROR, YAHOO_NOT_FOUND),
+            (
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"chart":{"result":null,"error":{"code":"internal.server.error","description":"The service is temporarily unavailable"}}}"#,
+            ),
             (reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
         ] {
             match classify_chart_failure(status, body) {
-                PricingError::ProviderUnavailable(detail) => assert_eq!(detail, format!("status {status}"), "status {status}"),
+                PricingError::ProviderUnavailable(detail) => assert_eq!(
+                    detail,
+                    format!("status {status}"),
+                    "status {status}"
+                ),
                 other => panic!("{status} with body {body:?} must be an outage, got {other:?}"),
             }
         }
