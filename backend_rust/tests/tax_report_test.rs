@@ -857,50 +857,92 @@ async fn the_deadline_fails_closed_instead_of_returning_a_partial_report() {
     assert!(err.body.missing_prices.is_empty(), "no partial payload, and no missing items either");
 }
 
+#[tokio::test]
+async fn an_unpriceable_symbol_is_a_422_that_names_the_symbol() {
+    // The live failure this reproduces: a broker export stored the Xetra ticker `GTQ1`,
+    // Yahoo answered `404 / "No data found, symbol may be delisted"`, and the report
+    // replied `503 pricing provider unavailable: status 404 Not Found` — retryable, and
+    // naming Yahoo rather than the row the user can fix.
+    let (pool, user) = db_with_user("an_unpriceable_symbol_is_a_422_that_names_the_symbol").await;
+    let port_id = common::seed_portfolio(&pool, user, "Unpriceable", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "GTQ1", "Siemens Gamesa").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 18.0, 0.0, "2024-01-02T00:00:00Z").await;
+    // Deliberately no price rows. `MockYahoo` answers every symbol it is not registered
+    // with the way Yahoo answers a ticker it does not know, so this is the production
+    // response and not a stand-in for it.
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity, "a symbol with no price is not an outage");
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    assert_eq!(body["retryable"], false, "no number of retries makes Yahoo know a ticker it has never heard of");
+    assert_eq!(body["missing_prices"], serde_json::json!(["GTQ1"]), "the message must name what is missing");
+    assert_eq!(body["missing_prices_total"], 1);
+    assert!(
+        body["missing_rates"].as_array().unwrap().is_empty(),
+        "a same-currency asset has no FX leg to fail"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_fx_pair_is_a_422_that_names_the_pair_not_a_symbol() {
+    // The pair is prefetched before the asset's own close, so a missing rate has to be
+    // reported as a rate and must not arrive dressed as a missing price. The asset's
+    // close is seeded to prove the ordering: the price is there, the rate is not.
+    let (pool, user) = db_with_user("a_missing_fx_pair_is_a_422_that_names_the_pair_not_a_symbol").await;
+    let port_id = common::seed_portfolio(&pool, user, "FX Missing", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "AAPL", "Apple", "USD").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    common::seed_price(&pool, "AAPL", day("2024-03-29"), "130.0").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity);
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    assert_eq!(body["retryable"], false);
+    assert_eq!(body["missing_rates"], serde_json::json!([{"from": "USD", "to": "EUR"}]));
+    assert_eq!(body["missing_rates_total"], 1);
+    assert!(
+        body["missing_prices"].as_array().unwrap().is_empty(),
+        "the close was seeded; only the pair is missing"
+    );
+}
+
 // --------------------------------------------------------------------------------------
-// What cannot be tested here, and why (Task 4, Step 9)
+// What cannot be tested here, and why
 // --------------------------------------------------------------------------------------
 //
-// Three cases the spec asks for have no hermetic test, and this file does not pretend
-// otherwise. All three are the same missing seam; the compensating tests are above.
+// Two cases this file used to list as unwritable are now written:
+// `an_unpriceable_symbol_is_a_422_that_names_the_symbol` and
+// `a_missing_fx_pair_is_a_422_that_names_the_pair_not_a_symbol`. They were blocked on
+// one thing — every construction site of `PricingError::NoData` is inside
+// provider-response parsing, so with no provider seam a genuinely missing price was
+// indistinguishable from an outage and the 422 could only be reached from a 200 that
+// carried no rows. Yahoo's actual answer for an unknown symbol is a 404, so in practice
+// that branch never fired. `classify_chart_failure` is what made it reachable: the 422
+// path is not merely better-worded than the 503, it is the only one a real provider can
+// now produce, and it is exercised through the route rather than pinned at the type.
 //
-// 1. "A missing price returns 422 naming every missing symbol." A seeded database cannot
-//    produce `Err(NoData)`: `get_historical_prices` answers from `historical_prices` when
-//    the window's newest row is within `PRICE_WINDOW_FRESH_DAYS` of the requested date,
-//    and otherwise asks the provider (`currency_service.rs:713-717`). There is no third
-//    path, so "no data" is only ever the provider's answer — and the provider is a
-//    hardcoded Yahoo URL (`offline_pricing_service()` takes no arguments), so a test that
-//    wants it reaches the network. Pinned instead: the *shape* of the 422
-//    (`missing_prices`, `missing_rates`, both totals, `retryable: false`) through the
-//    validation failures, which share the body; the caps and the pair-not-symbol rule
-//    through `MissingItems`; and `pricing_failure_status` for the mapping itself.
-// 2. "A missing rate is collected as a PAIR into `missing_rates`." The `fx_applied`
-//    branch calls `add_rate` only when the pair prefetch returns `Err(NoData)`, or when
-//    `replay_at` errors with something that is neither `sqlx::Error` nor
-//    `ProviderUnavailable` (the `no_rate_error` fallback). Neither is reachable from the
-//    database, and the reason is mechanical rather than a matter of effort. `get_rate`
-//    answers from `historical_prices` only while `stored_window_is_fresh` holds
-//    (`currency_service.rs:434-441`): a fresh window has its newest row within
-//    `PRICE_WINDOW_FRESH_DAYS` of the date asked for, which is well inside
-//    `FX_LOOKBACK_DAYS`, so `select_rate` always returns that row and never `None` — the
-//    only way to build `no_rate_error`. A non-fresh window is not answered from the
-//    database at all; it falls through to the provider. And every construction site of
-//    `PricingError::NoData` is inside provider-response parsing (`currency_service.rs:616`,
-//    `:621`, `:632`, `:781`, `:820`), so without a provider there is no missing rate to
-//    collect. This is a property of the design, not merely a test gap: without asking the
-//    provider, a rate that genuinely does not exist is indistinguishable from a provider
-//    outage, so the route cannot choose 422 over 503 for a delisted pair until a call has
-//    been made. Task 7's docs should say that plainly rather than implying the 422 is
-//    fully exercised. Pinned instead: the pair-not-a-symbol shape through
-//    `a_missing_rate_is_named_as_a_pair_not_a_symbol`, the caps through
-//    `the_missing_item_lists_are_capped_and_the_totals_say_so`, and the 422/503 mapping
-//    through `pricing_failure_status`; only the route's *decision* to take the branch is
-//    unproven.
-// 3. "An unreachable provider returns 503 with `retryable: true`." Same seam, and the
-//    deadline test is the hermetic path to that body:
-//    `the_deadline_fails_closed_instead_of_returning_a_partial_report` asserts the
-//    status, `retryable`, and that no partial payload comes back.
+// What remains unwritable is a provider that cannot be reached at all. `MockYahoo`
+// answers 404 or 200 and nothing else, so there is no way to make it refuse a
+// connection or answer 5xx. Pinned instead: `classify_chart_failure` for the statuses
+// that must stay outages (5xx, 429, and a 404 that does not carry Yahoo's envelope —
+// which is what a proxy answers when the endpoint has moved), and
+// `the_deadline_fails_closed_instead_of_returning_a_partial_report` for the 503 body,
+// its `retryable` flag, and the no-partial-payload rule.
 //
-// If a future change adds a provider seam, all three become writable and should be added;
-// until then a test asserting them would either hit the network or pass for the wrong
-// reason.
+// The shape of the 422 — `missing_prices`, `missing_rates`, both totals, the caps, and
+// the pair-not-symbol rule — stays pinned by the validation-failure tests and
+// `MissingItems` above, and the 422/503 mapping by `pricing_failure_status`.

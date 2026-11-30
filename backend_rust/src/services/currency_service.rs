@@ -281,6 +281,55 @@ impl std::fmt::Display for PricingError {
 
 impl std::error::Error for PricingError {}
 
+/// The `chart.error.code` of a Yahoo chart-API error envelope, if `body` is one.
+///
+/// A separate deserialiser from [`Chart`] because the two shapes are incompatible: on a
+/// failure `chart.result` is `null`, where `Chart` expects a `Vec`.
+fn chart_error_code(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        chart: EnvelopeChart,
+    }
+    #[derive(Deserialize)]
+    struct EnvelopeChart {
+        #[serde(default)]
+        error: Option<EnvelopeCode>,
+    }
+    #[derive(Deserialize)]
+    struct EnvelopeCode {
+        code: String,
+    }
+
+    serde_json::from_str::<Envelope>(body)
+        .ok()
+        .and_then(|e| e.chart.error.map(|e| e.code))
+}
+
+/// What a non-success chart response actually means.
+///
+/// Yahoo answers a symbol it does not know — delisted, or an exchange ticker that is
+/// not a Yahoo ticker, which is exactly what a European broker export hands you — with
+/// `404` and `chart.error.code == "Not Found"`. That is a **data** answer, not an
+/// outage: the same request fails the same way forever, and the action is to correct
+/// the symbol or record a price. `NoData` is what says so, and the tax report renders
+/// it as a 422 that names the symbol.
+///
+/// Everything else stays an outage: a 5xx, a rate limit that outlived the retries, and
+/// a 404 that does not carry Yahoo's envelope — which is what a proxy fronting
+/// `YAHOO_BASE_URL` answers when the endpoint has moved, and retrying *that* is the
+/// right first guess.
+///
+/// The split exists because collapsing it made a permanent condition look transient: a
+/// live deployment reported a Xetra ticker Yahoo has never heard of as
+/// `pricing provider unavailable: status 404 Not Found` — retryable, with no symbol
+/// named, for a failure no number of retries could move.
+pub fn classify_chart_failure(status: reqwest::StatusCode, body: &str) -> PricingError {
+    if status == reqwest::StatusCode::NOT_FOUND && chart_error_code(body).as_deref() == Some("Not Found") {
+        return PricingError::NoData;
+    }
+    PricingError::ProviderUnavailable(format!("status {status}"))
+}
+
 /// The error for "this pair has no close near that date", built separately from the
 /// `ok_or_else` in `get_rate` so the message is testable without a provider. Public so
 /// the integration test can assert on it; `select_rate` stays `pub(crate)`.
@@ -612,7 +661,7 @@ impl CurrencyService {
                 status, symbol,
                 &body_preview[..body_preview.len().min(500)]
             );
-            return Err(PricingError::ProviderUnavailable(format!("status {status}")));
+            return Err(classify_chart_failure(status, &body_preview));
         }
 
         let body_bytes = match response.bytes().await {
@@ -782,7 +831,7 @@ impl CurrencyService {
                 symbol,
                 &body_preview[..body_preview.len().min(500)]
             );
-            return Err(PricingError::ProviderUnavailable(format!("status {status}")));
+            return Err(classify_chart_failure(status, &body_preview));
         }
 
         let yahoo_resp: YahooChartResponse = match response.json().await {
@@ -1056,6 +1105,34 @@ impl CurrencyService {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// Yahoo's own 404 envelope, copied from a live response for a ticker it does not
+    /// know.
+    const YAHOO_NOT_FOUND: &str = r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#;
+
+    #[test]
+    fn an_unknown_symbol_404_is_no_data_and_every_other_failure_is_an_outage() {
+        assert_eq!(
+            classify_chart_failure(reqwest::StatusCode::NOT_FOUND, YAHOO_NOT_FOUND),
+            PricingError::NoData,
+            "a symbol the provider has never heard of must not be reported as a retryable outage"
+        );
+
+        // Everything else stays an outage, including a 404 that does not carry Yahoo's
+        // envelope: that is what a proxy fronting `YAHOO_BASE_URL` answers when the
+        // endpoint has moved, and retrying that is the right first guess.
+        for (status, body) in [
+            (reqwest::StatusCode::NOT_FOUND, "<html>404 Not Found</html>"),
+            (reqwest::StatusCode::NOT_FOUND, r#"{"error":{"code":"Not Found"}}"#),
+            (reqwest::StatusCode::INTERNAL_SERVER_ERROR, YAHOO_NOT_FOUND),
+            (reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
+        ] {
+            match classify_chart_failure(status, body) {
+                PricingError::ProviderUnavailable(detail) => assert_eq!(detail, format!("status {status}"), "status {status}"),
+                other => panic!("{status} with body {body:?} must be an outage, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn f64_to_decimal_round_trips_cleanly() {
