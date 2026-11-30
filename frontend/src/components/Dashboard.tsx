@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
-import { DollarSign, ArrowUpRight, ArrowDownRight, Briefcase, TrendingUp } from 'lucide-react';
-import { formatCurrency, formatPercent } from '../utils/formatters';
+import { Activity, ArrowUpRight, ArrowDownRight, Briefcase, TrendingUp } from 'lucide-react';
+import { formatCurrency, formatCurrencyCompact, formatPercent } from '../utils/formatters';
 import { toNumber } from '../utils/decimal';
 import { PortfolioPerformance, TaxSummary } from '../types';
 import { formatDate } from '../utils/dates';
@@ -68,7 +68,11 @@ export default function Dashboard({
           <div className="metric-label">Net Asset Value</div>
           <div className="metric-value">{formatCurrency(totalValue, displayCurrency)}</div>
           <div className="metric-change positive">
-            <DollarSign size={14} /> Live Market Prices
+            {/* Not `DollarSign`. This line says the quotes are fresh, not what they are
+                denominated in, and a coin glyph on a EUR portfolio asserts a currency the
+                screen has already said is not dollars. `displayCurrency` is in scope here,
+                so anything kept has to be currency-neutral or currency-correct. */}
+            <Activity size={14} /> Live Market Prices
           </div>
         </div>
 
@@ -130,7 +134,7 @@ export default function Dashboard({
                     stroke="var(--text-muted)" 
                     fontSize={12} 
                     tickLine={false} 
-                    tickFormatter={(val) => `$${val}`}
+                    tickFormatter={(val) => formatCurrencyCompact(val, displayCurrency)}
                   />
 <Tooltip 
                      contentStyle={{ 

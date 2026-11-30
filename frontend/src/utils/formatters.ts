@@ -1,23 +1,96 @@
 import { toNumber } from './decimal';
 
+/**
+ * Base currencies that are not ISO 4217 and have no `Intl` symbol. `Intl` accepts any
+ * three-letter-looking code — `new Intl.NumberFormat('en-US', {currency: 'BTC'})` prints
+ * `BTC 123,456.78` rather than throwing — so this map is a display decision, not a crash
+ * guard. The crash guard is the `catch` in both formatters below, and it is not theoretical:
+ * `portfolios.base_currency` is `TEXT NOT NULL DEFAULT 'USD'` with no CHECK
+ * (`backend_rust/migrations/0001_init.sql:45`), and `Intl` throws `RangeError` for `''`,
+ * `'us'`, `'EURO'` and `'123'`.
+ */
+const CRYPTO_SYMBOLS: Record<string, string> = {
+  'BTC': '₿',
+  'ETH': 'Ξ',
+};
+
+/**
+ * A blank code is not a currency.
+ *
+ * `Intl` throws on `''`, the `catch` in each formatter echoes the code back, and what the
+ * user gets is a bare number — which every reader who grew up with dollars reads as dollars.
+ * `Dashboard` already guards this with `taxSummary.currency || 'USD'`; both formatters take
+ * any string, so they guard it too rather than trusting their one caller.
+ */
+const orUsd = (currencyCode: string | null | undefined): string =>
+  currencyCode && currencyCode.trim() !== '' ? currencyCode : 'USD';
+
 export const formatCurrency = (value: string | number | null | undefined, currencyCode: string = 'USD'): string => {
   const v = toNumber(value);
-  const CRYPTO_SYMBOLS: Record<string, string> = {
-    'BTC': '₿',
-    'ETH': 'Ξ',
-  };
+  const code = orUsd(currencyCode);
 
-  if (CRYPTO_SYMBOLS[currencyCode]) {
-    return `${CRYPTO_SYMBOLS[currencyCode]} ${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 })}`;
+  if (CRYPTO_SYMBOLS[code]) {
+    return `${CRYPTO_SYMBOLS[code]} ${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 })}`;
   }
 
   try {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
-      currency: currencyCode,
+      currency: code,
     }).format(v);
   } catch {
-    return `${currencyCode} ${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    return `${code} ${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+};
+
+/**
+ * The digits an axis tick is allowed to use.
+ *
+ * `minimumFractionDigits: 0` is not decoration — it is the difference between output that is
+ * the same everywhere and output that is the same *here*. Left implicit, `minimumFractionDigits`
+ * resolves from the currency's minor-unit default (2 for EUR) clamped to
+ * `maximumFractionDigits`, and how that clamp is applied is engine-dependent: Node 20's V8
+ * printed `€0.0` and `€250.0` where Node 24 prints `€0` and `€250` (nodejs/node#57137), and
+ * WebKit has ignored `maximumFractionDigits` under compact notation altogether
+ * (WebKit#246646). Naming the option takes the decision away from the runtime.
+ *
+ * It does not take it away completely, which is why `Formatters.test.ts` asserts a symbol and
+ * a magnitude rather than a whole string: the runtime that renders this is a browser, not the
+ * Node that runs CI.
+ */
+const COMPACT = {
+  notation: 'compact' as const,
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 1,
+};
+
+/**
+ * The same money, sized for a chart axis: `€123.5K` where `formatCurrency` gives
+ * `€123,456.78`.
+ *
+ * A separate function rather than an option on `formatCurrency` because the two are used
+ * for different things. `formatCurrency` prints a figure a human reads exactly — a card, a
+ * tooltip, a statement — and dropping its decimals to fit an axis would round a tax number
+ * on a screen that is supposed to be exact. An axis tick is a ruler marking: the magnitude
+ * is the information, and `€123,456.78` is both unreadable at six ticks and wider than the
+ * axis column.
+ *
+ * It inherits `CRYPTO_SYMBOLS` and it inherits the fallback, for the reason in that comment:
+ * a junk `base_currency` reaching a tick formatter would take the whole dashboard down,
+ * not just the axis.
+ */
+export const formatCurrencyCompact = (value: string | number | null | undefined, currencyCode: string = 'USD'): string => {
+  const v = toNumber(value);
+  const code = orUsd(currencyCode);
+
+  if (CRYPTO_SYMBOLS[code]) {
+    return `${CRYPTO_SYMBOLS[code]} ${new Intl.NumberFormat('en-US', COMPACT).format(v)}`;
+  }
+
+  try {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: code, ...COMPACT }).format(v);
+  } catch {
+    return `${code} ${new Intl.NumberFormat('en-US', COMPACT).format(v)}`;
   }
 };
 
