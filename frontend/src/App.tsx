@@ -35,6 +35,7 @@ import SellPnlModal from './components/SellPnlModal';
 import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, normalizeAssetList } from './utils/decimal';
 import { apiFetch, API_BASE } from './utils/apiFetch';
 import { deleteAsset } from './utils/assetDelete';
+import { mergeLoadedAssets } from './utils/portfolioMerge';
 import { 
   Portfolio, 
   PortfolioPerformance, 
@@ -247,7 +248,11 @@ export default function App() {
       const res = await apiFetch(`${API_BASE}/portfolios/`);
       if (!res.ok) throw new Error('Failed to fetch portfolios');
       const data = await res.json();
-      setPortfolios(data);
+      // Not `setPortfolios(data)`. This list carries no transaction rows and this fetch
+      // re-runs on every portfolio switch, so it can land after the detail load whose rows
+      // it would erase -- and the asset-delete confirm quotes those rows back to the human.
+      // See `utils/portfolioMerge.ts`.
+      setPortfolios(prev => mergeLoadedAssets(prev, data));
       if (data.length > 0 && !selectedId) {
         setSelectedId(data[0].id);
       }
@@ -441,11 +446,16 @@ export default function App() {
         // is actually on the server now, not what was here when the page rendered.
         // Unlike the confirm, this sentence may state a server fact: the server just
         // refused on exactly that ground, so it is earned rather than assumed.
+        //
+        // Reload *first*, then say so. The sentence below claims the list has been
+        // refreshed, and an alert raised before the refetch is a claim about work that has
+        // not happened yet — the human reads "refreshed; delete it again" over a screen
+        // still showing the stale rows.
+        if (selectedId) await fetchPortfolioData(selectedId);
         alert(
           'That asset no longer holds the transactions this screen showed — nothing was ' +
             'deleted. The list has been refreshed; delete it again if you still want to.',
         );
-        if (selectedId) await fetchPortfolioData(selectedId);
       } else if (outcome.kind === 'failed') {
         alert(`Error deleting asset: ${outcome.reason}`);
       }

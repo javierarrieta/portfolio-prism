@@ -49,11 +49,13 @@ describe('deleteAsset', () => {
   it('the dialog opens before a single byte is sent', async () => {
     // The regression this whole file exists for now. A confirm that waits on a request is
     // a confirm the browser may suppress and the user may read as a dead button, so the
-    // order is the contract: question first, network second.
+    // contract is not just "question before network" — it is "question in the click's own
+    // task", because that is what a native dialog needs and what makes a click visibly
+    // answered.
     const order: string[] = [];
     const { fn } = transport(reply(204));
 
-    await deleteAsset(7, 'VTI', IDS, () => {
+    const pending = deleteAsset(7, 'VTI', IDS, () => {
       order.push('confirm');
       return true;
     }, async (input, init) => {
@@ -61,6 +63,14 @@ describe('deleteAsset', () => {
       return fn(input, init);
     });
 
+    // No `await` between the call and this line, which is the whole point: `deleteAsset`
+    // has already run the confirm before it reaches its first `await`. Relative order
+    // alone would not prove it — `['confirm', 'fetch']` is also what you get if an
+    // `await` sits in front of the confirm, and that is exactly the shipped bug. Putting
+    // a `await new Promise(r => setTimeout(r, 250))` above the confirm fails here with
+    // `expected undefined to be 'confirm'`.
+    expect(order[0]).toBe('confirm');
+    await pending;
     expect(order).toEqual(['confirm', 'fetch']);
   });
 
@@ -124,7 +134,7 @@ describe('deleteAsset', () => {
       // Asserted after the call, not inside the dialog: a flow that never asked would
       // otherwise fail here only by accident.
       expect(asked).toHaveLength(1);
-      expect(asked[0]).toContain(`${ids.length} transaction${ids.length === 1 ? '' : 's'}.`);
+      expect(asked[0]).toContain(`shows ${ids.length} transaction${ids.length === 1 ? '' : 's'} for VTI.`);
       expect(JSON.parse(calls[0].body!).transaction_ids).toEqual(ids);
     }
   });
@@ -209,9 +219,20 @@ describe('confirmMessage', () => {
     expect(msg).toContain('cannot be undone');
   });
 
+  it('claims only what the screen can know', () => {
+    // The same stance as `emptyAssetMessage`, and for the same reason: the count is the
+    // caller's array, and a full array is as much a rendering as an empty one. Nothing on
+    // the holdings table prints a transaction count, so a human cannot recount this number
+    // either — the client gets to say what it is showing, and the server gets to say
+    // whether that is still what it holds.
+    const msg = confirmMessage('VTI', 412);
+    expect(msg).toContain('This screen shows 412 transactions for VTI.');
+    expect(msg).not.toContain('has 412 transactions');
+  });
+
   it('is not "1 transactions"', () => {
-    expect(confirmMessage('VTI', 1)).toContain('1 transaction.');
-    expect(confirmMessage('VTI', 2)).toContain('2 transactions.');
+    expect(confirmMessage('VTI', 1)).toContain('1 transaction for VTI.');
+    expect(confirmMessage('VTI', 2)).toContain('2 transactions for VTI.');
   });
 });
 
@@ -224,7 +245,7 @@ describe('emptyAssetMessage', () => {
     // otherwise, and it does so with `asset_changed`.
     const msg = emptyAssetMessage('VTI');
     expect(msg).toContain('This screen shows no transactions');
-    expect(msg).not.toMatch(/VTI has no transactions/);
+    expect(msg).not.toContain('has no transactions');
     expect(msg).toContain('cannot be undone');
   });
 });

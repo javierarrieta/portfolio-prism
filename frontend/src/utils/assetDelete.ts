@@ -54,12 +54,24 @@ interface ErrorBody {
   transactions?: number;
 }
 
-/** The message is the whole safety of the flow, so it is built here rather than at the call site. */
+/**
+ * What a human agrees to when this screen shows rows under the asset.
+ *
+ * The message is the whole safety of the flow, so it is built here rather than at the call
+ * site — and it says "this screen shows" rather than "it has" for the same reason
+ * `emptyAssetMessage` does, below. The count is the caller's array, which is rendered
+ * state, and a non-empty array is no more verifiable from the client than an empty one:
+ * the rows can have moved since the page loaded, and nothing on this screen prints a
+ * transaction count the human could recount. Claiming `VTI has 412 transactions` would be
+ * the client asserting a server fact it cannot check on the way to destroying it. The
+ * server is the one that can check, and it does — with `asset_changed`.
+ */
 export function confirmMessage(symbol: string, transactions: number): string {
   const plural = transactions === 1 ? '' : 's';
   return (
-    `${symbol} has ${transactions} transaction${plural}. Deleting the asset deletes all of ` +
-    `them — the tax lots they form and any realized P&L with them. This cannot be undone.`
+    `This screen shows ${transactions} transaction${plural} for ${symbol}. Deleting the ` +
+    `asset deletes all of them — the tax lots they form and any realized P&L with them. ` +
+    'This cannot be undone.'
   );
 }
 
@@ -67,16 +79,16 @@ export function confirmMessage(symbol: string, transactions: number): string {
  * What a human agrees to when this screen shows nothing under the asset.
  *
  * A separate message because the thing being given up is different — no lots, no P&L —
- * and because "has 0 transactions" is not something anyone should have to parse while
- * deciding whether to destroy a holding.
+ * and because "0 transactions" is not something anyone should have to parse while deciding
+ * whether to destroy a holding.
  *
- * It says "this screen shows" rather than "it has" on purpose. The count this whole flow
- * confirms against is the caller's array, and the caller reads it from rendered state:
- * `GET /portfolios/` answers every asset with `transactions: []` and only the detail
- * route fills it in, so an empty list can mean "nothing under this asset" or "this page
- * never got the rows". The client cannot tell those apart and must not claim it can. The
- * server can, and does: naming nothing against a non-empty asset fails the set equality
- * with `asset_changed`, so the worst a wrong emptiness can buy is a refusal and a refresh.
+ * The empty case is where the client's copy is most likely to be wrong, and it is worth
+ * naming why: `GET /portfolios/` answers every asset with `transactions: []` and only the
+ * detail route fills it in, so an empty list can mean "nothing under this asset" or "this
+ * page never got the rows". The client cannot tell those apart and must not claim it can.
+ * The server can, and does: naming nothing against a non-empty asset fails the set
+ * equality with `asset_changed`, so the worst a wrong emptiness can buy is a refusal and a
+ * refresh.
  */
 export function emptyAssetMessage(symbol: string): string {
   return (
@@ -113,12 +125,12 @@ export async function deleteAsset(
   // the user-activation window a native dialog wants, and it is also the only way the
   // click is ever visibly *answered*.
   //
-  // The number offered is the one this screen is showing, which is the number the human
-  // can actually check their eyes against. That is not the caution it sounds like: the
-  // server deletes the named set only if it still matches exactly, so a stale count here
-  // produces `changed` and a refresh rather than a deletion nobody approved. It is also
-  // why both messages say *this screen shows* — the caller's array is rendered state, and
-  // an empty one is not proof of an empty asset.
+  // The number offered is the one this screen is holding, not one the server re-reported,
+  // and the safety does not rest on the human checking it: the server deletes the named set
+  // only if it still matches exactly, so a stale count here produces `changed` and a
+  // refresh rather than a deletion nobody approved. That is also why both messages say
+  // *this screen shows* — the caller's array is rendered state, and neither an empty one
+  // nor a full one is proof of what is stored.
   const count = transactionIds.length;
   const question = count === 0 ? emptyAssetMessage(symbol) : confirmMessage(symbol, count);
   if (!confirmDialog(question)) return { kind: 'cancelled' };
