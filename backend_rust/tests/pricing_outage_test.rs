@@ -1,12 +1,19 @@
-//! Pricing tests that must not reach the internet.
+//! Pricing tests that must not reach the internet, and that mean an **outage**: the
+//! provider could not answer, as opposed to answering that it has no such symbol.
 //!
 //! Three of these lived in `src/engines/stats_engine.rs` as unit tests and reached
 //! `query1.finance.yahoo.com` on every run. They asked for symbols Yahoo does not
 //! know and treated the resulting 404 as "the provider has no data"; one of them,
 //! `a_provider_outage_prices_from_the_stored_window_instead_of_zero`, proved a
 //! provider outage with a real outbound request. They were integration tests by
-//! behaviour — a database and a provider — so they live here now, beside the mock,
-//! and the outage is a local 404 rather than whatever the network happens to do.
+//! behaviour — a database and a provider — so they live here now, beside the mock.
+//!
+//! The outage is [`MockYahoo::unavailable`] — a local 503 — and deliberately not the
+//! plain 404 that [`MockYahoo::start`] answers with. Since `classify_chart_failure` the
+//! two are different answers: the 404 envelope is `NoData` (a 422 naming the symbol), the
+//! 503 is `ProviderUnavailable` (a retryable 503). An outage test that took the 404
+//! default would keep its name and prove something else — which is what this file did
+//! until the mock could answer 5xx.
 //!
 //! Bodies are verbatim from the unit tests. Only the service construction changed,
 //! from `CurrencyService::new()` to one pointed at [`MockYahoo`].
@@ -15,7 +22,9 @@ mod common;
 
 use backend_rust::engines::stats_engine::StatsEngine;
 use backend_rust::models::{Asset, Transaction};
-use backend_rust::services::currency_service::{CurrencyService, PRICE_WINDOW_FRESH_DAYS};
+use backend_rust::services::currency_service::{
+    CurrencyService, PricingError, PRICE_WINDOW_FRESH_DAYS,
+};
 use chrono::{DateTime, Utc};
 use common::MockYahoo;
 use rust_decimal::Decimal;
@@ -84,7 +93,7 @@ async fn a_mocked_close_prices_the_portfolio_so_the_success_path_is_hermetic_too
 #[tokio::test]
 async fn test_multicurrency_asset_with_conversion() {
     let pool = empty_price_table("multicurrency_asset_with_conversion").await;
-    let yahoo = MockYahoo::start();
+    let yahoo = MockYahoo::unavailable();
     let svc = CurrencyService::with_base_url(yahoo.base_url());
 
     let asset = Asset {
@@ -122,7 +131,7 @@ async fn test_multicurrency_asset_with_conversion() {
 #[tokio::test]
 async fn test_fallback_to_current_price_when_no_historical_data() {
     let pool = empty_price_table("fallback_to_current_price").await;
-    let yahoo = MockYahoo::start();
+    let yahoo = MockYahoo::unavailable();
     let svc = CurrencyService::with_base_url(yahoo.base_url());
 
     let asset = Asset {
@@ -166,8 +175,7 @@ async fn a_provider_outage_prices_from_the_stored_window_instead_of_zero() {
     // again.
     //
     // The stored window stops one day past the freshness bound, so the provider is
-    // asked for the tail; the symbol is one the provider cannot serve, so the
-    // outage is real whichever way the request fails. What the fix has to produce
+    // asked for the tail, and the provider answers 503. What the fix has to produce
     // is the stored closes in the series instead of nothing at all.
     let pool = empty_price_table("provider_outage_stored_window").await;
 
@@ -207,7 +215,7 @@ async fn a_provider_outage_prices_from_the_stored_window_instead_of_zero() {
         date: (today - chrono::Duration::days(30)).and_hms_opt(0, 0, 0).unwrap().and_utc(),
     };
 
-    let yahoo = MockYahoo::start();
+    let yahoo = MockYahoo::unavailable();
     let svc = CurrencyService::with_base_url(yahoo.base_url());
     let result = StatsEngine::calculate_portfolio_performance(
         &pool,
@@ -238,5 +246,42 @@ async fn a_provider_outage_prices_from_the_stored_window_instead_of_zero() {
         values.iter().rev().find(|v| **v > Decimal::ZERO),
         Some(&stale),
         "the last priced point must be the stored close, not zero; got {values:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_provider_503_is_an_outage_rather_than_missing_data() {
+    // The mirror of `pricing_not_found_test::a_provider_404_is_no_data_rather_than_an_outage`:
+    // the same two entry points, with a provider that is down instead of one that has
+    // never heard of the symbol. Pinned at the service layer because the tax report maps
+    // the two to different statuses, and while the mock could answer only 404 or 200
+    // there was no hermetic way to make a provider outage an answer at all.
+    let pool = empty_price_table("provider_503_is_an_outage").await;
+    let yahoo = MockYahoo::unavailable();
+    let svc = CurrencyService::with_base_url(yahoo.base_url());
+    let to = Utc::now().date_naive();
+
+    match svc.get_price("NOSUCHSYMBOL-503", None, &pool).await {
+        Err(PricingError::ProviderUnavailable(detail)) => assert!(
+            detail.contains("503"),
+            "the outage must say what the provider answered; got {detail}"
+        ),
+        other => panic!("a 503 must be an outage, got {other:?}"),
+    }
+
+    match svc
+        .get_historical_prices("NOSUCHSYMBOL-503", to - chrono::Duration::days(30), to, &pool)
+        .await
+    {
+        Err(PricingError::ProviderUnavailable(detail)) => assert!(
+            detail.contains("503"),
+            "the outage must say what the provider answered; got {detail}"
+        ),
+        other => panic!("a 503 must be an outage, got {other:?}"),
+    }
+
+    assert!(
+        yahoo.paths().iter().any(|p| p.contains("/chart/NOSUCHSYMBOL-503")),
+        "the outage has to come from a request, not from a short-circuit"
     );
 }
