@@ -933,7 +933,7 @@ impl TaxLotEngine {
 
         let mut fx_rate_date_used = None;
         // Case-insensitive on purpose, to match `get_rate`'s own identity rule
-        // (`currency_service.rs:401-403`): an asset stored as "usd" in a "USD" portfolio
+        // (it uppercases and short-circuits equal currencies): an asset stored as "usd" in a "USD" portfolio
         // needs no conversion, and `get_rate` short-circuits it to rate 1 with
         // `date_used = valuation_date`. A plain `!=` here would take the branch and then
         // report `fx_rate_date_used = Some(valuation_date)` — "a conversion happened on
