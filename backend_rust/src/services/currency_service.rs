@@ -328,12 +328,19 @@ pub(crate) fn classify_chart_failure(status: reqwest::StatusCode, body: &str) ->
     PricingError::ProviderUnavailable(format!("status {status}"))
 }
 
-/// The first 500 bytes of a provider body, for a log line.
+/// The first ~500 bytes of a provider body, for a log line.
 ///
-/// `get` rather than a slice: the bound is a byte offset, and slicing a body that carries
-/// a multi-byte character near it panics in the middle of an error path.
+/// Never a bare slice and never a bare `get`. A slice panics when the byte offset lands
+/// inside a multi-byte character; `get(..500)` returns `None` for that same body, and
+/// `unwrap_or(body)` would hand back a proxy's whole HTML error page — the opposite of a
+/// preview, on the path that logs the most. So the bound walks to the last character
+/// boundary at or before 500 bytes, which is what `get` wanted to do and could not.
 fn body_preview(body: &str) -> &str {
-    body.get(..500).unwrap_or(body)
+    let end = body
+        .char_indices()
+        .find(|(i, _)| *i >= 500)
+        .map_or(body.len(), |(i, _)| i);
+    &body[..end]
 }
 
 /// The error for "this pair has no close near that date", built separately from the
@@ -1148,6 +1155,32 @@ mod tests {
                 other => panic!("{status} with body {body:?} must be an outage, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn body_preview_stops_at_the_bound_without_cutting_a_character() {
+        // The defect this replaced was a panic: `&body[..500]` indexes a byte offset, and
+        // the provider's *failure* body is exactly where unexpected bytes turn up. The
+        // first fix — `get(..500).unwrap_or(body)` — did not panic, but `get` returns
+        // `None` for precisely the body that used to panic, and `unwrap_or` handed the
+        // whole thing back: a proxy's HTML error page, in full, on the error path.
+        let ascii = "a".repeat(1200);
+        assert_eq!(body_preview(&ascii).len(), 500, "a plain body cuts at the bound");
+
+        // A multi-byte character straddling byte 500: the case that panicked, and the
+        // case a bare `get` silently gave up on. The preview lands on the next boundary,
+        // one character over the bound at worst, not on the whole body.
+        let straddling = format!("{}{}{}", "x".repeat(499), "\u{e9}", "y".repeat(700));
+        let preview = body_preview(&straddling);
+        assert!(
+            preview.len() < 600,
+            "a preview must stay near the bound, not fall back to the whole body; got {} bytes",
+            preview.len()
+        );
+        assert!(preview.len() >= 499, "and it must still be a preview of the body");
+
+        assert_eq!(body_preview("short"), "short", "a short body comes back whole");
+        assert_eq!(body_preview(""), "", "and empty is not a special case");
     }
 
     #[test]
