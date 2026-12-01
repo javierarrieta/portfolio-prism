@@ -3,6 +3,11 @@
 - **Date:** 2026-12-01
 - **Status:** Spec under Goldfish review, round 1 repairs applied. Not approved for
   implementation; §14 lists the decisions that block it.
+  **Justification revised 2026-12-01:** this is latent-risk work, not a bug fix. The defect
+  that motivated it turned out to be something else entirely (§15) and is fixed separately in
+  `2026-12-01-closed-position-pricing-design.md`. It stays open on the operator's explicit
+  call — the identity coupling is "a bomb waiting to explode" — and §1's ticker-reuse case is
+  the evidence for that, not a rhetorical flourish.
 - **Supersedes:** the ordering in `docs/roadmap/pricing-identity.md` — its step 1 (a bad
   ticker must be legible) shipped as #92, and its steps 2–3 are what this design replaces
   with a provider-neutral one.
@@ -55,20 +60,24 @@ What that costs, on the live app:
     listing the provider can price" would have valued a dead wind-turbine maker as a live
     machinery lessor. That is §11's dangerous direction, and it is four lines of plausible
     code away.
-- **The currency was guessed from a security symbol, twice, and one copy is in the
+- **The currency is guessed from a security symbol, twice, and one copy is in the
   frontend.** There are two suffix tables. The backend's `detect_currency`
   (`currency_service.rs:1097-1119`) maps `.DE`/`.F`/`.FR`/`.MC` → EUR, `.L` → GBP, `.T` →
   JPY, `.HK` → HKD, `.SX`/`.SW` → CHF, `.TO` → CAD, `.AX` → AUD, `.K` → KRW, then a
   **substring** test on `USD`/`BTC`/`ETH`, then else **USD**. The frontend's
   `detectCurrencyFromSymbol` (`PortfolioDetail.tsx:25`) is a second, divergent copy — it
   has no `.MC` branch — and it fires on every keystroke of the manual asset form
-  (`:501`). `GTQ1` matches nothing in either, so a EUR holding reads as USD.
+  (`:501`). `GTQ1` matches nothing in either, so both would call it USD.
   Which copy actually ran matters: the backend one is only consulted when the caller posts
   an empty currency (`services/assets.rs:95-99`), and no in-repo caller does —
   `CsvImportModal.tsx:125` posts a literal `currency: 'USD'`, and `staging.rs:1396-1399`
-  falls back to the portfolio's base currency. So the importer's hardcoded USD and the
-  form's keystroke guess are the live paths, not the backend table. A wrong currency is
-  worse than a missing price: it produces a number.
+  falls back to the portfolio's base currency.
+  **Checked against the live row, and the guess did not land here: the GTQ1 asset is stored
+  `EUR` in a `EUR` portfolio.** So this is a latent hazard with two divergent copies and a
+  hardcoded importer default, not the cause of the reported failure, and the first draft of
+  this section overstated it as a stored-USD fact. It stays in scope because the mechanism is
+  wrong and unowned, not because it broke this holding. A wrong currency *would* be worse than
+  a missing price: it produces a number.
 - **The universal identifier is already collected and already ignored by pricing.**
   `resolve_isin` (`api_routes/lookup.rs:70`) maps an ISIN to a provider ticker through
   OpenFIGI with a Yahoo search fallback. It is wired to the lookup route and the agent's
@@ -223,8 +232,9 @@ to parse `meta.currency`, which Yahoo's chart envelope already returns and the a
 read.
 
 *Open:* the frontend copy at `PortfolioDetail.tsx:25` and the importer's literal
-`currency: 'USD'` (`CsvImportModal.tsx:125`) must both go, or D7 ships and the live
-symptom survives. See §6.
+`currency: 'USD'` (`CsvImportModal.tsx:125`) must both go, or D7 ships and the latent hazard
+survives. Neither is what mispriced GTQ1 — that row is `EUR` and always was (§15) — so D7 is
+hardening, not the fix for the reported failure. See §6.
 
 **Implements:** §4 (2) `currency`, §6.
 
@@ -803,6 +813,12 @@ delisting. It is not an identity failure, and no resolver in this document fixes
 6. The undated paths have the same disease with a softer symptom: `analytics.rs:187-194`
    logs a WARN and substitutes zero, and `stats_engine.rs:198` does it again. Zero is the
    right value for a flat asset — but each portfolio open still pays a doomed provider call.
+7. **The FX leg is not involved, and that is corroborating evidence.** The live row is
+   `EUR` in a `EUR` portfolio, so `fx_applied` is false (`analytics.rs:945`) and the report
+   never asks for a rate — which is why the failure named `missing_prices` and not
+   `missing_rates`. The sale was 2022-02-04, a year before the delisting, and realized P&L
+   comes from the transaction's own price and fee, so no figure in the report was ever
+   silently wrong. The bug is a refusal to produce a correct document, not a wrong number.
 
 **The defect: a closed position is required to have a live market price.** The fix is to skip
 the close when nothing is open at the window end, and it is not free of subtlety: "open" must
@@ -820,12 +836,15 @@ Two shapes, both small, neither in this spec's scope:
 
 (a) is the better shape: one run, and the rule lives next to the lot logic that defines it.
 
-**Consequence for this document.** The identity work is no longer urgent. It is still
-defensible — ticker reuse (§1) is the strongest argument it has for never deriving a provider
-symbol from a string — but it no longer has a live defect attached to it, and O7 can never be
-demonstrated with this holding. The honest move is to open the closed-position fix as its own
-small issue and let this spec be judged on its own merits rather than on a bug it does not
-fix.
+**Consequence for this document.** The identity work no longer has a live defect attached to
+it, and O7 can never be demonstrated with this holding — the closed-position fix (§15) is what
+makes the reported failure go away, and it needs none of this design. What remains is the
+operator's judgement, recorded here so the next reader does not re-litigate it: the coupling
+this spec removes is **latent, not benign**. A provider symbol derived from a ticker string is
+silently reassigned by the real world — `GAM` on Madrid moved from this ISIN to an unrelated
+company (§1) — and nothing in the current schema would notice. The dangerous direction is not
+a 404, it is a 200 for the wrong issuer. On that basis the work stands, and it should be
+judged on §1's ticker-reuse case and §11's risks rather than on a bug it does not fix.
 | O8 | **§7's empty cells** — what `Ambiguous`, `NoUniversalId` and `ProviderDown` return on the REST lookup route and the MCP tool. | Deleting the pick rule changes a documented route as a side effect. |
 | O9 | **Resolution cache policy.** No TTL, no re-resolve trigger, nothing states whether an automated resolve may overwrite `source='human'`. `resolved_at` currently has no reader. | A wrong listing is permanent and legible but not fixable. |
 | O10 | **§6's endpoint.** No route is named for the per-asset preview, no batch size, no mid-preview outage behaviour. | The section the operator's bug actually routes through. |
