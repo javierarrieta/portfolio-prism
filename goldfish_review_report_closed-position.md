@@ -161,3 +161,71 @@ One new residual risk added, from the FX verification: a flat foreign-currency a
 unreachable **historical** rates still cannot be reported, because `replay()` converts every
 realized leg at its own transaction date. Narrower than the original bug and correct; §8 says
 so rather than leaving it to be discovered.
+
+---
+
+# Round 2 — 2026-12-01
+
+Five fresh reviewers, no prior report given to them (anchoring on round 1 would defeat fresh
+context; per the loop's rule an applied fix does not settle a finding, so a re-reported finding
+means the fix failed).
+
+| Reviewer | Blockers | Majors | Nits |
+| --- | --- | --- | --- |
+| design_critic | 2 | 9 | 5 |
+| codebase_details | 2 | 5 | 6 |
+| structural | 2 | 6 | 6 |
+| implementation_readiness | 2 | 7 | 3 |
+| zoom_out | 0 | 6 | 6 |
+| **Total** | **8** | **33** | **26** |
+
+**NOT CLEAN.** The 8 blockers collapse into **two distinct defects**, each found independently
+by four or five reviewers, and both were introduced by the round 1 rewrite rather than
+inherited:
+
+- **RB1 — §5.2's `continue` skipped the portfolio rollup.** The five `totals.*` accumulations
+  (`analytics.rs:1063-1067`) sit after the row loops, so a flat branch that continues drops
+  every closed position's realized P&L out of `report.totals` — the headline figure, and the
+  exact class of silent money bug the spec exists to remove. `tax_report_test.rs:347-350`
+  would catch it, but a change list must not depend on the suite to notice a step it omitted.
+- **RB2 — §5.3/§5.4 fabricated a zero `current_price`.** `AssetTaxSummary.current_price`
+  (`schemas.rs:194`) is non-`Option` and printed in `PortfolioDetail.tsx:377` and under a
+  `Price` header on the **printable statement** (`PortfolioStatement.tsx:80,91`). The spec
+  violated its own "do not fabricate a zero close" rule, in the one place it is printed on
+  paper.
+
+## Round 2 resolution — applied 2026-12-01
+
+Three design reversals, each proposed independently by two or more reviewers:
+
+| Reversal | Reason |
+| --- | --- |
+| **§5.4 cut entirely** (skip the undated route's `get_price`) | No mechanism — flatness is only knowable after `replay()` runs, so the only cheap predicate there is the scalar D1 rejects, on the hottest path in the app. Not figure-neutral either (RB2). And D4 defers the identical `stats_engine` cleanup on exactly the right grounds; that standard applies here too. Recorded as D6's `*Refusal:*` rather than silently dropped. Three changes is the right size. |
+| **The FX prefetch stays put**; only the fail-closed `add_rate` becomes conditional | My "same refusal wearing a different hat" argument was wrong: a flat position *has* sells, sells have realized legs, realized legs need transaction-date rates. The prefetch is the call that produces the figures the flat row carries. Moving it makes pass 1 cold for no gain. |
+| **Reuse `AssetTotals::empty` + two assignments**, no new constructor | It already produces the flat shape, differing in two fields; and the new constructor could not be written from `DatedReplay` alone — `realized_in_window` comes from the call site's `in_window` closure (`analytics.rs:1019-1021`), which needs `requested_from`. |
+
+Plus: the `continue` is gone (the per-asset tail runs once, after the branch); D3 now carries a
+field table for the early return, because "the zero-market-value summary" is ambiguous in
+exactly the fields that matter and `test_sell_breakdowns_sum_to_asset_realized_pnl` fails on
+the wrong reading; G1 is restated (it promised what §8 says is impossible) and G2 scoped to the
+tax-report path (D4 delivers the unscoped version to nobody); D2's cost bound is **withdrawn**
+rather than reworded — three reviewers killed it from three angles (wrong mechanism, cold first
+pass, and the 365-day window ending at each requested date), so the document now states the
+mechanism that does bound the cost (persistence, `currency_service.rs:528`) and says plainly
+that the double pass is **not measured**, with the benchmark that would settle it.
+
+New obligations the change list now owns (§5.4): a `docs/release-notes/` entry, correcting
+`2026-11-30-provider-404-is-no-data.md` (which tells users to "record a price for it" for this
+exact case), correcting `docs/roadmap/pricing-identity.md`, the deadline-guard placement plus
+the `build_tax_report` doc-comment sentence it invalidates, and the `missing_prices` →
+`missing_rates` classification flip. §7's broken-test list roughly doubled and now names the
+tests that must *keep* passing, including `an_unpriceable_symbol_is_a_422_that_names_the_symbol`
+as the invariant guard against over-skipping — the dangerous failure mode is an open position
+classified flat and valued at zero.
+
+Two reviewer "corrections" were themselves wrong and were not adopted: the `stats_engine` floor
+is `:255` (not `:256`) and the CSV headers are at `:35` (not `:34`), both verified. Roughly a
+dozen genuine citation slips were fixed — the rewrite moved text faster than pointers were
+re-checked, which is the cost of a rewrite over a patch.
+
+Spec grew 321 → 472 lines. Convergence counter stays at **0 clean rounds**; round 3 required.
