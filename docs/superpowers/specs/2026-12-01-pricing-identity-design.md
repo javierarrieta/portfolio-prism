@@ -21,13 +21,27 @@ anything else they do not, and the failure is quiet.
 
 What that costs, on the live app:
 
-- **The ticker cannot be resolved by any rule the app could write.** `GTQ1` is a Xetra
-  listing. Yahoo answers `No data found, symbol may be delisted` for `GTQ1` **and for
-  `GTQ1.DE`** — measured, both, against `/v8/finance/chart/`. So the suffix-suffixing
-  "fix" that the shape of the bug invites does not exist: the suffixed form is not a
-  wrong answer, it is no answer. Any table that guesses a provider symbol from a security
-  symbol is guessing, and a wrong guess that returns a 200 is worse than a 404 because it
-  prices a different listing.
+- **`GTQ1` has no price because the security is delisted.** This is the finding that
+  reframes the document, and it was measured on 2026-12-01 after the first review round,
+  against `ES0143416115` — Siemens Gamesa Renewable Energy.
+  - Yahoo returns `No data found, symbol may be delisted` for `GTQ1`, `GTQ1.DE`,
+    `GTQ1.DU`, `GTQ1.TR`, `GTQ1.F`, `GTQ1.HM`, `GTQ1.BER`, `GTQ1.MU` and `GTQ1.SG` — every
+    German suffix, measured. Yahoo's own search for `SIEMENS GAMESA` returns **zero**
+    quotes, and its search for the ISIN returns zero quotes.
+  - The reason is not a naming problem. Xetra deleted the instrument with last trading day
+    **2023-02-17** (Xetra newsboard), and the Spanish exchanges delisted it in 2023 after
+    Siemens Energy's squeeze-out. **There is no live listing to resolve to.**
+  - So the suffix-guessing "fix" the shape of the bug invites does not exist, and for a
+    stronger reason than the first draft claimed: the suffixed form is not a wrong answer,
+    it is no answer. But the corollary is worse — **ISIN + venue does not fix this either**.
+    No resolver produces a price for a dead security. See O7 and O13.
+  - And the naive fallback is actively dangerous. OpenFIGI returns **18** listings for
+    `ES0143416115`; one of them is ticker `GAM` on `XS`. Yahoo's `GAM.MC` answers 200 with
+    a live EUR price — and it is **General de Alquiler de Maquinaria, S.A.**, a Spanish
+    plant-hire company, not Siemens Gamesa. A resolver that reached for "the first listing
+    the provider can price" would have valued a dead wind-turbine maker as a live
+    machinery lessor, at €1.385 a share, with a green checkmark. That is §11's dangerous
+    direction, and it is reachable in four lines of plausible code.
 - **The currency was guessed from a security symbol, twice, and one copy is in the
   frontend.** There are two suffix tables. The backend's `detect_currency`
   (`currency_service.rs:1097-1119`) maps `.DE`/`.F`/`.FR`/`.MC` → EUR, `.L` → GBP, `.T` →
@@ -403,18 +417,29 @@ Adapters, once settled, own provider naming and nothing else does — including
 
 ### 5.2 The venue mapping is a standard, not a guess
 
-MIC `XETR` → Yahoo suffix `.DE` → OpenFIGI `exchCode` `DE` is a published cross-reference
-(ISO 10383 ↔ provider exchange codes), finite and testable. This is the line between this
+A MIC, a provider suffix and an exchange code are three vocabularies for one venue, and the
+cross-reference between them is published, finite and testable. This is the line between this
 design and `detect_currency`: `detect_currency` infers a venue from a *security symbol*,
-which contains no such information; the adapter maps a *venue the human stated* between
-two vocabularies for it. The mapping table is checked in — a few dozen rows covering the
-venues this deployment's statements can produce, unit-tested, no network at request time.
+which contains no such information; the adapter maps a *venue the human stated* between two
+vocabularies for it. The mapping table is checked in — a few dozen rows covering the venues
+this deployment's statements can produce, unit-tested, no network at request time.
 
-It is **not** regenerated from OpenFIGI's exchange list at runtime: that is the `/filter`
-endpoint, which §5.3 measures at 5 requests/minute anonymous. A generator would be
-rate-limited by the same table it feeds. The rows are hand-checked and reviewed like code,
-and an unknown MIC is refused at the write boundary rather than stored — the repo's own
-rule, prefer refusing at the write boundary to rewriting what is stored.
+**The first draft's worked example was invented and is withdrawn.** It read
+`MIC XETR → Yahoo .DE → OpenFIGI exchCode DE`. Measured against `ES0143416115`, OpenFIGI
+returns **no row with `exchCode == "DE"` at all**, and the two `GTQ1` rows carry `GD` and
+`TE`; OpenFIGI's own published exchange-code list gives `GD` as Düsseldorf SE, `GF` as
+Frankfurt SE, `GB` as Berlin SE and `GE` as "XETRA EU Stars". Which code is Xetra proper is
+**not established here**, and guessing it in prose is the same error in a lab coat. The table
+must be built from OpenFIGI's published exchange-code list
+([openfigi.com/about/exchange-codes](https://www.openfigi.com/about/exchange-codes),
+downloadable as CSV) and reviewed row by row, not written from intuition about suffixes.
+
+That CSV also settles the regeneration question: the rows come from a **downloaded
+artifact**, not from calling `/filter` at build time — which §5.3 measures at 5
+requests/minute anonymous, so a live generator would be rate-limited by the table it feeds.
+The rows are hand-checked and reviewed like code, and an unknown MIC is refused at the write
+boundary rather than stored — the repo's own rule, prefer refusing at the write boundary to
+rewriting what is stored.
 
 ### 5.3 Batching, because a reimport must survive the rate limit
 
@@ -446,8 +471,11 @@ anonymous limit, and a 429 well before that if anything else is asking. Three ch
   needs a `RateLimited` outcome, a backoff honouring `Retry-After`, and a rule that a 429
   is terminal for that call rather than a reason to ask a different provider.
 
-Yahoo's search-by-ISIN fallback stays one-per-request; it is a fallback, and the measured
-behaviour (`US0378331005` → one quote) is that it answers.
+Yahoo's search-by-ISIN fallback stays one-per-request, **but it is not the safety net this
+document assumed.** Measured 2026-12-01: `US0378331005` → one quote (`AAPL`, NASDAQ), while
+`ES0143416115` → `quotes: []`. The fallback answers for US listings and returns nothing for
+the European one that motivated the spec, so it cannot be the reason a batch is allowed to
+skip OpenFIGI.
 
 ### 5.4 What stops using `symbol`
 
@@ -727,7 +755,8 @@ decisions, not defects, and each rewrites part of the document above.
 | O4 | **Does `exchange` round-trip through the backup?** Today it does not, and the rollout is a reimport. Fixing it is a bundle version bump with an upgrader. | §12, and whether venues survive the documented recovery path. |
 | O5 | **D1's identity is contradicted by existing constraints.** `WriteError::IsinExists` refuses a second asset with a known ISIN in one portfolio, so two listings of one fund cannot be stored. Relax to `(isin, exchange)`? Does `uq_assets_portfolio_symbol` stay? | D1, §4, and whether the design can express its own model. |
 | O6 | **Repair path for the existing row.** No route writes `symbol`, `isin` or `exchange`; resolution happens on write; the CSV has no ISIN column yet. Drop-and-reimport reproduces the broken row. | The motivating defect ships unfixed without this. |
-| O7 | **Measure the positive case.** Nothing has verified that ISIN + venue → provider symbol → an actual price for the holding that started this. Needs its ISIN. | The success condition of the whole design. |
+| O7 | **Measure the positive case.** **ANSWERED 2026-12-01, and the answer is no.** `ES0143416115` (Siemens Gamesa) is delisted — Xetra last trading day 2023-02-17 — so no resolver can price it, and every Yahoo suffix form 404s. The design's success condition cannot be demonstrated with this holding, and the fallback that would "succeed" resolves to a different company. | The motivating defect is not an identity defect. See O13. |
+| O13 | **What does the app do with a delisted security?** This is what `No price for GTQ1` actually is. The holding was cashed out in 2023 and is still in the portfolio. Nothing in this design produces a price for it, and nothing today lets the user record a final value, mark it closed, or see "delisted" instead of an error. | The live defect the operator reported. May be a smaller, different spec. |
 | O8 | **§7's empty cells** — what `Ambiguous`, `NoUniversalId` and `ProviderDown` return on the REST lookup route and the MCP tool. | Deleting the pick rule changes a documented route as a side effect. |
 | O9 | **Resolution cache policy.** No TTL, no re-resolve trigger, nothing states whether an automated resolve may overwrite `source='human'`. `resolved_at` currently has no reader. | A wrong listing is permanent and legible but not fixable. |
 | O10 | **§6's endpoint.** No route is named for the per-asset preview, no batch size, no mid-preview outage behaviour. | The section the operator's bug actually routes through. |
