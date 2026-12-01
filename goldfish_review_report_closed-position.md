@@ -1,0 +1,125 @@
+# Goldfish review — `docs/superpowers/specs/2026-12-01-closed-position-pricing-design.md`
+
+**Round 1 of 5.** Target: full file, lines 1–203. Repo root: `/home/coder/wt-pp-pricing-identity`, code at `a4af2e1`.
+
+| Reviewer | Standard | Status | Blocker | Major | Nit |
+| --- | --- | --- | --- | --- | --- |
+| `design_critic` | feature-spec | completed | 2 | 5 | 3 |
+| `codebase_details` | feature-spec | completed | 2 | 6 | 3 |
+| `structural` | feature-spec | completed | 0 | 6 | 5 |
+| `implementation_readiness` | impl-readiness | completed | 3 | 5 | 4 |
+| `zoom_out` | zoom-out | completed | 1 | 3 | 2 |
+
+No reviewer failed or was recorded *not run*. **Round 1 is not clean.**
+
+## Elephant verdict
+
+**The spec is not implementable as written, and the damage is in one place: §4's predicate.**
+Four of five reviewers independently concluded that a scalar quantity model is the wrong
+mechanism, and the fifth proposed the alternative that deletes it. The diagnosis (§1–§3) is
+sound and every reviewer kept it; §4.2, §6 and §7 cannot be executed.
+
+The convergence is the finding. Four different personas, four different routes, one
+destination:
+
+- **design_critic** — the unclamped total carries a permanent negative offset that cancels a
+  later purchase; the alternative that removes the risk entirely was never examined.
+- **codebase_details** — same counterexample, plus a second one; and `stats_engine.rs:255`
+  already implements the floor I chose not to use.
+- **implementation_readiness** — the predicate fails §7's own mandated equivalence test on a
+  fixture that already exists in the repo.
+- **zoom_out** — the answer already exists at the call site one statement later; this would be
+  the **third** independent "how much is open" model in the codebase.
+
+I verified every contested claim in the code rather than adjudicate on assertion. All held.
+
+### Verification of the contested claims
+
+| Claim | Verdict |
+| --- | --- |
+| `test_sell_breakdown_before_any_buy_is_all_unmatched` (`tax_engine.rs:327-338`) is a sell-before-buy-then-reopen fixture | **confirmed** — `SELL 50 @2024-12-01`, `BUY 50 @2025-01-01`. Engine holds a 50-unit open lot; my total returns 0. §7's own test fails on landing. |
+| `stats_engine.rs:255` floors at zero: `*entry = (*entry - tx_qty).max(Decimal::ZERO)` | **confirmed** — the house rule is the clamp I deliberately omitted. |
+| `stats_engine.rs:216-262` is already a scalar running total with split ratios and a verbatim copy of the split-priority sort (`:220-225` vs `tax_engine.rs:625-631`) | **confirmed** — my predicate would be the third model, with a *different* floor convention from the second. |
+| `services/transactions.rs:37-41` validates positivity only for `SPLIT`; `TransactionCreate.quantity` has no constraint | **confirmed** — a negative BUY quantity is storable. |
+| The FX pair prefetch is at `analytics.rs:959-978`, **before** `resolve_close` (`:985`) | **confirmed** — change (b) as placed cannot fix the FX leg. |
+| `replay()` calls `get_rate` at every transaction date and propagates with `?` (`tax_engine.rs:651-657`) | **confirmed** — "no rate available" fails inside `replay()`, which change (a) cannot reach. |
+| `calculate_lots` converts the price at `Utc::now()`'s rate (`:809-824`) **before** `replay()` (`:826`), with no empty-input early return | **confirmed** — the undated path can 500 (`analytics.rs:205-209`), so §1's "softer symptom" is untrue of the rate leg. |
+| The quoted doc comment *"Takes no current price — realized P&L needs none"* belongs to `sell_breakdown` (`:1004-1007`), not `replay` (`:635-638`) | **confirmed** — substance holds (replay takes no price parameter), attribution does not. Also inherited into the identity spec §15. |
+| The `AssetTotals` doc comment is emitted into `docs/openapi/openapi.json:1635` and `frontend/src/types/api.d.ts:250` | **confirmed by grep** — §5's "untouched" claim is false. |
+| `a_window_end_on_a_non_trading_day_reports_the_close_it_used` (`tests/tax_report_test.rs:459-485`) asserts `price_date_used` for every total and every row, and its `SOLDIT` is flat at the window end | **confirmed** — change (b) breaks it. The fixture also **over-sells by 10** (buys 60+40, sells 100+10, comment at `:247`): the Blocker-1 shape is already in the shared test data. |
+| `ReportRow::sold_lot` / `unmatched` pass `Some(price_date_used)` / `Some(price_source)` (`analytics.rs:1045-1053`) | **confirmed** — a third edit is forced, and it reaches the CSV (`report_csv.rs:107-112`). |
+| `AssetTotals::empty` zeroes `realized_in_window` / `realized_cumulative` (`schemas.rs:657-658`) | **confirmed** — §5's "already builds that row" overstates the reuse; the flat case needs realized figures filled in. |
+| `sorted_transactions` is a **private** associated fn of `TaxLotEngine` (`:622-633`) | **confirmed** — free fn vs associated fn changes call syntax at three sites and whether the predicate may call the sorter. |
+| `sorted_transactions` tie-breaks on an exact `DateTime<Utc>` equality, not a calendar day | **confirmed** — the code comment at `:622` says "same-day" and is itself imprecise; I inherited it. |
+
+## Category A — PROPOSE FIX: defects repairable without a design decision
+
+| # | Finding | Reviewer | Fix |
+| --- | --- | --- | --- |
+| A1 | §1 misattributes the doc comment to `replay()` | codebase_details | Cite `replay()`'s signature (no price parameter) instead of `sell_breakdown`'s comment. Fix the same error in the identity spec §15. |
+| A2 | §5's "openapi.json and api.d.ts are untouched" is false | codebase_details, impl_readiness | State that widening the doc comment regenerates both artifacts (`--print-openapi`, `npm run generate-types`), or leave the comment alone and say so. |
+| A3 | §5's frontend evidence does not exist | codebase_details | `ReportAssetTotals` is in `types.ts:185-200`, used by no component; `!in_scope` assets emit no rows. Cite `ReportControls.tsx:218` for the row cell and name `report_csv.rs:107-112` as the second consumer. |
+| A4 | §5's "AssetTotals::empty already builds that row" overstates reuse | zoom_out | `empty` zeroes realized; the flat case needs a second constructor or post-hoc assignment. |
+| A5 | §6 says "Two" and lists three; §9 says "One reviewable change" and lists four | structural, zoom_out | Fix both counts. |
+| A6 | §5 mandates a `schemas.rs` edit that §6 and §9 do not own | structural | Move it into the change list and the landing order. |
+| A7 | Change (c) has no verification item in §7 | structural | Add one, or drop (c) (see B4). |
+| A8 | Line 13 declares a *measured* convention the body never uses | structural | Mark the claims or delete the sentence. |
+| A9 | No Goals section; no Problem Statement; no Decisions/Alternatives anchor | structural, design_critic, codebase_details | Add Goals beside §3, and a numbered Decisions section in the sibling spec's `D`-numbered form with `*Rejected:*` lines — not a bolted-on "Alternatives Considered". |
+| A10 | Citation drift: `in_scope` is `:951`; `fx_applied` is `:944`; `AssetTotals::empty` is `:657`; the narrow window is `:858`/`:866`/`:872` | design_critic, codebase_details, impl_readiness | Correct all four, in this spec and in the identity spec §15. |
+| A11 | §4.2's body is only a code block; the contract (is `end` inclusive? empty slice? which fields?) hides in a Rust doc comment | structural, impl_readiness | Move the contract into prose. |
+| A12 | §2 is a third restatement placed after the trace it summarises | structural | Fold into front matter. |
+| A13 | §8's rounding bullet analyses residue; the real effect is sum-vs-per-lot rounding, and it fails safe | design_critic | Reframe; keep the "no epsilon" instruction. |
+| A14 | §9 step 1 should say why dead code won't trip clippy (`src/lib.rs` exists) | design_critic | One clause. |
+| A15 | §7's "for every fixture the engine tests already use" is not executable — fixtures are inline literals across ~30 test fns | codebase_details | Either extract a named corpus first, or name the specific fixtures. |
+| A16 | §7's equivalence test cannot be database-free (`replay()` takes `&DbPool`; `empty_pool()` makes a real Postgres DB) | codebase_details, impl_readiness | Say so, and name `common::offline_pricing_service()` / `seed_transaction_at` / `seed_daily_prices` for the regression tests. |
+| A17 | Existing test `a_window_end_on_a_non_trading_day_reports_the_close_it_used` breaks and is unlisted | impl_readiness | List it with its new expected values. |
+| A18 | §6(a) reorders which rate error surfaces first for a foreign **open** position | impl_readiness | One sentence making it a decision rather than drift. |
+
+## Category B — CONTEST: decisions the operator must make
+
+**B1 — Is there a predicate at all?** *This is the decision; everything else follows.*
+
+Four shapes were proposed across the round. The spec adopts none of them and invented a fifth.
+
+| Shape | Mechanism | Cost |
+| --- | --- | --- |
+| **(i) two-pass** | run `replay_at` with a zero price **before** the FX prefetch at `:959`; if `open_lots` is empty, emit the flat row and `continue`; otherwise fetch pair + close and run again | one extra in-memory `replay()` per *open* asset (per-tx `get_rate` reads, warm and indexed). No new model. §4.1, §7's equivalence test and §8's headline risk all disappear. |
+| **(ii) split `replay_at`** | expose the lot pass and the price mark separately; caller asks the engine once, then marks | one pass, one source of truth; a larger refactor of an existing public function and a more complex call site. |
+| **(iii) predicate, but lot-derived** | a price-free pass reusing the engine's eligibility filter and `min()` cap, and **consolidating** `stats_engine.rs:216-262` onto it so the model count stays at two | keeps one pass; still a new function whose equivalence must be pinned. |
+| **(iv) as written** | scalar running total, unclamped, no eligibility rule | **rejected by four reviewers** — provably reports open positions as closed, fails its own mandated test on an existing fixture. |
+
+Note: the identity spec §15 already named (i) and (ii) and preferred (ii). This spec then
+invented (iv). The elephant recommends **(i)** — smallest diff, the engine is the only
+authority, and it fixes the FX leg as a side effect rather than as a second change — with
+**(ii)** as the alternative if a double `replay()` is unacceptable.
+
+**B2 — Does the openness check get hoisted above the FX pair prefetch (`:959`)?**
+Required by B1(i)/(ii). Consequence to accept: a flat foreign-currency asset stops needing the
+pair series at all. A residual limitation must be stated either way — `replay()` still needs a
+rate at every transaction date, so a flat foreign asset with no *historical* rates still
+cannot be reported, and that is correct.
+
+**B3 — Does `calculate_lots` get the same reorder?** Its `current_price_base` conversion at
+`:809-824` precedes `replay()` at `:826` with no empty-input early return, and the undated
+route maps any engine error to a **500** (`analytics.rs:205-209`). Either apply it or record
+why the undated path is exempt.
+
+**B4 — Is change (c) in this change at all?** It fixes no refusal and, in `stats_engine`, can
+*move* a figure (the fallback price back-fills every date in a daily series; a position open
+mid-window and closed before today would be zeroed on its open days, changing `twr` and
+`daily_returns`). zoom_out: drop it, or keep only the `analytics.rs:187` half where the
+question genuinely is "open now". The elephant agrees — the `stats_engine` half is a different
+change with a different question per call site.
+
+**B5 — What do a closed position's sell rows and CSV cells carry?** `ReportRow::sold_lot` and
+`unmatched` currently pass `Some(price_date_used)` / `Some(price_source)`; in the live case the
+sell is inside the window, so rows exist. Null provenance is a user-visible change to the tax
+CSV and needs a named assertion, not an inference.
+
+**B6 — Is `open_quantity_at`'s return a `Decimal` or a `bool`?** Only `<= 0` is admissible;
+returning a magnitude invites a caller to display a number that means nothing (over-sell makes
+it negative, split residue makes it dust-positive). A boolean also dissolves §8's epsilon rule.
+
+## Settled findings
+
+None yet — round 1.
