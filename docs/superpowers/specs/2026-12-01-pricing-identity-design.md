@@ -777,7 +777,55 @@ decisions, not defects, and each rewrites part of the document above.
 | O5 | **D1's identity is contradicted by existing constraints.** `WriteError::IsinExists` refuses a second asset with a known ISIN in one portfolio, so two listings of one fund cannot be stored. Relax to `(isin, exchange)`? Does `uq_assets_portfolio_symbol` stay? | D1, §4, and whether the design can express its own model. |
 | O6 | **Repair path for the existing row.** No route writes `symbol`, `isin` or `exchange`; resolution happens on write; the CSV has no ISIN column yet. Drop-and-reimport reproduces the broken row. | The motivating defect ships unfixed without this. |
 | O7 | **Measure the positive case.** **ANSWERED 2026-12-01, and the answer is no.** `ES0143416115` (Siemens Gamesa) is delisted — Xetra last trading day 2023-02-17 — so no resolver can price it, and every Yahoo suffix form 404s. The design's success condition cannot be demonstrated with this holding, and the fallback that would "succeed" resolves to a different company. | The motivating defect is not an identity defect. See O13. |
-| O13 | **What does the app do with a delisted security?** This is what `No price for GTQ1` actually is. The holding was cashed out in 2023 and is still in the portfolio. Nothing in this design produces a price for it, and nothing today lets the user record a final value, mark it closed, or see "delisted" instead of an error. | The live defect the operator reported. May be a smaller, different spec. |
+| O13 | **What does the app do with a delisted security?** **ANSWERED 2026-12-01, and it is not what this spec builds.** The operator sold GTQ1 well before the 2023 delisting, so there is no open position to mark. The report fails anyway because a **closed** position is required to have a live price — see §15. | The reported defect has a different, much smaller cause. §15. |
+
+## 15. What `No price for GTQ1` actually was
+
+Traced 2026-12-01 after the operator confirmed the holding was sold long before the
+delisting. It is not an identity failure, and no resolver in this document fixes it.
+
+1. The buys and sells are in `transactions`. The asset row never goes away — position is
+   derived from transactions, and `assets` has no closed or active flag.
+2. The dated report iterates every asset with **any** transaction at or before the window
+   end (`in_scope`, `analytics.rs:952`). Sold years ago still satisfies that.
+3. It then demands a close at or before the window end (`analytics.rs:985`, `resolve_close`
+   at `:852`). The database read is a **narrow** window, `[to − FX_LOOKBACK_DAYS, to]`
+   (`:860-864`), so a cached 2021 row does not satisfy it. The provider is asked, and Yahoo
+   404s — the security is delisted (§1).
+4. `NoData` → `missing.add_price("GTQ1")` (`:988`) → the report refuses to produce a tax
+   document, and the UI prints `No price for GTQ1`
+   (`frontend/src/components/ReportControls.tsx:91`).
+5. **The close is never used.** `replay_at` spends `current_price` only on `market_value`
+   and `unrealized_gain_loss` of **open** lots (`tax_engine.rs:975-999`). Realized P&L comes
+   from `replay()`, whose own doc says it "takes no current price — realized P&L needs
+   none" (`tax_engine.rs:1006-1008`). A flat position has no open lots, so the missing close
+   contributes nothing to any figure on the report.
+6. The undated paths have the same disease with a softer symptom: `analytics.rs:187-194`
+   logs a WARN and substitutes zero, and `stats_engine.rs:198` does it again. Zero is the
+   right value for a flat asset — but each portfolio open still pays a doomed provider call.
+
+**The defect: a closed position is required to have a live market price.** The fix is to skip
+the close when nothing is open at the window end, and it is not free of subtlety: "open" must
+be decided the way the engine decides it, because a `SPLIT` is a ratio multiplier applied to
+open lots (`tax_engine.rs:771`), so a signed sum of transaction quantities is wrong.
+
+Two shapes, both small, neither in this spec's scope:
+
+- **(a) reorder inside `replay_at`.** It already receives `currency_service` and `pool`, so
+  it can build the lots first and obtain a close only if one remains open. Needs
+  `resolve_close` reachable from the engine rather than private to `analytics.rs`.
+- **(b) two-pass at the call site.** Run `replay_at` with a zero price — realized P&L is
+  unaffected — inspect `open_lots`, and fetch a real close only when it is non-empty. Costs a
+  second engine run for every genuinely held asset.
+
+(a) is the better shape: one run, and the rule lives next to the lot logic that defines it.
+
+**Consequence for this document.** The identity work is no longer urgent. It is still
+defensible — ticker reuse (§1) is the strongest argument it has for never deriving a provider
+symbol from a string — but it no longer has a live defect attached to it, and O7 can never be
+demonstrated with this holding. The honest move is to open the closed-position fix as its own
+small issue and let this spec be judged on its own merits rather than on a bug it does not
+fix.
 | O8 | **§7's empty cells** — what `Ambiguous`, `NoUniversalId` and `ProviderDown` return on the REST lookup route and the MCP tool. | Deleting the pick rule changes a documented route as a side effect. |
 | O9 | **Resolution cache policy.** No TTL, no re-resolve trigger, nothing states whether an automated resolve may overwrite `source='human'`. `resolved_at` currently has no reader. | A wrong listing is permanent and legible but not fixable. |
 | O10 | **§6's endpoint.** No route is named for the per-asset preview, no batch size, no mid-preview outage behaviour. | The section the operator's bug actually routes through. |
