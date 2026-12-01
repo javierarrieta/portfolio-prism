@@ -35,13 +35,26 @@ What that costs, on the live app:
     stronger reason than the first draft claimed: the suffixed form is not a wrong answer,
     it is no answer. But the corollary is worse — **ISIN + venue does not fix this either**.
     No resolver produces a price for a dead security. See O7 and O13.
-  - And the naive fallback is actively dangerous. OpenFIGI returns **18** listings for
-    `ES0143416115`; one of them is ticker `GAM` on `XS`. Yahoo's `GAM.MC` answers 200 with
-    a live EUR price — and it is **General de Alquiler de Maquinaria, S.A.**, a Spanish
-    plant-hire company, not Siemens Gamesa. A resolver that reached for "the first listing
-    the provider can price" would have valued a dead wind-turbine maker as a live
-    machinery lessor, at €1.385 a share, with a green checkmark. That is §11's dangerous
-    direction, and it is reachable in four lines of plausible code.
+  - And the naive fallback is actively dangerous, via **ticker reuse**. This is the single
+    most instructive measurement in the document, so it is spelled out:
+    1. `ES0143416115` is Spanish, so "Spanish ISIN → Madrid → `.MC`" is a reasonable rule.
+    2. OpenFIGI still returns `GAM` rows for this ISIN, and it is not wrong: the CNMV
+       records the SIBE code changing **`GAM` → `SGRE`** in July 2017 when Gamesa
+       Corporación Tecnológica became Siemens Gamesa. Same ISIN, new ticker.
+    3. So the `.MC` rule yields **`GAM.MC`** — which Yahoo answers with a 200, a live EUR
+       price of €1.385, and a continuous monthly series back to 2016. It is **General de
+       Alquiler de Maquinaria, S.A.**, a plant-hire company that took up the freed ticker.
+       Its 2016 price of ~€2.17 is the tell: this ISIN traded at €18.05 when it was bought
+       out in 2023.
+    4. The *correct* Madrid symbol, **`SGRE.MC`, returns `No data found, symbol may be
+       delisted`** — measured, as are `SGRE.SM`, `SGRE.WC`, `SGRE.DE`, `SGRE.BE`. Madrid
+       excluded the shares effective **2023-02-14**; the last trading day was 2023-02-07 at
+       €18.05 (Reuters; BORME).
+    So the country-suffix route ends in one of two places: **a different company with a
+    green checkmark, or a 404.** Neither is a price. A resolver that reached for "the first
+    listing the provider can price" would have valued a dead wind-turbine maker as a live
+    machinery lessor. That is §11's dangerous direction, and it is four lines of plausible
+    code away.
 - **The currency was guessed from a security symbol, twice, and one copy is in the
   frontend.** There are two suffix tables. The backend's `detect_currency`
   (`currency_service.rs:1097-1119`) maps `.DE`/`.F`/`.FR`/`.MC` → EUR, `.L` → GBP, `.T` →
@@ -675,6 +688,14 @@ deployment step in `k8s-titan`, not a code change — and §1's own evidence abo
 
 ## 11. Risks
 
+- **Ticker reuse: a stored `provider_symbol` can silently come to mean a different
+  company.** `GAM` on Madrid was this ISIN until 2017 and is a different issuer today (§1).
+  The design caches resolutions indefinitely (O9), so a resolution that was right when it
+  was made can become wrong with no signal at all — the same class of failure as the
+  `historical_prices` detach-on-rename this spec exists to kill, arriving through the new
+  table instead. Mitigation is not a better mapping; it is storing the FIGI (which is
+  per-listing and never reused) alongside the provider symbol, and re-checking the resolved
+  name against the asset's name on read.
 - **Both resolvers down.** Nothing new can be resolved. Mitigated by the cache being
   persistent (a resolution made once survives a restart) and by `source='human'` remaining
   available as a manual path. The same persistence is why a **wrong** resolution is
