@@ -797,24 +797,25 @@ delisting. It is not an identity failure, and no resolver in this document fixes
 1. The buys and sells are in `transactions`. The asset row never goes away — position is
    derived from transactions, and `assets` has no closed or active flag.
 2. The dated report iterates every asset with **any** transaction at or before the window
-   end (`in_scope`, `analytics.rs:952`). Sold years ago still satisfies that.
+   end (`in_scope`, `analytics.rs:951`). Sold years ago still satisfies that.
 3. It then demands a close at or before the window end (`analytics.rs:985`, `resolve_close`
    at `:852`). The database read is a **narrow** window, `[to − FX_LOOKBACK_DAYS, to]`
-   (`:860-864`), so a cached 2021 row does not satisfy it. The provider is asked, and Yahoo
+   (`window_start` at `:858`, used at `:866` and `:872`), so a cached 2021 row does not
+   satisfy it. The provider is asked, and Yahoo
    404s — the security is delisted (§1).
 4. `NoData` → `missing.add_price("GTQ1")` (`:988`) → the report refuses to produce a tax
    document, and the UI prints `No price for GTQ1`
    (`frontend/src/components/ReportControls.tsx:91`).
 5. **The close is never used.** `replay_at` spends `current_price` only on `market_value`
    and `unrealized_gain_loss` of **open** lots (`tax_engine.rs:975-999`). Realized P&L comes
-   from `replay()`, whose own doc says it "takes no current price — realized P&L needs
-   none" (`tax_engine.rs:1006-1008`). A flat position has no open lots, so the missing close
+   from `replay()`, which takes no price parameter at all (`tax_engine.rs:639-647`). A flat
+   position has no open lots, so the missing close
    contributes nothing to any figure on the report.
 6. The undated paths have the same disease with a softer symptom: `analytics.rs:187-194`
    logs a WARN and substitutes zero, and `stats_engine.rs:198` does it again. Zero is the
    right value for a flat asset — but each portfolio open still pays a doomed provider call.
 7. **The FX leg is not involved, and that is corroborating evidence.** The live row is
-   `EUR` in a `EUR` portfolio, so `fx_applied` is false (`analytics.rs:945`) and the report
+   `EUR` in a `EUR` portfolio, so `fx_applied` is false (`analytics.rs:944`) and the report
    never asks for a rate — which is why the failure named `missing_prices` and not
    `missing_rates`. The sale was 2022-02-04, a year before the delisting, and realized P&L
    comes from the transaction's own price and fee, so no figure in the report was ever

@@ -123,3 +123,41 @@ it negative, split residue makes it dust-positive). A boolean also dissolves §8
 ## Settled findings
 
 None yet — round 1.
+
+## Round 1 resolution — applied 2026-12-01
+
+The operator chose **auto-accept Category A plus the elephant's B recommendations**. The spec
+was rewritten rather than patched, because B1 removed a section rather than repairing it.
+
+| Decision | Outcome |
+| --- | --- |
+| **B1** — is there a predicate at all? | **No.** Shape (i), the two-pass. `replay_at` runs with a zero price before anything is asked of a provider; if `open_lots` is empty the flat row is emitted and the asset is done. §4.1's equivalence argument, §4.2's predicate, §7's six unit fixtures, the three-strategy equivalence test and §8's headline drift risk are all **deleted** — there is nothing left to be equivalent *to*. D1 records shape (iii) as the named fallback and requires that it consolidate `stats_engine.rs:216-262` rather than sit beside it. |
+| **B2** — hoist above the FX prefetch | **Yes**, and the consequence is stated: left at `:959` the prefetch still runs for a flat foreign asset and still fails closed with `missing.add_rate`, which is the same refusal in a different hat. |
+| **B3** — `calculate_lots` too | **Yes**, as D3 / §5.3. It can 500 a whole portfolio today, so the undated path is not exempt. |
+| **B4** — is change (c) in scope | **Half.** The `analytics.rs:187` half stays (§5.4). The `stats_engine` half is dropped as D4: it asks a per-date question with a window-end predicate and can move `twr`. |
+| **B5** — row and CSV provenance | `None`, with a named CSV assertion in §7 rather than an inference. `render_row` already defaults those cells to empty (`report_csv.rs:139-140`). |
+| **B6** — `Decimal` or `bool` | **Moot** — the predicate no longer exists. |
+
+All 18 Category A items applied, including the four citation corrections propagated into the
+identity spec's §15 (`in_scope` is `:951`; the narrow window is `:858`/`:866`/`:872`;
+`fx_applied` is `:944`; the "takes no current price" comment belongs to `sell_breakdown`, not
+`replay` — the substance survives via `replay()`'s signature at `:639-647`).
+
+Structural repairs beyond the text: Goals added beside Non-goals, the one-sentence defect
+promoted to a Problem Statement at §1, and a numbered **Decisions** section in the sibling
+spec's `D`-form with `*Rejected:*` lines and `Implements:` back-references — not a bolted-on
+"Alternatives Considered", which was the point structural made.
+
+Two claims were verified before being written down rather than asserted:
+
+- `get_rate`'s fallback fetches and persists a whole `FX_SERIES_WINDOW_DAYS` window and caches
+  it in memory (`currency_service.rs:517-553`), so the two-pass costs **at most one** extra
+  window fetch, not one per transaction. Without this the two-pass would have been an
+  N-calls-per-open-asset regression dressed as a fix.
+- For a same-currency asset `replay()` spends no rate at all (`tax_engine.rs:652`), so the
+  second pass is pure in-memory arithmetic — which is the live case.
+
+One new residual risk added, from the FX verification: a flat foreign-currency asset with
+unreachable **historical** rates still cannot be reported, because `replay()` converts every
+realized leg at its own transaction date. Narrower than the original bug and correct; §8 says
+so rather than leaving it to be discovered.
