@@ -458,8 +458,9 @@ async fn the_undated_path_still_names_the_strategy_the_engine_used() {
 #[tokio::test]
 async fn a_window_end_on_a_non_trading_day_reports_the_close_it_used() {
     // 2024-06-30 is a Sunday and the fixture stops on the Friday before it (2 days, inside
-    // `PRICE_WINDOW_FRESH_DAYS = 4`), so the database answers and the file states which
-    // close priced the position. Silent substitution is the failure Goal 5 names.
+    // `PRICE_WINDOW_FRESH_DAYS = 4`), so the database answers. The open asset must state
+    // which close priced it — silent substitution is the failure Goal 5 names — while the
+    // flat asset states none, because its close priced nothing.
     let (pool, user) = db_with_user("a_window_end_on_a_non_trading_day_reports_the_close_it_used").await;
     let (port_id, _, _) = fixture(&pool, user, "2024-06-28").await;
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
@@ -476,12 +477,30 @@ async fn a_window_end_on_a_non_trading_day_reports_the_close_it_used() {
         report["context"]["requested_from"], "2024-01-01",
         "`to` alone is cumulative from the portfolio's first transaction",
     );
-    for totals in report["asset_totals"].as_array().unwrap() {
-        assert_eq!(totals["price_date_used"], "2024-06-28", "{}", totals["symbol"]);
-        assert_eq!(totals["price_source"], "database");
-    }
+    let totals = report["asset_totals"].as_array().unwrap();
+    let sold = totals.iter().find(|t| t["symbol"] == "SOLDIT").expect("SOLDIT");
+    let held = totals.iter().find(|t| t["symbol"] == "HELDIT").expect("HELDIT");
+
+    // SOLDIT is flat at the window end — 100 bought, 100 + 10 sold — so the close it
+    // resolved priced nothing. Reporting it would make this file's contents depend on
+    // whether the provider happened to answer.
+    assert_eq!(sold["price_date_used"], serde_json::Value::Null);
+    assert_eq!(sold["price_source"], serde_json::Value::Null);
+    assert_eq!(sold["market_value"], "0");
+    assert_eq!(sold["unrealized_at_end"], "0");
+    assert_ne!(sold["realized_cumulative"], "0", "the realized figure still travels");
+
+    // HELDIT is open, so the close it used is still the answer this test exists for.
+    assert_eq!(held["price_date_used"], "2024-06-28");
+    assert_eq!(held["price_source"], "database");
+
     for row in report["rows"].as_array().unwrap() {
-        assert_eq!(row["price_date_used"], "2024-06-28", "one close per asset, repeated on its rows");
+        let expected = if row["symbol"] == "SOLDIT" {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!("2024-06-28")
+        };
+        assert_eq!(row["price_date_used"], expected, "{}", row["symbol"]);
     }
 }
 
@@ -991,3 +1010,41 @@ async fn a_provider_outage_is_still_a_503_and_names_no_symbol() {
 // The shape of the 422 — `missing_prices`, `missing_rates`, both totals, the caps, and
 // the pair-not-symbol rule — stays pinned by the validation-failure tests and
 // `MissingItems` above, and the 422/503 mapping by `pricing_failure_status`.
+
+#[tokio::test]
+async fn a_closed_position_needs_no_close() {
+    // The live failure. GTQ1 was sold in 2022 and the provider has never heard of the
+    // symbol, so the dated report refused with `missing_prices` for a position that had
+    // no open lot at all. The close it demanded would not have changed a figure.
+    let (pool, user) = db_with_user("a_closed_position_needs_no_close").await;
+    let port_id = common::seed_portfolio(&pool, user, "Closed", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "GONE", "Gone Corp").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2022-01-03T00:00:00Z").await;
+    common::seed_transaction_at(&pool, asset, "SELL", 10.0, 150.0, 0.0, "2022-02-04T00:00:00Z").await;
+    // No price rows at all: the offline mock answers 404 for every symbol.
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-12-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "a flat position must not need a live price");
+    let report: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = report["asset_totals"].as_array().unwrap();
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0]["symbol"], "GONE");
+    assert_eq!(totals[0]["price_source"], serde_json::Value::Null, "nothing was priced");
+    assert_eq!(totals[0]["price_date_used"], serde_json::Value::Null);
+    assert_eq!(totals[0]["market_value"], "0");
+    assert_eq!(totals[0]["cost_basis"], "0");
+    assert_ne!(totals[0]["realized_cumulative"], "0", "the realized figure must survive");
+
+    // The rollup is what a tax file repeats, and an asset-level assertion alone would
+    // pass while the totals silently dropped the figure.
+    assert_ne!(report["totals"]["realized_cumulative"], "0");
+    assert_ne!(report["totals"]["realized_in_window"], "0");
+}
