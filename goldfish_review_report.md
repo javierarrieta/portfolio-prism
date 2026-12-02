@@ -280,3 +280,89 @@ None yet.
 Whether this is one spec or three. CF-B1 and CF-B2 together suggest the honest shape is:
 **resolver + identity** (fixes the bug), **price-table ownership** (fixes the shared-table
 hazard), **import UI** (makes it stick). Each has its own risk profile and its own rollback.
+
+---
+
+# Round 2 — 2026-12-02
+
+Five fresh reviewers, no prior report. The target was the spec AFTER round 2's own repairs
+(CF-B1..CF-B8 adopted in one pass at `7069a70`), so this round audited the result.
+
+| Reviewer | Blockers | Majors | Nits |
+| --- | --- | --- | --- |
+| design_critic | 3 | 12 | 4 |
+| codebase_details | 3 | 6 | 6 |
+| structural | 2 | 12 | 11 |
+| implementation_readiness | 6 | 4 | 3 |
+| zoom_out | 3 | 4 | 2 |
+| **Total** | **~12** | **~44** | **~26** |
+
+**NOT CLEAN, and the shape of the failure is the finding.** Round 2 removed the highest-risk
+work (the price-table split) and the document GREW 735 → 978 lines. zoom_out's verdict on
+that arithmetic: *"rounds 1 and 2 increased length by 33% while scope fell by ~65%, which is
+the signature of a review loop that has started reviewing its own minutes."*
+
+**What converged (3+ reviewers each):**
+
+1. **§8 still describes dropping `historical_prices`** — "every `historical_prices` read and
+   write gone … a leftover `SELECT *` against the dropped table". D4 carries a `Refusal:`
+   for exactly that, and §4 says the tables are untouched. An implementer following §8
+   would do the split's work in slice 1.
+2. **The no-`asset_pricing_identity`-row behaviour is undefined**, stated three ways: §5.4
+   (resolved symbol), §13.1 ("priced by its label until somebody edits it"), §9's gate
+   (fails any tree passing `asset.symbol`). They cannot all be true, and they imply opposite
+   deploy days. The population is knowable and large: `CsvImportModal.tsx` has no ISIN
+   column, so every CSV-imported asset can never be resolved.
+3. **`ResolveOutcome::Resolved { currency }` is unfillable** by the only adapter shipped.
+   OpenFIGI's `/v3/mapping` returns `figi`, `name`, `ticker`, `exchCode`, `securityType`,
+   `marketSector`, `shareClassFIGI`, `securityDescription`, `securityType2`, `compositeFIGI`
+   — measured, no currency. D7's slice-1 claim, §4's column and §13's slice list all assume it.
+4. **Resolve-on-save has no injection point, and the proposed one holds a transaction across
+   HTTP.** `insert(&mut PgConnection, …)` has 14 call sites (10 in `write_seam_test.rs`);
+   `create_asset` does `pool.acquire()` with no `begin()`, so "the same transaction as the
+   asset row" is false as written; `staging::apply` holds a transaction, a `FOR UPDATE` and
+   an advisory lock, on a pool capped at 5, and would call the resolver per asset inside it.
+   §5.3's batching is architecturally impossible at that seam.
+5. **The bundle `v2` has no generation mechanism.** `backup/schema.rs` renders one versionless
+   document from the live structs and asserts byte-identity with `v1.json`; CI's diff
+   hardcodes that path. Adding `exchange` turns the drift test red against `v1` with no way
+   to regenerate it that does not destroy the released artifact.
+6. **§5.4's `stats_engine` row silently zeroes every series.** `symbols` (`:132`) is built from
+   `a.symbol`, `price_map` is keyed by that loop variable (`:142`), and the read is by
+   `asset.symbol` (`:269`). Changing the argument at `:139/:154/:195` swaps the keys and the
+   lookup misses — `.unwrap_or(Decimal::ZERO)` hides it, and `has_prices` still passes.
+7. **D1's `(isin, exchange)` has no 4xx path.** `WriteError` has no MIC variants and
+   `From<WriteError> for Status` is total, so a lowercase MIC hits §4's `upper()` CHECK →
+   `Database` → 500; an unknown MIC promised "refused at the write boundary" (§5.2) has no
+   variant, no status and no test.
+
+**Verified by the author, not accepted on assertion:** the four "phantom register" pointers
+(§5.4 → §14 on a route to edit identity; D4 → §14 "that argument is open"; D4 → §12's
+"deferral of the restore remap"; §11 → "§4's notes") — none of those rows or notes exist, and
+O3 says the opposite of D4. `lookup.rs:88` is a blank line (client `:86`, URL `:90`).
+`a_newer_schema_version_is_refused_naming_the_accepted_set` sets `schema_version = 2` and
+asserts refusal, so it breaks the moment v2 is accepted and §9's list omits it.
+`scripts/` lives at `backend_rust/scripts/`, not the repo root.
+
+**The three design holes, with zoom_out's recommendations (not yet applied):**
+
+- **No-row behaviour:** price by label — absence of a resolution is a *cache miss*, not a
+  failure — and rewrite §9's gate to `COALESCE(resolution, asset.symbol)`. Refusing breaks
+  every CSV-imported asset on deploy and cannot be repaired without an ISIN.
+- **Currency:** drop D7's slice-1 claim. The column is written NULL and read by nothing in
+  slice 1; D7 becomes a statement of the target for a later slice. Zero code, zero risk.
+- **Bundle v2:** pick one — `--print-backup-schema` gains a version argument rendered from a
+  frozen v1 struct set, or `v1.json` becomes frozen history that a hash pins instead of the
+  generator. "It is generated" is currently a wish, and the two answers produce different
+  diffs.
+
+**Also recommended:** split slice 1 at the read-path boundary. **1a** records identity
+(column, table, resolver, adapter, write path, bundle v2, repair script, tests) with no
+read-path change, so a revert costs nothing. **1b** consumes it (§5.4's call sites, the gate,
+the fallback rule) and is the only part that changes what an existing user sees. The four
+live open decisions (O8, O9, O10, O11) all sit on the 1b boundary, which is why they
+currently block the whole slice.
+
+**Stopping rule adopted:** answer the three holes, apply the cuts, and stop. Target
+~500–560 lines. Do not run a round 3 against the full text — the next review should be the
+implementation diff, where the tests run.
