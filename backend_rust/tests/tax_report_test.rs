@@ -1131,3 +1131,81 @@ async fn an_unreachable_rate_does_not_turn_a_missing_price_into_a_missing_rate()
     assert_eq!(body["missing_prices"], serde_json::json!(["PROBE"]), "the symbol, not the pair");
     assert_eq!(body["missing_rates"], serde_json::json!([]), "a missing price must not become a missing rate");
 }
+
+/// The CSV as `(header, rows)`. No fixture here contains a comma inside a cell.
+fn parse_csv(body: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
+    let body = body.strip_prefix('\u{FEFF}').unwrap_or(body);
+    let lines: Vec<&str> = body.trim_end_matches("\r\n").split("\r\n").collect();
+    let header: Vec<&str> = lines[0].split(',').collect();
+    let rows = lines[1..].iter().map(|l| l.split(',').collect()).collect();
+    (header, rows)
+}
+
+fn csv_cell<'a>(header: &[&str], row: &'a [&'a str], column: &str) -> &'a str {
+    let i = header.iter().position(|c| *c == column).unwrap_or_else(|| panic!("no {column} column"));
+    row[i]
+}
+
+#[tokio::test]
+async fn a_flat_foreign_asset_reports_no_provenance_and_converts_nothing_at_the_end() {
+    // D3 applied across currencies: the close is reachable here (AAPL is seeded at
+    // 2024-03-29, inside the window), so this asset arrives on the Ok path and its close
+    // is discarded as well -- which is the point. A same-currency fixture would not show
+    // it, because `fx_rate_date_used` is already null there.
+    //
+    // `fx_fixture` is shared with the open-position FX test and is NOT edited: it leaves 4
+    // units open, and that test asserts market_value 468.0, cost_basis 348.0 and an
+    // OPEN_LOT row of 4. The remaining 4 are sold here, on the fixture's own sell date --
+    // a new date would fall outside `PRICE_WINDOW_FRESH_DAYS = 4` of the seeded pair rows
+    // and turn this into a `missing_rates` failure.
+    let (pool, user) = db_with_user("a_flat_foreign_asset_reports_no_provenance").await;
+    let (port_id, asset) = fx_fixture(&pool, user).await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 130.0, 0.0, "2024-03-08T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let report: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = &report["asset_totals"][0];
+    assert_eq!(totals["fx_applied"], true, "the realized figures really are converted");
+    assert_eq!(totals["fx_rate_date_used"], serde_json::Value::Null, "but nothing was marked");
+    assert_eq!(totals["price_date_used"], serde_json::Value::Null);
+    assert_eq!(totals["price_source"], serde_json::Value::Null);
+    assert_eq!(totals["market_value"], "0");
+    assert_eq!(totals["cost_basis"], "0");
+    assert_ne!(totals["realized_cumulative"], "0");
+}
+
+#[tokio::test]
+async fn a_flat_foreign_assets_csv_cells_are_empty_not_zero() {
+    // A zero in these cells would be a fabricated close. The three provenance cells must be
+    // empty on every row the flat foreign asset emits.
+    let (pool, user) = db_with_user("a_flat_foreign_assets_csv_cells_are_empty_not_zero").await;
+    let (port_id, asset) = fx_fixture(&pool, user).await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 130.0, 0.0, "2024-03-08T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?from=2024-01-01&to=2024-03-31&format=csv"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let body = resp.into_string().await.unwrap();
+    let (header, rows) = parse_csv(&body);
+
+    assert!(!rows.is_empty(), "the sell legs still emit rows");
+    for row in &rows {
+        assert_eq!(csv_cell(&header, row, "price_date_used"), "");
+        assert_eq!(csv_cell(&header, row, "price_source"), "");
+        assert_eq!(csv_cell(&header, row, "fx_rate_date_used"), "");
+    }
+}
