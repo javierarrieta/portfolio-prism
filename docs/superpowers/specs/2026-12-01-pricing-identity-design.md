@@ -1,8 +1,10 @@
 # Pricing identity: an asset is an ISIN and a venue, not a ticker
 
 - **Date:** 2026-12-01
-- **Status:** Spec under Goldfish review, round 1 repairs applied. Not approved for
-  implementation; §14 lists the decisions that block it.
+- **Status:** Spec under Goldfish review. Round 1 repairs applied; **round 2 in progress**
+  (2026-12-02), starting with CF-B1 — §13 is now three slices and the price-table split has
+  left this document (D4, §4, §9, §10). Not approved for implementation; §14 lists what
+  still blocks it.
   **Justification revised 2026-12-01:** this is latent-risk work, not a bug fix. The defect
   that motivated it turned out to be something else entirely (§15), and it has since shipped
   separately — PR #101, released as `0bb33d3`. It stays open on the operator's explicit call —
@@ -168,10 +170,20 @@ trades, and the fallback is `records.first()`.
 
 **Implements:** §4 (2) `source`, §5.2, §6.
 
-### D4 — Price series belong to the asset; FX is separated out
+### D4 — Price series belong to the asset; FX is separated out — in a later spec
 
-`historical_prices` splits into `asset_prices` (per `asset_id`, tenant-owned) and
-`fx_rates` (currency pair, global market data). See §4.
+**Decided, and deliberately not in this change.** `historical_prices` should split into
+`asset_prices` (per `asset_id`, tenant-owned) and `fx_rates` (currency pair, global market
+data). That remains the end state and the reasoning below is why. What changed is *when*:
+the split carries the only `DROP TABLE`, the only restore remap and the only new CASCADE
+semantics in the plan, and it delivers no user-visible change. Putting it first meant the
+riskiest migration went first and bought nothing; putting it in the same spec meant a
+document whose schema section carried the whole rollback risk, reviewed alongside a
+resolver that carries none of it.
+
+So this spec ships the resolver and the read/write switch against the tables that exist,
+and the split gets its own specification (§13 slice 3). §4 records the two facts that
+specification inherits.
 
 *Rejected: keeping one symbol-keyed table and adding a join.* The shared-table hazard
 stays, and `allow_price_restore` stays fail-closed forever for a reason that is an
@@ -191,20 +203,22 @@ remap or the CASCADE change, and it is the honest cheaper option. It is rejected
 because it leaves asset closes and FX pair rates in one table, which is a separate defect
 with a separate risk profile — and that argument is open in §14.
 
-**Implements:** §4 (3), (4), (5), (6).
+**Not implemented here.** The split's own spec inherits this section's reasoning, §4's
+two recorded consequences, and §12's deferral of the restore remap. **Refusal:** any change
+to `historical_prices` in this change.
 
-### D5 — FX rates are not backed up
+### D5 — FX rates are not backed up (a constraint on the later spec)
 
 They are re-fetchable market data, and **this is already the behaviour**: `export.rs:180-212`
 builds the exported symbol set from the portfolio's holdings (`symbols.insert(a.symbol.clone())`
-at `:199`), so pair rows were never in a bundle. The split keeps it that way and makes it
+at `:199`), so pair rows are never in a bundle today. The split must keep it that way and make it
 explicit rather than incidental.
 
 *Rejected: exporting `fx_rates` as market data.* It would be the one bundle section that
 is global rather than owned, which is exactly the hazard `backup/mod.rs:73-75` names, and
 it buys nothing a re-fetch does not.
 
-**Implements:** §4 (4), §12.
+**Inherited by the split's spec.** It changes nothing here: `export.rs` already excludes pair rows, and this change adds no price storage.
 
 ### D6 — Resolutions are cached in their own table, with provenance
 
@@ -256,7 +270,7 @@ path cannot supply the identity D1 is built on.
 
 **Implements:** §6.
 
-### D9 — Migration `0007`, with a backfill, even though the deployment is nukable
+### D9 — Migration `0007` is small and additive, even though the deployment is nukable
 
 The operator can drop the database and reimport, which removes the audit-before-applying
 ceremony the roadmap demanded. It does not remove:
@@ -267,17 +281,23 @@ ceremony the roadmap demanded. It does not remove:
   service database and the one `cargo test` creates per test (`src/test_db.rs`);
 - the `.sqlx/` prepare cache (§8), which the image builds from with no database in reach.
 
-So `0007` carries a best-effort backfill. Nukable is a convenience, not a licence for a
-migration that only works on empty data.
+What it removes is the *backfill*, because slice 1 moves no data: it adds a nullable column,
+an index and a new empty table (§4). A nukable deployment is why that is acceptable — but the
+migration still has to be correct on a **populated** database, because CI's service database
+and every test database are populated by the time later migrations apply. So `0007` is
+additive and total: it creates the objects and touches no row.
 
-*Rejected: an empty-schema-only migration, backfill as a separate operator script.* It is
-smaller and it is defensible on a nukeable deployment; it is rejected because "the operator
-will reimport" is a promise about the future written into a migration that runs at every
-boot, on every database, including CI's.
+*Rejected: bundling the price-table split into `0007`, so there is one migration.* One
+migration would carry the `DROP TABLE`, the FX predicate judgement and the `RAISE` guard
+beside a nullable column, which is three risk classes under one checksum — and a checksum
+cannot be partially rolled back. The split gets its own migration in its own spec (D4).
 
 **Implements:** §4, §8.
 
 ## 4. Target schema
+
+**Slice 1 is additive.** Nothing is dropped, renamed or re-keyed, so it applies to a live
+database while the old binary is still serving (§10).
 
 ```sql
 -- (1) The venue. Nullable: a statement may not carry one, and an asset with no ISIN has
@@ -299,7 +319,7 @@ CREATE INDEX assets_portfolio_isin ON assets (portfolio_id, isin);
 -- on this CHECK, which is the point of naming it here rather than in a comment.
 CREATE TABLE asset_pricing_identity (
     asset_id        BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-    provider        TEXT   NOT NULL CHECK (provider IN ('yahoo', 'eodhd')),
+    provider        TEXT   NOT NULL CHECK (provider IN ('yahoo', 'openfigi')),
     provider_symbol TEXT   NOT NULL,
     source          TEXT   NOT NULL
                     CHECK (source IN ('isin+venue', 'isin-unique', 'human')),
@@ -307,86 +327,27 @@ CREATE TABLE asset_pricing_identity (
     resolved_at     DATE   NOT NULL DEFAULT (now()::date),
     PRIMARY KEY (asset_id, provider)
 );
-
--- (3) Asset closes, owned by the asset. Replaces historical_prices for holdings.
-CREATE TABLE asset_prices (
-    asset_id    BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-    date        DATE   NOT NULL,
-    close_price TEXT   NOT NULL,
-    PRIMARY KEY (asset_id, date)
-);
-
--- (4) FX pair rates: market data, no asset, no owner. The provider's pair form
--- ('EURUSD=X') never appears here; the pair is spelled in currency codes.
-CREATE TABLE fx_rates (
-    currency_from TEXT NOT NULL,   -- ISO 4217, uppercase
-    currency_to   TEXT NOT NULL,
-    date          DATE NOT NULL,
-    close_price   TEXT NOT NULL,
-    PRIMARY KEY (currency_from, currency_to, date)
-);
-
--- (5) Backfill, best-effort. A database that is dropped and reimported needs none of
--- this; one that is not must not silently lose its cached history.
-INSERT INTO asset_prices (asset_id, date, close_price)
-SELECT a.id, hp.date, hp.close_price
-FROM historical_prices hp
-JOIN assets a ON upper(a.symbol) = upper(hp.symbol)
-ON CONFLICT DO NOTHING;
-
--- The pattern is the three-letter assumption, stated as a predicate rather than a
--- comment. fx_symbol (currency_service.rs:40-42) produces EURUSD=X — 8 characters —
--- and currency_service.rs:1807 asserts exactly that.
-INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
-SELECT upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date, close_price
-FROM historical_prices
-WHERE upper(symbol) ~ '^[A-Z]{6}=X$'
-ON CONFLICT DO NOTHING;
-
--- (6) Loud, not silent. A backfill that quietly drops rows is the failure this whole
--- document exists to remove, so the migration checks its own work before it drops the
--- table it read. 0006:38-61 is the precedent for a migration that raises rather than
--- rewrites what it does not recognise. §9 makes this the mutation the backfill test proves.
-DO $$
-DECLARE stranded bigint;
-BEGIN
-    SELECT count(*) INTO stranded
-    FROM historical_prices hp
-    WHERE upper(hp.symbol) ~ '^[A-Z]{6}=X$'
-      AND NOT EXISTS (
-          SELECT 1 FROM fx_rates f
-          WHERE f.currency_from = upper(substr(hp.symbol, 1, 3))
-            AND f.currency_to   = upper(substr(hp.symbol, 4, 3))
-            AND f.date = hp.date);
-    IF stranded > 0 THEN
-        RAISE EXCEPTION 'fx_rates backfill left % pair row(s) behind', stranded;
-    END IF;
-END $$;
-
-DROP TABLE historical_prices;
 ```
 
-Notes the SQL cannot carry:
+Every provider symbol is written by the resolver, so the `provider` CHECK lists the
+resolvers that exist: `openfigi` resolves, `yahoo` is where the resulting symbol is spent.
+An `eodhd` row would name a credential no deployment sets (§1), which is why there is no
+`eodhd` adapter and no `eodhd` value here (CF-B3).
 
-- **`ON DELETE CASCADE` is new, and it is opposed by a test that exists to forbid it.**
-  `tests/foreign_keys_test.rs:100` is
-  `the_schema_has_exactly_the_six_foreign_keys_and_none_of_them_cascades`, and its module
-  doc says a cascade "would silently widen what they delete, which is worse". That test
-  must be rewritten to name the two new cascading FKs and say why these two are allowed
-  where the six are not — not deleted. Today a price row outlives its asset as an orphan
-  keyed by a string; after this, deleting an asset deletes its history.
-- **Cascade and delete-authorization do not obviously agree.** The delete route enumerates
-  the transaction rows it is authorized to remove (`transactions.rs:382-391`). Rows the
-  database removes by cascade cannot be enumerated or authorized. And `restore.rs:278`
-  `DELETE FROM assets WHERE portfolio_id IN (…)` in replace mode would cascade away price
-  history **even when `apply_prices` is false** — a new data-loss path. Both must be
-  resolved before stage 1, not discovered during it.
-- **The backfill fans out, and that is intended.** One `historical_prices.symbol` can join
-  to several assets, and each gets its own copy of the series. That is D4's duplication
-  cost, paid once at migration.
-- **`historical_prices` is dropped, not kept as a view.** Nothing may read it after this
-  change, and a compatibility view is a way for an old call site to keep compiling and be
-  wrong.
+**What this schema deliberately does not touch: the price tables.** `historical_prices`
+keeps its `(symbol, date)` key. Slice 1 makes the price path *correct* by querying the
+**resolved provider symbol** instead of `assets.symbol` (§5.4); it does not change how
+prices are stored. The split into `asset_prices` + `fx_rates` — with its backfill, its
+`RAISE` guard, its restore remap, its CASCADE change and the only `DROP TABLE` in the plan —
+is **its own specification with its own rollback** (D4, §13 slice 3).
+
+Two facts that specification inherits, recorded here so they are not rediscovered:
+
+- Its backfill must join on `asset_pricing_identity.provider_symbol` **as well as**
+  `upper(assets.symbol)`. Prices written after slice 1 are keyed by `SWDA.DE`, not by the
+  human label `GTQ1`, so a backfill that only matches the label strands every post-slice-1 row.
+- FX pair rows are already excluded from bundles (`export.rs:180-212` builds the symbol set
+  from holdings), so the split must *keep* that true rather than introduce it.
 
 ## 5. The resolver
 
@@ -422,7 +383,9 @@ What is wrong with it, stated so the decision is answerable:
   close.
 - **No write-back contract.** Every existing path is DB-first, then provider, then persists
   what it fetched (`cache_price`, the upsert near `currency_service.rs:904`). The sketch has
-  no pool and no write contract, so nobody owns populating `asset_prices`.
+  no pool and no write contract, so nobody owns writing the resolution into
+  `asset_pricing_identity` — which is slice 1's actual write path, whether or not
+  `asset_prices` ever exists.
 - **Single ISIN, while §5.3 demands batching.** There is no `resolve_many`.
 - **Adapter precedence is undefined.** The PK `(asset_id, provider)` permits rows for more
   than one provider and nothing says which wins.
@@ -502,24 +465,35 @@ skip OpenFIGI.
 
 ### 5.4 What stops using `symbol`
 
-| Site | Today | After |
-| --- | --- | --- |
-| `analytics.rs:187` | current price by `asset.symbol` | resolved provider symbol |
-| `analytics.rs:880`, `:899` (`resolve_close`) | window read and provider fetch by symbol | resolved provider symbol |
-| `analytics.rs:1013` | the dated report's per-asset close, `resolve_close(…, &asset.symbol, …)` | resolved provider symbol |
-| `analytics.rs:991` | **FX** prefetch: `fx_symbol(&asset.currency, &portfolio.base_currency)` | `fx_rates` by currency pair |
-| `stats_engine.rs:139`, `:154`, `:195` | series and current price by symbol | `asset_prices` by `asset_id` |
-| `currency_service.rs:535` (`get_rate`) | pair series by `fx_symbol` string | `fx_rates` by currency pair |
-| `currency_service.rs:612`, `:621` (`get_price`) | provider call and cache read keyed by symbol | `asset_id` for the read, resolved symbol for the fetch |
-| `currency_service.rs:767`, `:904` (`cache_price`, split insert) | **writes** keyed by symbol | keyed by `asset_id` |
-| `currency_service.rs:1027` (split sync) | chart URL built from `asset.symbol` | resolved provider symbol |
-| `backup/export.rs:331` (`prices_for`) | `SELECT … FROM historical_prices WHERE symbol = $1` | `asset_prices` by `asset_id`, emitted under the asset's label |
-| `backup/restore.rs:394` | `INSERT INTO historical_prices (symbol, …)` | `asset_id` resolved from the bundle (see §11) |
+Two columns, because the change is now sliced: **"This spec"** is what slice 1 does — the
+right instrument, in the table that exists — and **"Split spec"** is what the later price-table
+change does to the same line.
 
-Two things this table makes unavoidable. `get_price` and `get_historical_prices` need
-**both** an `asset_id` (to read) and a provider symbol (to fetch), so their signatures
-change in the schema stage, not the wiring stage — and `stats_engine`'s holdings arithmetic
-is keyed `HashMap<String, Decimal>` end to end, which is a refactor, not a rename.
+| Site | Today | This spec | Split spec |
+| --- | --- | --- | --- |
+| `analytics.rs:187` | current price by `asset.symbol` | resolved provider symbol | keyed by `asset_id` |
+| `analytics.rs:880`, `:899` (`resolve_close`) | window read and provider fetch by symbol | resolved provider symbol | `asset_prices` read by `asset_id`, fetch by resolved symbol |
+| `analytics.rs:1013` | the dated report's per-asset close, `resolve_close(…, &asset.symbol, …)` | resolved provider symbol | unchanged from this spec |
+| `analytics.rs:991` | **FX** prefetch: `fx_symbol(asset, base)` | unchanged (already a currency pair) | `fx_rates` by currency pair |
+| `stats_engine.rs:139`, `:154`, `:195` | series and current price by symbol | resolved provider symbol | `asset_prices` by `asset_id` |
+| `currency_service.rs:535` (`get_rate`) | pair series by `fx_symbol` string | unchanged | `fx_rates` by currency pair |
+| `currency_service.rs:612`, `:621` (`get_price`) | provider call and cache read keyed by symbol | resolved provider symbol | `asset_id` for the read |
+| `currency_service.rs:767`, `:904` (`cache_price`, split insert) | **writes** keyed by symbol | resolved provider symbol | keyed by `asset_id` |
+| `currency_service.rs:1027` (split sync) | chart URL built from `asset.symbol` | resolved provider symbol | unchanged |
+| `backup/export.rs:331` (`prices_for`) | `SELECT … FROM historical_prices WHERE symbol = $1` | resolved provider symbol | `asset_prices` by `asset_id`, emitted under the asset's label |
+| `backup/restore.rs:394` | `INSERT INTO historical_prices (symbol, …)` | emitted under the label it was exported as | `asset_id` resolved from the bundle (see §11) |
+
+The FX rows are deliberately unchanged in this spec, and that is a consequence of slicing
+rather than a judgement about them: the pair is already spelled in currency codes by
+`fx_symbol`, so switching an asset to a resolved symbol does not touch it. The `fx_rates`
+table and the `get_rate` signature change travel with the split, where they can be reviewed
+against the FX backfill that has to agree with them.
+
+**One thing slicing buys here.** `get_price` and `get_historical_prices` keep their
+signatures — a symbol string — because this spec only changes *which* symbol is passed. The
+two-parameter `asset_id` + provider-symbol change, and the `stats_engine`
+`HashMap<String, Decimal>` refactor that goes with it, both move to the split. Slice 1 is
+therefore a call-site change, not an API change.
 
 Split sync is the third site with this disease and the one most likely to be missed: it
 silently finds no splits for any asset whose broker ticker Yahoo does not know, and #95
@@ -626,42 +600,36 @@ backup-schema artifact diffs, plus:
 
 **Existing gates and tests that break, and must be edited in the same commit:**
 
-- `check_migrations.sh` pins the dropped table — `want historical_prices symbol|date|close_price`,
-  the three `want_notnull` lines (`:366-371`) and `(symbol, date)` as an ON CONFLICT target
-  (`:12`). Those are **removed**, `assets.exchange` and the three new tables are **added**,
-  and the header's "all 55 columns of the eight tables" is corrected.
-- `tests/foreign_keys_test.rs:100` asserts exactly six FKs and none cascading. It is
-  rewritten to name the two new cascading FKs and say why these are allowed where the six
-  are not — not deleted.
-- The test half of the change is larger than the production half. `tests/common/mod.rs:551`
-  `seed_price(symbol, …)` is the helper nearly every pricing test seeds through, and some
-  callers seed symbols with **no asset row at all** (`pricing_outage_test`'s deliberately
-  missing ticker). With `asset_id NOT NULL REFERENCES assets(id)` that is no longer
-  expressible: **no asset, no price row** becomes a rule, `seed_price` gains an asset
-  parameter, and every caller changes. Also `price_uniqueness_test.rs` (whose entire subject
-  is the old PK), `fx_pricing_test.rs`, `analytics_test.rs`, `backup_test.rs` (including a
-  `CREATE TRIGGER … ON historical_prices`), and the in-`src/` fixtures in
-  `currency_service.rs`, `stats_engine.rs` and `tax_engine.rs`.
+- `check_migrations.sh` **gains** pins, and loses none: `asset_pricing_identity`'s columns
+  and its `(asset_id, provider)` PK are added to the header's table count and `want` lines.
+  The `historical_prices` pins (`want historical_prices symbol|date|close_price`, the three
+  `want_notnull` lines at `:366-371`, and `(symbol, date)` as an ON CONFLICT target at
+  `:12`) **stay exactly as they are**, because that table is untouched here. The pin rewrite
+  belongs to the split's spec.
+- `tests/foreign_keys_test.rs:100` asserts exactly six FKs and none cascading. This change
+  adds a **seventh, cascading** one (`asset_pricing_identity` → `assets`), so the test is
+  rewritten to name it and say why a derived, regenerable table may cascade where the six
+  hand-written ones may not — not deleted.
+- **`tests/common/mod.rs`'s `seed_price(symbol, …)` does not change.** That is the whole
+  benefit of leaving the price tables alone: the helper that nearly every pricing test seeds
+  through keeps its signature, including the callers that seed a symbol with no asset row at
+  all (`pricing_outage_test`'s deliberately missing ticker).
 
 **New:**
 
 - **`scripts/check_no_symbol_pricing.sh`** — with a literal predicate, not a description.
-  It fails on a provider URL built from `asset.symbol` (the pattern is the `format!` at
-  `currency_service.rs:1025-1028` and its siblings in `fetch_yahoo_price`), prints what it
-  inspected, and fails rather than skips when it inspected nothing. Note that its second
-  half — "reads `asset_prices` by symbol" — is vacuous after `0007`, because those tables
-  have no `symbol` column and the compiler already refuses it.
+  It fails where a **price or rate call is given `asset.symbol`** instead of the resolved
+  provider symbol from `asset_pricing_identity` (§5.4 is the inventory it enforces), prints
+  what it inspected, and fails rather than skips when it inspected nothing. The pattern it
+  needs today is the argument at the §5.4 call sites; the `format!` URL at
+  `currency_service.rs:1025-1028` is *not* it, because that layer already takes a symbol
+  parameter and cannot know which one it was handed.
+  Its second half — "no read of a price table keyed by a symbol" — becomes executable only
+  after the split, when those tables stop having a `symbol` column; write it now and let it
+  pass vacuously, or leave it to the split's spec. Say which in the PR.
 - **A mutation test for that gate** (`tests/access_gate_test.rs` is the precedent) running
   the real script against a throwaway tree containing the one bad pattern, asserting the
   exact failing output.
-- **A backfill test** for `0007`, applied the way `tests/migration_type_check_test.rs`
-  does it — `include_str!` against a database at `0006`, because `test_db::test_pool` runs
-  `sqlx::migrate!` and would apply `0007` before any test body could seed. Cases: an asset
-  symbol matching **several** assets (fan-out duplication), a symbol matching **none**
-  (dropped), a well-formed `EURUSD=X` row, a malformed pair row left behind on purpose, and
-  the §4 (6) guard **raising** on it. That last case is the mutation that proves the guard;
-  without it a wrong length predicate passes silently, which is exactly how this document
-  shipped a `length(symbol) = 9`.
 - **Hermetic resolver tests.** The resolver seam is what has no test path today —
   `lookup.rs:88` hardcodes the OpenFIGI URL and there is no injection point. A fake covers
   `Ambiguous`, `UnknownSymbol`, `ProviderDown` and `RateLimited` without a network. The
@@ -670,31 +638,45 @@ backup-schema artifact diffs, plus:
   `docs/superpowers/reviews/2026-11-05-sell-pnl-breakdown.md` open item #1 as an unclosed
   gap in the FX path. It is wrong twice: the item is about fixtures being all USD-into-USD,
   and it was **Discharged 2026-11-09** by `tests/fx_pricing_test.rs`.)
-- `check_pricing_seam.sh` does not watch the new adapters — it greps for
-  `CurrencyService::new()` outside `main.rs`, so an adapter constructing its own client
-  walks through a door the existing gate does not. Extend it to the new constructors.
+- `check_pricing_seam.sh` does not watch the new resolver client — it greps for
+  `CurrencyService::new()` outside `main.rs`, so a resolver constructing its own HTTP client
+  walks through a door the existing gate does not. Extend it to that constructor.
+- **A round-trip test for `exchange` through the backup bundle** — see O4. Whatever O4
+  decides, the test is the same: export a portfolio whose asset has a venue, restore it, and
+  assert the venue survives. Today it would not.
+
+**Gates that belong to the split's spec, not this one:** the `migration_type_check` half of
+`0007`, the backfill fan-out/drop/guard cases, the `price_uniqueness_test` rewrite, and the
+`seed_price` signature change. They are listed here only so a reader who remembers them from
+an earlier draft knows they moved rather than vanished.
 
 ## 10. Deployment
 
-The rollout is disposable: drop the database, apply `0007` on an empty schema, reimport.
-Who runs the migration, and by what, is not decided (§14).
+**Slice 1 has no data migration.** It adds a column, an index and a table; it drops nothing
+and re-keys nothing. The old binary keeps reading `historical_prices` on every price path
+while the new one is rolled out, so there is no window between migrating and deploying in
+which the running service is broken. The image roll still costs a brief restart — the live
+deployment is `Recreate` with `replicas: 1` (measured on titan 2026-11-15, recorded in the
+**separate** `k8s-titan` repository: `k8s-titan/apply/50-apps/portfolio-prism/`; nothing
+under this repo's own `k8s/` is applied by anything, see `k8s/README.md`) — and that is the
+same restart every deploy pays.
 
-Ordering still matters because the live deployment is `Recreate` with `replicas: 1`
-(measured on titan 2026-11-15 and recorded in the **separate** `k8s-titan` repository —
-`k8s-titan/apply/50-apps/portfolio-prism/`; nothing under this repo's own `k8s/` is
-applied by anything, see `k8s/README.md`). Applying `0007` drops `historical_prices`, which
-the **still-running old binary** reads on every price path, so there is an outage window
-between the migration and the image roll. It is short under `Recreate`, and it is real; the
-spec states it rather than discovering it.
+The disposable-rollout option stays available and is now optional rather than required:
+drop the database, apply the migration on an empty schema, reimport. Who runs it is still
+undecided (§14 O11), and it is smaller than it was, because there is no backfill to trust.
 
-Before any of it: `pg_dump`. CNPG does a base backup at 03:00 with WAL archiving
+Back up anyway before applying: `pg_dump`, even though the DDL is additive. CNPG does a base
+backup at 03:00 with WAL archiving
 (`k8s-titan/apply/30-databases/postgres-backup.yaml`), so recovery to yesterday is already
-available, but a dump is free and the mounted SQLite volume is the *pre-cutover* copy, not
-a current one.
+available, but a dump is free.
 
 If `OPENFIGI_API_KEY` is wanted, adding it to the `portfolio-prism-secrets` Secret is a
 deployment step in `k8s-titan`, not a code change — and §1's own evidence about
 `EODHD_API_KEY` is why an env-read key that nobody sets is a dead branch, not a fallback.
+
+**The split's deploy is the opposite shape** and must not be described by this section: it
+drops `historical_prices`, which the still-running old binary reads on every price path, so
+it has a genuine outage window between migration and roll and needs its own runbook.
 
 ## 11. Risks
 
@@ -729,7 +711,8 @@ deployment step in `k8s-titan`, not a code change — and §1's own evidence abo
   asset in the portfolios being restored, and nothing outside them — and pinned by a test.
   `uq_assets_portfolio_symbol` guarantees uniqueness *within* a portfolio and is the wrong
   guarantee to cite for a flat cross-portfolio list.
-- **`asset_prices` has no `owner_id`.** Ownership is now transitive:
+- **`asset_prices` has no `owner_id` — a risk the split's spec owns, not this one.**
+  Ownership would become transitive:
   `asset_id → assets.portfolio_id → portfolios.owner_id`. D4 quotes `backup/mod.rs:73-75`'s
   "no `owner_id`, so writing it is a tenant writing market data every other tenant's dated
   reports read" as the accident this removes — but nothing here proves the new table's
@@ -752,26 +735,46 @@ Only what §2 does not already say.
 The bundle is worth a sentence here because it is the one deferred item with a live
 consequence: `export.rs:180-212` builds its symbol set from holdings, so pair rows were
 never in a bundle and D5 costs nothing. But `BundleAsset` has no `exchange` field and
-unknown fields are rejected, so a restore today silently drops every venue — and §10's
-rollout *is* a reimport. That is O4, not a deferral.
+unknown fields are rejected, so a restore today silently drops every venue. That matters more
+than it looks: the *documented recovery path* for this app is drop-and-reimport, so a venue
+that does not survive a bundle is not an identity however well it is stored. That is O4, not a
+deferral — and, unlike when this was written, it is no longer masked by the rollout itself
+being a reimport, because §10's rollout is now additive.
 
 ## 13. Landing order
 
-The stages are ordered by what unblocks what, not by size. Each is reviewable alone.
+**Three slices, and the schema-risky one is last.** CF-B1, adopted 2026-12-02: the earlier
+order put the only `DROP TABLE` first, where it bought nothing and could fail alone.
 
-1. **Schema.** `0007`, the backfill, the regenerated `.sqlx/`, and the read/write sites
-   moved to `asset_prices` and `fx_rates`. Behaviour-neutral: the same provider symbols
-   are queried, by a different key. This is the only stage that touches the live schema.
-2. **The resolver and adapters.** `PriceSource`, the three adapters, batching,
-   `OPENFIGI_API_KEY`, the MIC table, and the fake every later test uses.
-   Nothing calls it yet.
-3. **Wiring.** `asset_pricing_identity` populated on write; §5.4's call sites switched to
-   the resolved symbol; split sync included. This is where `GTQ1` starts pricing.
-4. **Import and review UI.** CSV columns, `ProposalAsset.exchange`, the listing picker,
-   the currency proposal, the priceability verdict.
-5. **Gates.** `check_no_symbol_pricing.sh` and its mutation test, the `check_migrations.sh`
-   pin. Last, because the gate's job after stage 3 is to *stay* green — it can only fail on
-   code written before stage 3, so its value is regression, not discovery.
+1. **Identity, read and write — this spec, first PR.** `assets.exchange`, the ISIN index,
+   `asset_pricing_identity` (§4), the resolver behind an `IdentityResolver` seam, the
+   `openfigi` adapter, `OPENFIGI_API_KEY` wiring, the write path that resolves on save, and
+   §5.4's call sites switched to the **resolved provider symbol** with the currency taken
+   from the quote envelope (D7). Additive DDL (§10): no drop, no backfill, no restore remap.
+2. **Import and review UI — this spec, second PR.** CSV `isin` and `exchange` columns,
+   `ProposalAsset.exchange`, the listing picker for the ambiguous case (D3), the currency
+   proposal, and the priceability verdict (§6). Depends on slice 1 for the resolver; touches
+   no schema.
+3. **The price-table split — its own specification.** `asset_prices` + `fx_rates`, the
+   backfill with its `RAISE` guard, the restore remap, the CASCADE change, the
+   `check_migrations.sh` pin rewrite, the `seed_price` signature change, and the deploy
+   runbook with its real outage window (D4, §4, §10).
+
+Why this order rather than size: each slice is independently useful and independently
+revertible, and the slice that can lose data is the one shipped alone, last, with a
+document that is about nothing else. The cost is one extra specification to write; the
+alternative was a document whose schema section carried the whole rollback risk beside a
+resolver that carries none.
+
+**What slice 1 does not buy, stated plainly.** It removes a latent hazard (D1, §1's
+ticker-reuse case) and makes the price path name the right instrument. It fixes **no user's
+report**: the holding that motivated this work is delisted and its report already produces
+(PR #101, §15). The business case for slice 1 is the wrong-issuer 200, not a 404 the user can
+see. Anyone judging this by "does the bug go away" will find it already gone.
+
+**Ordering inside slice 1:** schema → resolver + fake → write path → call sites → gate.
+Each step keeps the tree green; the gate goes last because its job is to keep the call sites
+switched, so it can only fail on code written before it.
 
 ## 14. Open decisions blocking implementation
 
@@ -780,17 +783,17 @@ decisions, not defects, and each rewrites part of the document above.
 
 | # | Decision | Why it blocks |
 | --- | --- | --- |
-| O1 | **Stage order.** Stage 1 is the only schema-risky stage and delivers nothing; `GTQ1` starts pricing in stage 3, and stages 2–3 do not need the table split at all. A first slice of *resolver + resolved symbol into `historical_prices` as it stands* fixes the live bug with no `DROP TABLE`, no restore remap and no CASCADE change. | Determines whether §4 and §13 exist in this form at all. |
+| O1 | **Stage order.** **ANSWERED 2026-12-02, and adopted.** §13 is now three slices: identity read/write (additive DDL), import UI, then the price-table split as its own specification. The schema-risky work is last and isolated. The live-bug argument that originally drove this is spent — PR #101 fixed that report — so the case for slice 1 is §1's wrong-issuer 200, not a 404 (§15). | Resolved; §4 and §13 are rewritten around it. |
 | O2 | **Trait scope.** Does the new seam cover pricing, or resolution only? The repo has a documented, CI-enforced position against a trait mock for the price path (§5.1). Resolution genuinely has no seam. Also: rename off `PriceSource`. | §5.1, §9, and which stage owns the write-back. |
-| O3 | **Is the price-table split in this spec at all?** D4 is a different root problem (tenant-shared key) wearing this spec's clothes, and the roadmap's smaller move — add `asset_id` in place, keep one table — delivers §5.4's reads without the FX judgement, the restore remap or the CASCADE. | §4 (3)–(6), §9, §11. |
-| O4 | **Does `exchange` round-trip through the backup?** Today it does not, and the rollout is a reimport. Fixing it is a bundle version bump with an upgrader. | §12, and whether venues survive the documented recovery path. |
+| O3 | **Is the price-table split in this spec at all?** **ANSWERED 2026-12-02: no.** It is its own specification (§13 slice 3), taking D4's full form with its own rollback and its own deploy runbook. The roadmap's smaller move — add `asset_id` in place, keep one table — is explicitly rejected in D4, not deferred to it. | Removed from §4 and §9; the split's spec inherits §4's two recorded consequences. |
+| O4 | **Does `exchange` round-trip through the backup?** Today it does not. Fixing it is a bundle version bump with an upgrader, because `docs/backup-schema/README.md` makes an added field a v2. | §12, and whether venues survive the documented recovery path. |
 | O5 | **D1's identity is contradicted by existing constraints.** `WriteError::IsinExists` refuses a second asset with a known ISIN in one portfolio, so two listings of one fund cannot be stored. Relax to `(isin, exchange)`? Does `uq_assets_portfolio_symbol` stay? | D1, §4, and whether the design can express its own model. |
 | O6 | **Repair path for the existing row.** No route writes `symbol`, `isin` or `exchange`; resolution happens on write; the CSV has no ISIN column yet. Drop-and-reimport reproduces the broken row. | The motivating defect ships unfixed without this. |
 | O7 | **Measure the positive case.** **ANSWERED 2026-12-01, and the answer is no.** `ES0143416115` (Siemens Gamesa) is delisted — Xetra last trading day 2023-02-17 — so no resolver can price it, and every Yahoo suffix form 404s. The design's success condition cannot be demonstrated with this holding, and the fallback that would "succeed" resolves to a different company. | The motivating defect is not an identity defect. See O13. |
 | O8 | **§7's empty cells** — what `Ambiguous`, `NoUniversalId` and `ProviderDown` return on the REST lookup route and the MCP tool. | Deleting the pick rule changes a documented route as a side effect. |
 | O9 | **Resolution cache policy.** No TTL, no re-resolve trigger, nothing states whether an automated resolve may overwrite `source='human'`. `resolved_at` currently has no reader. | A wrong listing is permanent and legible but not fixable. |
 | O10 | **§6's endpoint.** No route is named for the per-asset preview, no batch size, no mid-preview outage behaviour. | The section the operator's bug actually routes through. |
-| O11 | **Who runs the migration, and the outage window** between `0007` and the image roll. | §10 states an ordering it does not staff. |
+| O11 | **Who runs the migration.** The outage-window half is answered: `0007` is additive, so the old binary keeps serving and there is no window between migrate and roll (§10). What remains is staffing. | §10 states an ordering it does not staff. |
 | O12 | **Is this one spec or three?** O1 + O2 + O3 together suggest *resolver + identity*, *price-table ownership*, *import UI* are three changes with three risk profiles and three rollbacks. | Everything above. |
 | O13 | **What does the app do with a delisted security?** **ANSWERED 2026-12-01, and it is not what this spec builds.** The operator sold GTQ1 well before the 2023 delisting, so there is no open position to mark. The report fails anyway because a **closed** position is required to have a live price — see §15. | The reported defect has a different, much smaller cause. §15. |
 
