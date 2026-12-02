@@ -800,7 +800,7 @@ delisting. It is not an identity failure, and no resolver in this document fixes
    end (`in_scope`, `analytics.rs:951`). Sold years ago still satisfies that.
 3. It then demands a close at or before the window end (`analytics.rs:985`, `resolve_close`
    at `:852`). The database read is a **narrow** window, `[to − FX_LOOKBACK_DAYS, to]`
-   (`window_start` at `:858`, used at `:866` and `:872`), so a cached 2021 row does not
+   (`window_start` at `:858`, used at `:861` and `:871`), so a cached 2021 row does not
    satisfy it. The provider is asked, and Yahoo
    404s — the security is delisted (§1).
 4. `NoData` → `missing.add_price("GTQ1")` (`:988`) → the report refuses to produce a tax

@@ -299,3 +299,83 @@ Spec shrank 472 → 435 lines, three commits → two, and the change list is now
 plus artifacts.
 
 Convergence counter: **0 clean rounds**. Round 4 required.
+
+---
+
+# Round 4 — 2026-12-01
+
+Five fresh reviewers again.
+
+| Reviewer | Blockers | Majors | Nits |
+| --- | --- | --- | --- |
+| design_critic | 1 | 6 | 2 groups |
+| codebase_details | 1 | 4 | 4 |
+| structural | 1 | 4 | 8 |
+| implementation_readiness | 4 | 4 | 6 |
+| zoom_out | 1 | 3 | 4 |
+| **Total** | **8** | **21** | **~24** |
+
+**NOT CLEAN — but no reviewer objected to the mechanism.** design_critic said outright it
+"could not break it". Every finding was a specification gap or a consolidation error, not a
+design flaw. That is the first round where that has been true.
+
+**The single blocker, found by all five:** §6 and §7 assert uniform provenance — a flat asset
+whose close *is* reachable reports the same nulls — and §5 implements only the `NoData` branch.
+The `Ok(found)` arm at `analytics.rs:986` still binds `Some(price_date_used)` /
+`Some(price_source)`, so §7's uniformity test fails against §5 as written, and the
+`a_window_end_on_a_non_trading_day…` expectation is wrong in the other direction (its `SOLDIT`
+close is seeded and fresh, so it arrives on the `Ok` path, not the probe).
+
+**A genuine fork, and the first one where the reviewers disagreed with each other.** Four
+reviewers said: add the third edit, null provenance when `open_lots` is empty on both paths.
+zoom_out said the opposite: drop the uniformity claim, keep the resolved close's provenance,
+convert the uniformity test into a pin that it survives — fewer edits, and "a close that *was*
+read and *was* fresh is true information, not a lie."
+
+**Uniformity was adopted, for a reason none of them gave.** Under the non-uniform reading a tax
+document's contents depend on whether a provider happened to answer: two users with the same
+closed position, one with cached prices and one without, get different CSVs, and one user's CSV
+changes when a cache expires. Provenance that varies with cache state is worse than provenance
+that is absent. Recorded as D3's first rejection so the argument survives the round.
+
+Other repairs:
+
+- **A failed probe is now inconclusive** and preserves today's payload (`missing.add_price` +
+  `continue`). One change kills three findings: the `missing_prices` → `missing_rates`
+  re-classification, the fourth user-visible change reviewers 1/2/4 demanded, and the new
+  `continue` that made the old invariant unsatisfiable.
+- **The probe's result is consumed by the tail**, so no asset ever runs `replay()` twice — D2 and
+  §8 had both claimed it did.
+- **Rust-level defects fixed**: the `match` initialises a tuple binding and arms do not fall
+  through, so the types are now stated (`close: Option<Decimal>` etc.); `open_lots` is a field,
+  not a method; `TaxLotEngine::replay_at` was missing its path.
+- **§5.1's second justification withdrawn**: the doomed valuation-date rate fetch it claimed to
+  remove cannot occur at the route, because the prefetch refuses first — §7 already said so.
+- **"Deadline: unchanged" corrected**: no check is added or removed, but the probe adds
+  post-last-check work where the `NoData` path made none, and the cited doc comment says the
+  fresh-but-short state falls through to the provider anyway.
+- **§5.3 became instructions, not intents**: filenames for both new artifacts, the verbatim
+  doc-comment replacement, and an explicit note that `AssetTotals::empty`'s comment must *not*
+  be harmonised. zoom_out also improved the convention: shipped release notes get a **supersede
+  marker**, not a rewritten body — the corpus should not describe a history that did not happen.
+- **A second falsified release note** (`2026-11-09-tax-report.md`) and **frontend copy that the
+  change makes false** (`ReportControls.tsx:114-115`: "Changing the dates or the strategy will
+  not produce it" — after this change, moving the window past the sale does).
+- **G1 qualified**: it held for same-currency assets and could fail for foreign ones.
+- **§6's ambiguity claim moved to the right artifact**: in the CSV the two states are
+  distinguished by row presence, since an out-of-scope asset emits no row at all.
+- **Strategy-independence stated**: `qty_to_sell.min(lot.qty)` (`tax_engine.rs:729`) means lot
+  quantities never go negative, so FIFO/LIFO/HYBRID agree on flatness. The design relied on this
+  and never said it.
+- D4 and D5 cut to a paragraph each; round archaeology stripped; `PriceSource::NotApplicable`
+  rejection given a real home under D3; D4 given a forward pointer.
+
+Two reviewer corrections were checked and rejected: the `stats_engine` floor is `:255` (not
+`:256`) and `a_dated_report_sums_its_own_rows…` is at `:306` (not `:304`). The sibling spec's
+inherited `:866`/`:872` drift was fixed at the source.
+
+Spec grew 435 → 517 lines. zoom_out is right that it is larger than the change needs, but round
+4's growth is the types, control flow and artifact instructions reviewers could not implement
+without — the prose cuts landed in §4, not in §5.
+
+Convergence counter: **0 clean rounds**. Round 5 required.
