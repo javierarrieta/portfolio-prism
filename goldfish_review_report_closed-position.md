@@ -229,3 +229,73 @@ dozen genuine citation slips were fixed — the rewrite moved text faster than p
 re-checked, which is the cost of a rewrite over a patch.
 
 Spec grew 321 → 472 lines. Convergence counter stays at **0 clean rounds**; round 3 required.
+
+---
+
+# Round 3 — 2026-12-01
+
+Five fresh reviewers again, no prior report given to them.
+
+| Reviewer | Blockers | Majors | Nits |
+| --- | --- | --- | --- |
+| design_critic | 2 | 8 | 6 |
+| codebase_details | 3 | 7 | 10 |
+| structural | 1 | 10 | 7 |
+| implementation_readiness | 2 | 6 | 8 |
+| zoom_out | 2 | 4 | 7 |
+| **Total** | **10** | **35** | **38** |
+
+**NOT CLEAN.** Five distinct blocker clusters, and the diagnosis is that the round 2 rewrite
+had turned the document into a diff of three drafts:
+
+- **RB1 — D2 and §5.2 gave opposite rules for the same `add_rate` branch.** All five reviewers.
+  Line 136 said "only when the first pass finds open lots"; line 303 said "if `open_lots` is
+  empty … call `missing.add_rate` now". The negation of each other, in one document.
+- **RB2 — D3's `current_price` row, §5.3's mechanism and §7's undated test were mutually
+  unsatisfiable.** Four reviewers. "Converted as today" *is* the `Utc::now()` lookup §5.3
+  removes; skipping it prints an unconverted asset-currency number under a base-currency
+  `Price` header — the currency-mixing D6 existed to prevent.
+- **RB3 — §7's FX fixture was not constructible at all.** The prefetch and `get_rate`'s DB path
+  apply the same `stored_window_is_fresh` rule to the same rows, so "legs available, valuation
+  date unavailable" cannot exist at the route.
+- **RB4 — `D7` was referenced and never written.**
+- **RB5 — D5 and §5.2 described mutually exclusive shapes for the same flat row**, making D5 a
+  no-op decision.
+
+## Round 3 resolution — applied 2026-12-01
+
+**The core mechanism changed again, to something simpler.** zoom_out produced a design this
+document had never weighed: keep today's order entirely and handle the missing close **on
+failure** — when `resolve_close` returns `NoData`, run `replay_at` with a zero price then, and
+emit the flat row only if `open_lots` is empty.
+
+It is better, and the reason is that §5.1 already does the heavy lifting: with the early return,
+a flat asset never fetches a valuation-date rate whatever close it was handed, so the
+failure-driven shape needs no second pass on the working path. Adopting it deleted, in one move:
+the double `replay()` for every open asset, §8's unmeasured-cost risk, the entire deadline
+paragraph (three reviewers had proved its claim inverted), the prefetch-capture machinery, and
+the unconstructible FX fixture. RB1, RB2 and RB3 all fall out of the same cut.
+
+Uniform null provenance — the one real argument for deciding flatness in advance — survives
+anyway, because it is a property of the flat branch, not of when flatness is decided.
+
+Two further cuts, both recommended by zoom_out and accepted:
+
+- **The `calculate_lots` half is cut to §10.** Different symptom (a whole-portfolio 500, not a
+  refusal), different route, foreign-currency only — the reported case never touches it — and
+  only partially fixable. D5 now records it as a refusal with the `current_price` question
+  spelled out for whoever picks it up.
+- **Round-by-round narration stripped.** "Four reviewers broke it three different ways" and
+  its cousins live in this file, not the spec.
+
+Also: `AssetTotals::empty` is no longer reused, which kills RB5 *and* the false-doc-comment
+problem two reviewers raised — the `Option`-locals shape makes the constructor unnecessary.
+The prefetch over-refusal is recorded in §10 as a distinct pre-existing defect rather than
+quietly fixed by machinery that existed to satisfy a mock. §10 now gives all three deferred
+defects a home, including the `stats_engine` silent-zero-on-open-positions finding that three
+reviewers called the most consequential discovery in the document.
+
+Spec shrank 472 → 435 lines, three commits → two, and the change list is now two code changes
+plus artifacts.
+
+Convergence counter: **0 clean rounds**. Round 4 required.
