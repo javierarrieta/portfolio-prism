@@ -830,6 +830,34 @@ pub(crate) fn normalize_strategy(strategy: Option<&str>) -> String {
     }
 }
 
+/// Why a `replay_at` call failed, shared by the two arms that run one -- the
+/// resolved-close arm and the open-lot probe. They answer the first two identically;
+/// only what `Rate` means for the report differs, so that arm stays at each call site.
+enum ReplayFailure {
+    /// The database failed. A 500.
+    Database(String),
+    /// We could not ask the provider. A 503.
+    Provider(String),
+    /// `no_rate_error` -- a plain `anyhow!` from the pricing layer with no type tag,
+    /// which is "this pair has no close near that date". The only remaining case.
+    Rate,
+}
+
+/// `replay_at` fails three ways and they are enumerated rather than inferred: a `sqlx`
+/// error, the pricing layer's typed `ProviderUnavailable`, and the untyped `no_rate_error`.
+/// Do not replace the call sites' matches with `?`: there is no
+/// `From<anyhow::Error> for ReportError`, and a catch-all would turn a missing rate into a
+/// whole-report 500.
+fn classify_replay_failure(e: &anyhow::Error) -> ReplayFailure {
+    if let Some(sq) = e.downcast_ref::<sqlx::Error>() {
+        return ReplayFailure::Database(sq.to_string());
+    }
+    if let Some(PricingError::ProviderUnavailable(detail)) = e.downcast_ref::<PricingError>() {
+        return ReplayFailure::Provider(detail.clone());
+    }
+    ReplayFailure::Rate
+}
+
 /// Why one asset's close could not be resolved.
 enum CloseFailure {
     /// No close exists at or before the date. A 422 item, not a provider outage.
@@ -991,26 +1019,22 @@ pub async fn build_tax_report(
                     .await
                     {
                         Ok(replay) => replay,
-                        Err(e) => {
-                            // `replay_at` can fail three ways and they are enumerated rather
-                            // than inferred: a `sqlx` error, the pricing layer's typed
-                            // `ProviderUnavailable`, and `no_rate_error` -- a plain
-                            // `anyhow!` from that layer with no type tag, which is "this
-                            // pair has no close near that date". The last is the only
-                            // remaining case. Do not replace this with `?`: there is no
-                            // `From<anyhow::Error> for ReportError`, and a catch-all would
-                            // turn a missing rate into a whole-report 500.
-                            if let Some(sq) = e.downcast_ref::<sqlx::Error>() {
-                                return Err(ReportError::internal(sq.to_string()));
+                        Err(e) => match classify_replay_failure(&e) {
+                            ReplayFailure::Database(detail) => {
+                                return Err(ReportError::internal(detail));
                             }
-                            if let Some(PricingError::ProviderUnavailable(detail)) =
-                                e.downcast_ref::<PricingError>()
-                            {
-                                return Err(ReportError::provider(detail.clone()));
+                            ReplayFailure::Provider(detail) => {
+                                return Err(ReportError::provider(detail));
                             }
-                            missing.add_rate(&asset.currency, &portfolio.base_currency);
-                            continue;
-                        }
+                            // The symbol's close resolved, so the lookup that failed is the
+                            // pair's, and the item names it. The probe arm spells this same
+                            // gap as `missing_prices`, because there the symbol's close is
+                            // the lookup that did not answer.
+                            ReplayFailure::Rate => {
+                                missing.add_rate(&asset.currency, &portfolio.base_currency);
+                                continue;
+                            }
+                        },
                     };
                     (Some(date_used), Some(source), replay)
                 }
@@ -1032,28 +1056,30 @@ pub async fn build_tax_report(
                             continue;
                         }
                         Ok(probe) => (None, None, probe),
-                        Err(e) => {
-                            // A database failure is a database failure whoever found it, so
-                            // it is classified as the arm above classifies it, and so is a
-                            // provider outage: an unreachable provider must not be reported
-                            // as a symbol the user got wrong. Anything else means the probe
-                            // could not answer, and an unanswerable probe must not
-                            // re-classify a missing price into a missing rate.
-                            if let Some(sq) = e.downcast_ref::<sqlx::Error>() {
-                                return Err(ReportError::internal(sq.to_string()));
+                        Err(e) => match classify_replay_failure(&e) {
+                            // A database failure is a database failure whoever found it, and
+                            // an unreachable provider must not be reported as a symbol the
+                            // user got wrong: both are classified as the resolved-close arm
+                            // classifies them.
+                            ReplayFailure::Database(detail) => {
+                                return Err(ReportError::internal(detail));
                             }
-                            if let Some(PricingError::ProviderUnavailable(detail)) =
-                                e.downcast_ref::<PricingError>()
-                            {
-                                return Err(ReportError::provider(detail.clone()));
+                            ReplayFailure::Provider(detail) => {
+                                return Err(ReportError::provider(detail));
                             }
-                            eprintln!(
-                                "WARN: open-lot probe failed for {}: {}",
-                                asset.symbol, e
-                            );
-                            missing.add_price(&asset.symbol);
-                            continue;
-                        }
+                            // An unanswerable probe must not re-classify a missing price
+                            // into a missing rate: the symbol's close is the lookup that
+                            // did not answer, so the item names the symbol. The
+                            // resolved-close arm names the pair for this same gap.
+                            ReplayFailure::Rate => {
+                                eprintln!(
+                                    "WARN: open-lot probe failed for {}: {}",
+                                    asset.symbol, e
+                                );
+                                missing.add_price(&asset.symbol);
+                                continue;
+                            }
+                        },
                     }
                 }
                 Err(CloseFailure::Provider(detail)) => return Err(ReportError::provider(detail)),

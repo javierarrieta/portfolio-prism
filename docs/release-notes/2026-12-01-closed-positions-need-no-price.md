@@ -25,7 +25,10 @@ Same-currency holdings only: a foreign one still needs its pair covered at the s
   so the same holding produces a report for a later window and a `422` for an earlier one.
   The message does not say the window is the variable.
 - A foreign holding whose currency pair has no close near one of its **transaction dates**.
-  The refusal names the symbol, not the pair, because that is the lookup that failed.
+  The refusal names whichever lookup failed: the symbol (`missing_prices`) when its own
+  close could not be resolved, the pair (`missing_rates`) when it could. One gap, two
+  spellings, depending on whether the symbol's price happened to be available — the
+  outcome is the same 422 either way.
 
 ## What did not change
 
