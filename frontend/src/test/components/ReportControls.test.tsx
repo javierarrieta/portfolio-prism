@@ -167,9 +167,9 @@ describe('TaxReportTable', () => {
 
   it('does not blame the dates when the server named what is missing', () => {
     // Two different 422s reach the same panel. When the response listed missing symbols or
-    // pairs, changing the dates or the strategy cannot help -- the price or rate is not
-    // there -- and telling the user otherwise sends them fiddling with a control that is
-    // not even on this tab.
+    // pairs, the window cannot help -- the price or rate is not there -- and telling the
+    // user otherwise sends them fiddling with a control that is not even on this tab.
+    // Widening the window past a sale is the exception, and the copy no longer denies it.
     renderControls({
       error: {
         error: 'no price or rate exists at or before the requested date',
@@ -178,6 +178,8 @@ describe('TaxReportTable', () => {
       },
     })
     expect(screen.getByText(/no price or rate for what is listed/i)).toBeInTheDocument()
+    expect(screen.getByText(/changing the strategy will not produce it/i)).toBeInTheDocument()
+    expect(screen.queryByText(/changing the dates or the strategy/i)).toBeNull()
     expect(screen.queryByText(/the dates or the strategy have to change/i)).toBeNull()
   })
 

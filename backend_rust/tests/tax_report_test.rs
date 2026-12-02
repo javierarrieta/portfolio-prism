@@ -598,7 +598,9 @@ async fn a_dated_fx_report_converts_to_base_currency_and_reports_the_rate_date_i
     //    2024-03-29.
     // 2. `fx_applied` is true and `fx_rate_date_used` is non-null on the same asset.
     //    A provenance cell that says a conversion happened and then names no rate date
-    //    is the cell that lies.
+    //    is the cell that lies. A *flat* position is the one exception: it converts its
+    //    realized legs and marks nothing, so `fx_applied` is true beside a null rate date
+    //    and `fx_applied` refers to the realized conversion, not to a mark.
     // 3. Every converted money cell is in the PORTFOLIO base currency (EUR), not the
     //    asset's (USD). `LotMatch.buy_price` / `DatedLot.buy_price` are
     //    `tx_price * get_rate(asset, base, buy_date)` and `proceeds` is
@@ -660,8 +662,10 @@ async fn a_dated_fx_report_converts_to_base_currency_and_reports_the_rate_date_i
 
 /// The mirror of the FX test, and the other half of "the two provenance cells must never
 /// disagree": `fx_applied: false` beside a non-null `fx_rate_date_used` would claim a
-/// conversion that did not happen. The portfolio and its assets are all USD, so no pair
-/// exists and none may be demanded.
+/// conversion that did not happen. The converse is not an error for a flat position —
+/// `fx_applied: true` with a null rate date means the realized legs were converted and
+/// nothing was marked. The portfolio and its assets are all USD, so no pair exists and
+/// none may be demanded.
 #[tokio::test]
 async fn a_same_currency_asset_never_reports_a_rate_date() {
     let (pool, user) = db_with_user("a_same_currency_asset_never_reports_a_rate_date").await;

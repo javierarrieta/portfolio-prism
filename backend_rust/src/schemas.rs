@@ -424,8 +424,9 @@ pub struct AssetTotals {
     pub market_value: Decimal,
     #[serde(with = "decimal_json")]
     pub cost_basis: Decimal,
-    /// The close that priced this asset, and the date it actually came from. Null when
-    /// the asset has no transaction at or before the window end, so no close was needed.
+    /// The close that priced this asset, and the date it actually came from. Null when no
+    /// close was needed — either the asset has no transaction at or before the window end,
+    /// or it has no open position there.
     pub price_date_used: Option<NaiveDate>,
     pub fx_rate_date_used: Option<NaiveDate>,
     pub price_source: Option<PriceSource>,
