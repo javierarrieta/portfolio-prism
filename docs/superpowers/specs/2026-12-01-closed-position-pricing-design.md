@@ -9,10 +9,10 @@
   motivating example. This spec fixes it; that spec is separate work and is **not** a
   prerequisite — nothing here depends on ISIN resolution, a venue, a provider symbol, or a
   schema change.
-- **Follow-ups:** §10. Three defects are recorded here and deliberately not fixed.
+- **Follow-ups:** §11. Three defects are recorded here and deliberately not fixed.
 - **Implementation plan:** not yet written.
-- **Review record:** `goldfish_review_report_closed-position.md` (repo root). It also holds the
-  enumeration of existing tests verified as unaffected (§7).
+- **Review record:** `goldfish_review_report_closed-position.md` (repo root). Its **Appendix A**
+  holds the enumeration of existing tests verified as unaffected (§7).
 
 Claims marked *measured* were run 2026-12-01 against the code at `a4af2e1` or the live row.
 Everything else is a reading of the code at that commit, with the line cited. No performance
@@ -20,7 +20,8 @@ claim here is measured; §8 states the worst case in kind, not in numbers.
 
 **Architecture:** §2 is the failure, §5 is the change list; the resulting flow is
 `in_scope → pair prefetch → resolve_close → (on NoData) probe → shared tail`.
-**Rejected alternatives:** the `*Rejected:*` blocks in §4.
+**Rejected alternatives:** the `*Rejected:*` blocks in §4. Decisions are numbered **D1–D6** and
+defined in §4; §2 and §3 use the labels before they are defined, so read §4 on first pass.
 
 ## 1. Problem statement
 
@@ -58,7 +59,7 @@ reorders the eligible indices. The probe below runs under the caller's strategy;
 could vary by strategy, the probe would answer a different question than the marking loop asks.
 
 There is a second, quieter half of the same ordering error on the undated route, and it is
-**out of scope** (D5, §10.3).
+**out of scope** (D5, §11.3).
 
 ## 3. Goals and non-goals
 
@@ -67,7 +68,7 @@ There is a second, quieter half of the same ordering error on the undated route,
 - **G1.** A report window in which a position is closed produces a document, whether or not a
   **close** is reachable — for a same-currency asset unless the probe itself hits a database
   error, and for a foreign-currency asset provided its FX pair answers at `window.to`
-  (§8, §10.2).
+  (§8, §11.2).
 - **G2.** On the tax-report path, the engine is the only thing that decides whether a position
   is open. Scoped deliberately: `stats_engine` keeps its own model (D4).
 - **G3.** A closed position reports no pricing provenance rather than a provenance that priced
@@ -85,13 +86,15 @@ There is a second, quieter half of the same ordering error on the undated route,
   is `EUR` in a `EUR` portfolio, so `fx_applied` is false (`analytics.rs:944`) and no rate is
   fetched for this asset at all — which is why the failure named `missing_prices` and not
   `missing_rates`.
-- The undated route (D5, §10), `stats_engine`'s daily series (D4, §10), and the pair-prefetch
-  over-refusal (D2, §10).
+- The undated route (D5, §11), `stats_engine`'s daily series (D4, §11), and the pair-prefetch
+  over-refusal (D2, §11).
 
 ## 4. Decisions and rejected alternatives
 
 Each decision names what it rejects. **Implements:** points at a §5 change. A decision whose
 whole content is a **refusal to change** is marked **Refusal:** and names the change it removes.
+D6 is the one documentation decision: it rejects nothing because it changes no behaviour, and its
+`Implements:` pointer is the whole of its obligation.
 
 ### D1 — The engine decides openness; nothing else does
 
@@ -119,12 +122,14 @@ unnecessary: D2's probe calls `replay_at` itself, so there is nothing to predict
 `resolve_close` is called where it is called today. When it returns `NoData`, the report asks
 the engine — with a zero price — whether anything was open at the window end. If nothing was,
 the asset gets a flat row and the report proceeds. If something was, `missing.add_price` fires
-as today. **If the probe itself fails, the probe is inconclusive and today's payload is
-preserved** (`missing.add_price` + `continue`, with a `WARN` line): an unreachable rate must
-not silently re-classify a missing price into a missing rate, which is the exact confusion the
-2026-11-30 release note exists to prevent. Nor may it swallow a database failure into a
-non-retryable 422; the codebase's convention for a deliberately dropped pricing error is
-`eprintln!("WARN: …")` (`analytics.rs:192`).
+as today. **The probe's error arm has two cases, not one.** A `sqlx::Error` is a database
+failure whoever found it, so it is downcast and returned as `ReportError::internal` exactly as
+the `Ok`-path arm does — a database failure must never become a non-retryable 422 naming a
+symbol. Any *other* error means the probe is inconclusive and today's payload is preserved
+(`missing.add_price` + `continue`, with a `WARN` line): an unreachable rate must not silently
+re-classify a missing price into a missing rate, which is the exact confusion the 2026-11-30
+release note exists to prevent. The `WARN` is what makes the deliberate drop traceable, per the
+convention at `analytics.rs:192`; it is not a substitute for the downcast.
 
 Behaviour changes only in the state that currently refuses. An open asset runs `replay()`
 exactly once, as today; a flat asset runs it once too, because the tail consumes the probe's
@@ -141,7 +146,7 @@ not of deciding flatness in advance.
 *Rejected: making the pair prefetch's `NoData` conditional on openness too.* The prefetch
 (`analytics.rs:959-979`) refuses a report whenever the pair is not fresh at `window.to`, even
 when the database already holds every rate the legs need. That is wrong — but it is wrong for
-**open** positions as well as flat ones, so fixing it is a second, larger defect (§10.2), not
+**open** positions as well as flat ones, so fixing it is a second, larger defect (§11.2), not
 a sub-task.
 
 *Rejected: pulling `resolve_close` into the engine so the rule lives next to the lot logic.*
@@ -195,7 +200,7 @@ every day up to the sale, and skipping the fill would value those days at zero �
 provider call must not be able to move a figure on the performance series.
 
 The same block is also **not merely a doomed call** — it silently values a delisted-but-open
-position at zero today. That defect is §10.1 and gets a roadmap entry (§5.3). Nothing in §5
+position at zero today. That defect is §11.1 and gets a roadmap entry (§5.3). Nothing in §5
 fixes it.
 
 **Refusal:** the `stats_engine` provider-call cleanup, and consolidating its scalar quantity
@@ -215,7 +220,7 @@ requires deciding what `AssetTaxSummary.current_price` means for a closed positi
 non-`Option` `Decimal` printed under a `Price` column on the **printable statement**
 (`PortfolioStatement.tsx:80,91`) and in `PortfolioDetail.tsx:377`, whose three candidate
 answers are respectively a 500, a wrong-currency figure, and a fabrication. That decision needs
-its own page. Full statement: §10.3.
+its own page. Full statement: §11.3.
 
 **Refusal:** any change to `calculate_lots`, `undated_summary`, or the undated route's
 `get_price` at `analytics.rs:187`.
@@ -226,15 +231,17 @@ Six user-visible changes, reproduced verbatim in the release note (§5.3):
 
 1. A report that refused now produces, **for windows ending on or after the sale**.
 2. On the dated report — its JSON payload and its CSV rendering — a closed position's
-   `price_date_used`, `price_source` and `fx_rate_date_used` are null. The undated route is
-   untouched (D5); its payload type has no provenance field at all.
+   `price_date_used`, `price_source` and `fx_rate_date_used` are null. `fx_applied` is **not**
+   nulled and stays `true` for a foreign closed position, because its realized figures really
+   are converted (§5.3's `fx_applied` comment). The undated route is untouched (D5); its payload
+   type has no provenance field at all.
 3. `AssetTotals`'s doc comment widens, and `fx_applied` gains one (§5.3), which regenerates two
    CI-diffed artifacts.
 4. **The same symbol still refuses a window ending before its sale**, because there the position
    is open and genuinely needs a mark. The message will not say the window is the variable, so
    the fix can read as flaky.
 5. A flat foreign asset whose FX pair is stale at `window.to` still refuses, via the pre-existing
-   prefetch over-refusal (§10.2).
+   prefetch over-refusal (§11.2).
 6. An asset whose only in-scope transaction is a SPLIT, or a zero-quantity transaction, now
    produces an `asset_totals` entry of zeros with no rows, where today it demands a close.
    Consistent — nothing is open — and new in the payload.
@@ -264,10 +271,17 @@ if !buy_lots.iter().any(|lot| lot.qty > Decimal::ZERO) {
 
 The shape matches the existing empty-window early return (`:925-932`), which likewise returns a
 literal rather than the `fx_rate_date_used` binding declared at `:934`; that binding stays above
-the moved `replay()` call and is unused on this path. `DatedReplay.current_price_base` is a
-non-`Option` `Decimal` read only by this function's lot arithmetic and two unit tests (`:465`,
-`:526`), so the flat case's zero is not a wire value; the flat case is decided from
-`open_lots.is_empty()`, never from this field.
+the moved `replay()` call and is unused on this path. **The nine-line comment at `:935-943`
+documents the `current_price_base` block, so it travels with that block** — moving `replay()`
+above it would otherwise strand the explanation away from the code it explains.
+`DatedReplay.current_price_base` is a non-`Option` `Decimal` read only by this function's lot
+arithmetic and two unit tests (`:465`, `:526`), so the flat case's zero is not a wire value; the
+flat case is decided from `open_lots.is_empty()`, never from this field.
+
+**Fix two stale anchors inside the region being moved** while touching it: the comment at
+`:941-943` cites `replay` as `:621` and `calculate_lots` as `:778`; they are at `:639` and `:795`.
+The drift is pre-existing and 17 lines wide, and a move across the region is the moment to stop it
+compounding.
 
 **§5.1 and §5.2 gate on two expressions of one condition** — here `buy_lots.iter().any(… > 0)`,
 there `replay.open_lots.is_empty()` (produced by the filter at `:976-977`). They agree today.
@@ -277,7 +291,7 @@ date; §9 commit 1's test, asserting `fx_rate_date_used == None`, is the pin aga
 This is what makes a caller-supplied zero harmless. It also means a flat asset never fetches a
 **valuation-date** rate — worth noting at the engine level, though at the report route the pair
 prefetch already refused such an asset first, so no route-level provider call is saved while
-§10.2 stands.
+§11.2 stands.
 
 **One consequence:** for a foreign **open** position, a transaction-date rate error now surfaces
 before the valuation-date one. Only which failure is reached first differs.
@@ -287,7 +301,7 @@ before the valuation-date one. Only which failure is reached first differs.
 At `analytics.rs:984-993`, the `match` that initialises the pricing locals becomes:
 
 ```rust
-let mut (price_date_used, price_source, replay) =
+let (mut price_date_used, mut price_source, replay) =
     match resolve_close(/* unchanged args */).await {
         Ok((c, d, s)) => {
             // Today's `match` on replay_at's result (analytics.rs:995-1017), verbatim,
@@ -315,13 +329,19 @@ let mut (price_date_used, price_source, replay) =
                 Ok(probe) if !probe.open_lots.is_empty() => { missing.add_price(&asset.symbol); continue; }
                 Ok(probe) => (None, None, probe),                 // flat: the tail consumes it
                 Err(e) => {
+                    // D2: a database failure is a database failure whoever found it, so it
+                    // is classified here exactly as the Ok-path arm classifies it. Only a
+                    // non-database failure is "inconclusive".
+                    if let Some(sq) = e.downcast_ref::<sqlx::Error>() {
+                        return Err(ReportError::internal(sq.to_string()));
+                    }
                     eprintln!("WARN: open-lot probe failed for {}: {}", asset.symbol, e);
                     missing.add_price(&asset.symbol); continue;   // inconclusive: today's answer
                 }
             }
         }
-        Err(CloseFailure::Provider(_)) => return Err(/* 503, as today */),
-        Err(CloseFailure::Database(_)) => return Err(/* 500, as today */),
+        Err(CloseFailure::Provider(detail)) => return Err(ReportError::provider(detail)),
+        Err(CloseFailure::Database(detail)) => return Err(ReportError::internal(detail)),
     };
 
 // Uniformity (D3). fx_rate_date_used is already None here for a flat asset, by §5.1.
@@ -347,15 +367,27 @@ fresh-but-short stored-pair state, `build_tax_report`'s doc comment (`analytics.
 records that per-transaction `get_rate` calls fall through to the provider. Bounded by
 transaction count, on a path that already refuses.
 
+**Untested by construction:** no §7 fixture can make the probe fail with a `sqlx::Error`, so the
+downcast branch is not covered by a test. It mirrors `:1008` line for line, which is the argument
+for it; a mutation test would have to break the database mid-request.
+
 ### 5.3 Artifacts this change forces
 
 Release notes are `docs/release-notes/YYYY-MM-DD-slug.md` (four exist); roadmap entries are
 `docs/roadmap/<slug>.md` (three). Shipped notes are historical records: **supersede them with a
-marker line rather than rewriting their bodies.** The marker, placed as the first line after the
-title, is exactly:
+marker line rather than rewriting their bodies.** Two markers, because a roadmap describes a
+diagnosis and not a behaviour:
 
 > **Superseded 2026-12-01:** the behaviour described here changed in
 > `docs/release-notes/2026-12-01-closed-positions-need-no-price.md`.
+
+> **Superseded 2026-12-01:** the diagnosis here is superseded by
+> `docs/superpowers/specs/2026-12-01-closed-position-pricing-design.md`.
+
+**Placement:** a blank line after the H1, then the marker blockquote. Where a file already opens
+with a blockquote or a status line — `2026-11-09-tax-report.md:3-6` carries an as-of note and
+`docs/roadmap/pricing-identity.md:3` already reads "Status: **superseded by a spec.**" — the new
+marker goes **above** the existing one, so the most recent supersession reads first.
 
 - **New: `docs/release-notes/2026-12-01-closed-positions-need-no-price.md`** — states D6's six
   changes, including what still refuses (items 4 and 5) so the fix does not read as flaky.
@@ -365,16 +397,23 @@ title, is exactly:
 - **Supersede marker on `docs/release-notes/2026-11-09-tax-report.md`.** It states as standing
   behaviour that "each row says where its price came from… `price_date_used` is the date of the
   close that actually priced the asset". Null provenance for closed positions falsifies that.
-- **New: `docs/roadmap/delisted-open-position-valuation.md`** — §10.1, the most consequential
+- **New: `docs/roadmap/delisted-open-position-valuation.md`** — §11.1, the most consequential
   finding in this document.
 - **Supersede marker on `docs/roadmap/pricing-identity.md`**, which frames this refusal as the
   identity problem; §15 of the sibling spec established it is not.
-- **Amend `ReportControls.tsx:114-115`.** The sentence tells the user, for any `missing_prices`
-  422, "Changing the dates or the strategy will not produce it." After this change, moving the
-  window past the sale *does*. Delete `"the dates or"`, leaving "Changing the strategy will not
-  produce it" — true before and after. No existing frontend test pins that sentence
-  (`ReportControls.test.tsx` asserts only the symbol-list and `EUR→USD` fragments), so §7 owes
-  one new assertion that the amended line renders.
+- **Amend `frontend/src/components/ReportControls.tsx:114-115`.** The sentence tells the user,
+  for any `missing_prices` 422, "Changing the dates or the strategy will not produce it." After
+  this change, moving the window past the sale *does*. Delete `"the dates or"`, leaving
+  "Changing the strategy will not produce it" — true before and after — and **close the resulting
+  double space**. Amend the test at `frontend/src/test/components/ReportControls.test.tsx:168`
+  rather than adding a parallel case: `:180` already asserts
+  `getByText(/no price or rate for what is listed/i)`, which matches the *first* clause of the
+  same `<p>` and survives the edit untouched, so the new assertion must target the amended clause
+  and assert the old wording is absent. That test's name and comment
+  (`:169-171`) also go stale once the sentence stops mentioning dates.
+- **Amend the developer comment at `ReportControls.tsx:102-104`**, which states the same
+  falsified claim eight lines above the string being edited ("changing the dates or the strategy
+  will not help"), and the mirror in `ReportControls.test.tsx:169-171`.
 - **Replace the `AssetTotals` doc comment verbatim** (`schemas.rs:427-428`, reproduced at
   `openapi.json:1635` and `api.d.ts:249-250`). Current: *"The close that priced this asset, and
   the date it actually came from. Null when the asset has no transaction at or before the window
@@ -388,6 +427,11 @@ title, is exactly:
   converted, at transaction-date rates — but the reading must be written down: *"The asset's
   currency differs from the portfolio base, so its realized figures are converted. Not an
   assertion that a valuation-date rate was used; see `fx_rate_date_used`."*
+- **Amend the two in-repo comments that assert the invariant this change relaxes**, or a later
+  reader will "restore" it: `tax_report_test.rs:580-582` ("`fx_applied` is true and
+  `fx_rate_date_used` is non-null… the cell that lies") and its mirror doc comment at
+  `tax_report_test.rs:642-644` ("the two provenance cells must never disagree"). Comment-only
+  edits, in the file §7 is already touching.
 - **Regenerate both artifacts:** `cargo run --bin backend_rust -- --print-openapi >
   ../docs/openapi/openapi.json` (from `backend_rust/`, CI-diffed at `ci.yml:240`) and
   `npm run generate-types` (CI-diffed at `ci.yml:351`).
@@ -426,8 +470,9 @@ a row that says "no close needed" is the truth.
 
 - **The regression test for this bug.** A **same-currency** asset (as the live case is) with a
   buy and a sell, against the default offline mock, which 404s every symbol
-  (`tests/common/mod.rs:105-107`, `build_rocket`; `src/test_provider.rs:69-73` maps 404 to
-  `NoData`). Assert the report **succeeds**, carries the realized figure, and reports
+  (`tests/common/mod.rs:105-107`, `build_rocket`; the offline mock's `start()` at
+  `src/test_provider.rs:69-73` answers every symbol 404, which `classify_chart_failure` at
+  `currency_service.rs:329-332` maps to `NoData`). Assert the report **succeeds**, carries the realized figure, and reports
   `price_source: null`. **Also assert `report.totals.realized_in_window` and
   `realized_cumulative`** — the asset-level assertion alone would pass while the rollup silently
   dropped the figure. New test in `tests/tax_report_test.rs`.
@@ -439,26 +484,38 @@ a row that says "no close needed" is the truth.
   become null, and the still-open asset keeps `price_date_used == "2024-06-28"`. The test's
   purpose — that a non-trading day reports the close it used — survives for the asset that still
   has one. A second test would assert the same thing twice.
-- **The inconclusive-probe test.** A **foreign-currency, still-open** asset whose close is
-  unreachable, with the FX pair seeded **fresh at `window.to` but with no pair row within
+- **The inconclusive-probe test — a guard, not a red-green test.** Like
+  `an_unpriceable_symbol_is_a_422_that_names_the_symbol`, it passes before the change too; its
+  job is to fail if the arm is mis-written, and it is listed here so nobody reads commit 2's plan
+  as uniformly fail-before. A **foreign-currency, still-open** asset whose close is unreachable,
+  with the FX pair seeded **fresh at `window.to` but with no pair row within
   `PRICE_WINDOW_FRESH_DAYS` of any transaction date**. Both halves are required: without the
   pair the prefetch (`analytics.rs:959-979`) refuses first and the payload is `missing_rates`,
   not `missing_prices`; with the pair fresh at the transaction dates the probe **succeeds** and
-  the ordinary open-asset branch answers, leaving the inconclusive arm untested. In this state
-  the probe's per-transaction `get_rate` misses the database, falls to the 404 mock, and returns
-  `no_rate_error`. Assert `missing_prices` names the symbol and `missing_rates` is empty — which
-  fails if the arm is written as `missing.add_rate`, the confusion D2 exists to prevent.
-- **The FX case.** A foreign-currency asset, flat at the window end, reusing `fx_fixture`
-  (`tax_report_test.rs:547`) made flat — it already seeds every date the probe needs, and
-  seeding only near `window.to` would produce `missing_rates` instead of a 200. The window's
-  `from` must be at or before the sell date, or the CSV bullet below has no sell rows. Assert
-  success and `fx_rate_date_used: null`. Note what this does *not* test: it cannot test "the
-  valuation-date rate is unreachable while the legs' rates are available", because the prefetch
-  and `get_rate`'s database path (`rate_from_db`, `currency_service.rs:564`, freshness at `:595`)
-  both require a stored row near the date asked about, so that state is not constructible at the
-  route.
-- **The CSV assertion.** The **FX** flat asset above through `report_csv.rs`: the
-  `price_date_used`, `price_source` and `fx_rate_date_used` cells are empty for its sell rows
+  the ordinary open-asset branch answers, leaving the arm untested. In this state the probe's
+  per-transaction `get_rate` misses the database, falls to the 404 mock, and propagates
+  `PricingError::NoData` (`currency_service.rs:329-332`, via the `?` at `:536`) — **not**
+  `no_rate_error`, which is only produced when the provider *succeeds* with an unusable series.
+  Assert `missing_prices` names the symbol and `missing_rates` is empty.
+- **The FX case.** A foreign-currency asset, flat at the window end. **`fx_fixture`
+  (`tax_report_test.rs:547`) is not edited** — it is shared with
+  `a_dated_fx_report_converts_to_base_currency_and_reports_the_rate_date_it_used`, which asserts
+  `market_value 468.0`, `cost_basis 348.0`, `unrealized_at_end 120.0` and an `OPEN_LOT` row of 4
+  units, all of which flattening would zero or null. Call `fx_fixture` from the **new** test and
+  then **sell the remaining 4 units on the existing 2024-03-08 sell date** — a new transaction
+  date is not allowed, because the pair rows are 2024-01-02 / 2024-03-08 / 2024-03-28 and
+  `PRICE_WINDOW_FRESH_DAYS = 4`, so a sell on any other date re-creates the `missing_rates`
+  failure. The window's `from` must be at or before 2024-03-08 or the CSV bullet has no sell
+  rows. Assert success and `fx_rate_date_used: null`. Note what this does *not* test: it cannot
+  test "the valuation-date rate is unreachable while the legs' rates are available", because the
+  prefetch and `get_rate`'s database path (`rate_from_db`, `currency_service.rs:564`, freshness
+  gate at `:596`) both require a stored row near the date asked about, so that state is not
+  constructible at the route.
+- **The CSV assertion — and it must live in `tax_report_test.rs`.** `fx_fixture` is private to
+  that test binary, so the CSV check cannot be written in `report_csv_test.rs` (whose own
+  `csv_fixture` at `:53` is same-currency and whose asset is **open** at 2024-06-30). Issue the
+  same request with `&format=csv` from the new FX test and parse it there. Assert the
+  `price_date_used`, `price_source` and `fx_rate_date_used` cells are empty for the sell rows
   (`report_csv.rs:35` headers, `:139-141` rendering). It must be the FX fixture: for a
   same-currency asset `fx_rate_date_used` is already `None` today, so the third cell proves
   nothing.
@@ -466,10 +523,17 @@ a row that says "no close needed" is the truth.
   classified flat and silently valued at zero. That guard already exists:
   `an_unpriceable_symbol_is_a_422_that_names_the_symbol` (`tax_report_test.rs:864`) uses a
   buy-only, still-open `GTQ1` fixture and asserts the 422. It must keep passing unchanged.
-- **The SPLIT-only case.** An asset whose only in-scope transaction is a SPLIT: assert an
-  `asset_totals` entry of zeros with no rows and no refusal (D6 item 6).
+- **The partial-sell guard (D6 item 4).** The existing guard is buy-only, so it cannot see a
+  flatness rule that treats "this asset has sold at least once" as flat. Add one case on the
+  regression fixture — buy 10, sell 4, **window ending before the sell** — asserting the 422
+  persists. This is the only test of the spec's most user-visible caveat.
+- **The SPLIT-only case.** An asset whose only in-scope transaction is a SPLIT, **with no prices
+  seeded** so the close is unreachable: assert an `asset_totals` entry of zeros with no rows and
+  no refusal (D6 item 6). With prices seeded today's code already emits that shape, so a seeded
+  fixture would pass before the change and prove nothing. The zero-quantity half of D6 item 6 is
+  the same branch (a zero-qty lot fails `qty > ZERO`) and is not separately tested.
 - **Existing tests that change:** only the uniformity case above. No other existing expectation
-  changes; the enumeration of what was checked and found unaffected is in the review record.
+  changes; the enumeration is **Appendix A** of `goldfish_review_report_closed-position.md`.
 - **Frontend:** the amended `ReportControls` line, with an assertion that it renders; then
   `npm run generate-types`, `npm run lint`, `npm test`, alongside the `api.d.ts` diff.
 - All eleven backend gates from `AGENTS.md`. No migration, so no `.sqlx` regeneration and no
@@ -483,7 +547,7 @@ a row that says "no close needed" is the truth.
   place rather than papered over with a zero. Mitigation: D6's release note says so explicitly.
 - **A flat foreign-currency asset whose pair is stale at `window.to` still fails**, via the
   prefetch, even when the database could answer every leg. Pre-existing, unchanged, and larger
-  than it looks because it also refuses **open** positions — §10.2.
+  than it looks because it also refuses **open** positions — §11.2.
 - **An open foreign asset with an unreachable close now pays a full per-transaction rate sweep
   before being refused**, where today it was refused before any rate work. In the fresh-but-short
   state each of those calls is an HTTP round-trip with `fetch_with_retry` retries, not an
@@ -497,7 +561,7 @@ a row that says "no close needed" is the truth.
   defensible only because `fx_applied` describes the realized conversion, not the mark — which is
   why §5.3 requires the doc comment rather than leaving the reading implicit.
 - **`stats_engine` still silently values a delisted-but-open position at zero**, moving `twr`
-  (§10.1). Unfixed, and larger in consequence than what this change fixes. Mitigation: §5.3's
+  (§11.1). Unfixed, and larger in consequence than what this change fixes. Mitigation: §5.3's
   roadmap entry so it outlives this document.
 
 ## 9. Landing order
@@ -507,15 +571,20 @@ One PR, two commits; **each commit must pass all eleven gates on its own.**
 1. §5.1 inside `replay_at`, plus a `replay_at` unit test in the existing `mod tests` in
    `tax_engine.rs`, on a **foreign flat** fixture — pair rows at the transaction dates, none near
    the valuation date — asserting `Ok`, `open_lots.is_empty()`, `current_price_base == ZERO` and
-   `fx_rate_date_used == None`. The existing `priced_pool()` helper does not produce this shape;
-   seed the pair rows inline. A same-currency fixture would pass before the change, since
-   `fx_rate_date_used` is already `None` there. The fixture does reach the mock provider, which
-   404s rather than refusing the connection — that is what keeps it inside the no-network rule.
-   Commit 1 alone breaks no existing route test.
+   `fx_rate_date_used == None`. Use the existing `seed_fx(&pool, symbol, &[(date, price)])` helper
+   (`tax_engine.rs:45-57`) for the pair rows; `priced_pool()` (`:41-43`) is only a migrated test
+   pool and produces no shape. A same-currency fixture would pass before the change, since
+   `fx_rate_date_used` is already `None` there. **Before** commit 1 this fixture reaches the mock
+   provider and 404s, which is what makes the `Ok` assertion fail-first and keeps it inside the
+   no-network rule; **after** it, the early return means no provider call happens at all.
+   Commit 1 also carries the `fx_applied` doc comment (§5.3), since §5.1 alone is what creates the
+   `fx_applied: true` / `fx_rate_date_used: null` pairing, and the two stale anchors at
+   `tax_engine.rs:941-943`. Commit 1 alone breaks no existing route test.
 2. §5.2 at the report call site, plus §7's regression test (with the `report.totals` assertion),
-   the inconclusive-probe test, the FX test, the CSV assertion, the SPLIT-only case, the amended
-   expectation in `a_window_end_on_a_non_trading_day_reports_the_close_it_used`, the
-   `ReportControls` copy edit and its assertion, and §5.3's artifacts. This is where
+   the inconclusive-probe guard, the FX test, the CSV assertion, the partial-sell guard, the
+   SPLIT-only case, the amended expectation in
+   `a_window_end_on_a_non_trading_day_reports_the_close_it_used`, the `ReportControls` copy edit
+   with its amended test at `ReportControls.test.tsx:168`, and §5.3's artifacts. This is where
    `No price for GTQ1` stops.
 
 ## 10. Deployment, rollback, and confirmation
@@ -523,14 +592,24 @@ One PR, two commits; **each commit must pass all eleven gates on its own.**
 - **Deploy.** One PR, squash-merged; no migration, no configuration, no ordering constraint with
   any other service. The regenerated `openapi.json` and `api.d.ts` ship in the same commit as the
   code that changes them.
-- **Rollback.** Revert the merge commit. Three fields revert to non-null-only, the two supersede
-  markers and the two new documents revert with it, and the `ReportControls` sentence reverts to
-  its current wording. Nothing persists a state that a revert cannot undo.
+- **Rollback.** Revert the merge commit. `price_date_used` and `price_source` revert to being
+  non-null whenever a close was resolved (`fx_rate_date_used` is already null today for every
+  same-currency asset — `tax_report_test.rs:647` pins it), the **three** supersede markers and
+  the two new documents revert with it, and the `ReportControls` sentence reverts to its current
+  wording. **Trigger:** any dated report whose totals differ from its own pre-change run, or any
+  500 from the dated route.
+- **What a revert does not undo.** This change introduces no new persisted state, but report runs
+  upsert provider series into `historical_prices` (`currency_service.rs:538-540`), so any pair
+  row the probe fetched survives a revert. That is pre-existing behaviour, not new, and it cannot
+  change a figure — only whether a later report needs the network.
 - **Post-deploy confirmation.** Re-run the report that motivated this change against the live
-  portfolio on titan — the 2022-and-later window containing the `GTQ1` position — and attach the
-  produced CSV to the PR or the merge record. G1 is not satisfied until that file exists; no
-  number on it should differ from the same report run before the change, because the position
-  contributes realized figures only.
+  portfolio on titan — the window containing the `GTQ1` position — and attach the produced CSV to
+  the merge record. **There is no pre-change document to diff it against: that window answers 422
+  today, which is the whole point of the change.** So the check is stated directly instead: the
+  `GTQ1` rows' realized figures equal the undated route's `realized_pnl` for that asset (which
+  already reports it today), its `market_value`, `cost_basis` and `unrealized_at_end` are 0, and
+  every **other** asset's figures are unchanged against a pre-change report of a window that did
+  succeed. G1 is not satisfied until that file exists.
 
 ## 11. Follow-ups this document records and does not fix
 

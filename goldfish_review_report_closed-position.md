@@ -483,3 +483,134 @@ Recorded here so a later pass does not re-measure it.
 
 Convergence counter: **0 clean rounds, cap reached.** Next step is the operator's call, not
 another automatic fanout.
+
+---
+
+# Appendix A — existing tests verified unaffected (round 6)
+
+The spec's §7 delegates its "no other existing expectation changes" claim to this file. Round 5
+wrote that delegation and never wrote the content, which three reviewers flagged as a dangling
+pointer. This is that content, assembled from the independent checks of round 6 reviewers 1, 2 and
+4 — each grepped `tests/` for `price_date_used|price_source|fx_rate_date_used|PriceSource` and
+reached the same conclusion.
+
+**Route-level provenance assertions exist in exactly two places**, both in `tax_report_test.rs`:
+`:480/:481/:483-485` (`a_window_end_on_a_non_trading_day_reports_the_close_it_used`) — the one test
+the spec changes — and `:607/:610/:630/:637-639`
+(`a_dated_fx_report_converts_to_base_currency_and_reports_the_rate_date_it_used`), whose asset has
+4 units open and is therefore unaffected.
+
+| Test | Why it is unaffected |
+| --- | --- |
+| `the_window_selects_the_sells_but_not_the_lots_behind_them` | asserts no provenance cell |
+| `a_dated_report_sums_its_own_rows_and_agrees_with_the_undated_summary` (`:306`) | asserts realized figures only; undated route untouched (D5) |
+| `a_same_currency_asset_never_reports_a_rate_date` (`:647`, assert `:661`) | `fx_rate_date_used` is already `None` for same-currency, before and after |
+| `a_missing_fx_pair_is_a_422_that_names_the_pair_not_a_symbol` | exits at the pair prefetch, before `resolve_close` |
+| `a_provider_outage_is_still_a_503_and_names_no_symbol` | exits at the `CloseFailure::Provider` arm |
+| `the_deadline_fails_closed_instead_of_returning_a_partial_report` (`:840`) | `Duration::ZERO` trips the pre-existing guard before the probe |
+| `an_unpriceable_symbol_is_a_422_that_names_the_symbol` (`:864`) | same-currency, buy-only, so the probe finds open lots and the payload is byte-identical |
+| `a_window_with_no_rows_is_a_header_and_nothing_else` (`report_csv_test.rs:453`) | asserts `realized_cumulative != 0`; no provenance cell |
+| `report_csv_test.rs` `csv_fixture` (`:53`) | buys 30 units 2024-06-01, open at 2024-06-30, so cells stay non-null |
+| `fx_pricing_test.rs:114`, `:173` | call `calculate_lots` directly, which this change does not touch (D5) |
+| `tax_engine.rs:465`, `:496`, `:526`, `:560` | direct `replay_at`/`calculate_lots` unit tests; each holds an open lot or is USD/USD |
+| constructor tests at `tax_report_test.rs:136`, `:175`, `:221` | build rows directly, do not go through the route |
+
+Supporting facts: `replay_at` has exactly one production caller (`analytics.rs:995`), so §5.1's
+blast radius is one call site; `frontend/src/types.ts:185-200` already types all three provenance
+fields `| null`, so no hand-written frontend type change is owed; `check_pricing_seam.sh` bans only
+`CurrencyService::new()` outside `src/main.rs`, so a test using `crate::offline_pricing_service()`
+satisfies it.
+
+---
+
+# Round 6 — 2026-12-02
+
+Five reviewers again, but reviewer 5 (`egm-zoom-out`, `0589bb30`) **timed out at 30 minutes with no
+report** and was resumed as `2f1f53b6` with instructions to deliver from what it had already
+verified. It did, marked its unverified checks as such, and its resumed report is included below.
+
+| Reviewer | Blockers | Majors | Nits |
+| --- | --- | --- | --- |
+| design_critic | 1 | 7 | 8 |
+| codebase_details | 1 | 7 | 7 |
+| structural | 2 | 5 | 5 |
+| implementation_readiness | 0 | 4 | 7 |
+| zoom_out (resumed) | 2 | 3 | 4 |
+| **Total** | **6** | **26** | **~31** |
+
+**NOT CLEAN — and every blocker and major this round was a defect created by round 5's own edits.**
+That is the round's real finding, and reviewer 5 named it: *"Rounds 4–6 produced only defects
+created by the previous round's edit — the loop is now perturbing the document faster than it
+improves it."*
+
+**The six blockers were two events, replicated:**
+
+1. **The §10 insertion broke 13–14 internal pointers** (four reviewers independently). Round 5
+   inserted `## 10. Deployment` and pushed Follow-ups to §11 without renumbering a single
+   reference. The damaging one: §5.3 told the implementer to create the roadmap file from "§10.1",
+   which now resolves to the *Deploy* bullet — followed literally, an empty roadmap file. Fixed by
+   renumbering all pointers to §11.x and verifying zero `§10` references remain.
+2. **The probe `Err` arm did what D2 forbids** (reviewers 4 and 5). Round 5 added a `WARN` to
+   satisfy the "no trace" half of a round-5 finding and left the "classification" half: the
+   catch-all converted a `sqlx::Error` into a non-retryable 422 naming a symbol, in the same
+   snippet whose comment explains why that is wrong. **Decided:** the probe arm downcasts
+   `sqlx::Error` → `ReportError::internal` exactly as the `Ok`-path arm does, then treats anything
+   else as inconclusive. Noted as untestable by construction — no fixture can force a database
+   error mid-probe — with the mirror-to-`:1008` argument stated instead.
+
+**Other repairs, all convergent:**
+
+- **The post-deploy check had a baseline that cannot exist** (reviewers 2, 4, 5): it asked for a
+  diff against the pre-change report, and that report answers 422 — the entire premise of the
+  document. Rewritten to state the invariant directly: `GTQ1`'s realized figures equal the undated
+  route's, its market value/cost basis/unrealized are 0, other assets unchanged against a window
+  that did succeed.
+- **`fx_fixture` cannot be "made flat"** (reviewers 1, 2, 4, 5): it is shared with a money test
+  asserting `market_value 468.0`, `cost_basis 348.0`, `unrealized_at_end 120.0` and a 4-unit
+  `OPEN_LOT`. Now: call it from the new test and sell the remaining 4 units **on the existing
+  2024-03-08 date**, since a new date breaks `PRICE_WINDOW_FRESH_DAYS = 4`.
+- **The CSV assertion could not cross the test-binary boundary** — `fx_fixture` is private to
+  `tax_report_test.rs`. Moved into that binary with `&format=csv`.
+- **The enumeration I claimed to move but never wrote** (reviewers 1, 2, 3, 5). Written as
+  **Appendix A** of this file, sourced from the three reviewers who independently grepped for
+  provenance assertions and agreed, and the spec now points at it by name.
+- **`no_rate_error` was the wrong error** (reviewers 1, 2): a 404 propagates `PricingError::NoData`
+  via `classify_chart_failure` (`currency_service.rs:329-332`); `no_rate_error` only occurs when
+  the provider *succeeds* with an unusable series.
+- **`ReportControls.test.tsx:180` does pin the paragraph being edited** — by its first clause, so
+  the edit survives, but the spec's stated reason ("no test pins it") was false. Now: amend the
+  test at `:168` rather than adding a parallel case, and note the whitespace and the stale
+  developer comment at `ReportControls.tsx:102-104`.
+- `seed_fx` (`tax_engine.rs:45-57`) already exists and does exactly what the spec told the
+  implementer to hand-roll.
+- The SPLIT-only test would have been a no-op with prices seeded; the inconclusive-probe test is
+  now labelled a guard rather than a red-green test; a partial-sell guard was added, since the
+  existing buy-only guard cannot see a "has sold at least once" over-skip.
+- Two in-repo comments that assert the now-relaxed `fx_applied` invariant are added to §5.3, plus
+  the pre-existing 17-line anchor drift at `tax_engine.rs:941-943`, and the sibling spec's
+  `975-999` → `976-999` drift that round 5 cited as proof of duplication and then left in place.
+
+**Reviewer claims checked and rejected:** implementation_readiness again claimed
+`schemas.rs`'s `Option` trio is at `568-570` and `stats_engine`'s per-date loop at `246`; both are
+wrong for the third round running (`:568` is `asset: &Asset`; `:245` is `for &date in &dates`).
+structural's claim that `analytics.rs:1019-1021` is not the `in_window` closure is also wrong — it
+is.
+
+**Size: 550 → 629 lines. It grew by 79.** Stated plainly because round 5's record claimed a shrink
+that had not happened. The growth is the probe downcast, the two markers, the fixture mechanics,
+the partial-sell test and the §5.1 comment/anchor instructions — all of it content reviewers
+demanded, none of it design.
+
+**Reviewer 5 reversed its own round-5 demand for the deduplication cut**, and its reasoning was
+adopted over structural's: *"a large re-flow is precisely what produces pointer breakage of the B2
+kind. Freeze the structure."* The ~50-line deferred-defect dedup is therefore **deliberately not
+done**, recorded as a decision rather than an oversight.
+
+**Stopping rule adopted from reviewer 5:** stop the fanout after this round's repairs; verify by a
+diff-only re-read of the touched regions; replace the next review with a post-implementation diff
+review where the tests actually run. Its distance estimate: ~1 engineer-day, and its observation
+that the spec is not the bottleneck — the fixture anchor arithmetic
+(`PRICE_WINDOW_FRESH_DAYS` / `FX_LOOKBACK_DAYS` / `FX_SERIES_WINDOW_DAYS`) has been re-specified
+three consecutive rounds and will be settled by running tests, not by reading prose again.
+
+Convergence counter: **0 clean rounds.** Round 6 was the operator's explicit call beyond the cap.

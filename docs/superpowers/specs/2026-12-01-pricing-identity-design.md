@@ -807,7 +807,7 @@ delisting. It is not an identity failure, and no resolver in this document fixes
    document, and the UI prints `No price for GTQ1`
    (`frontend/src/components/ReportControls.tsx:91`).
 5. **The close is never used.** `replay_at` spends `current_price` only on `market_value`
-   and `unrealized_gain_loss` of **open** lots (`tax_engine.rs:975-999`). Realized P&L comes
+   and `unrealized_gain_loss` of **open** lots (`tax_engine.rs:976-999`). Realized P&L comes
    from `replay()`, which takes no price parameter at all (`tax_engine.rs:639-647`). A flat
    position has no open lots, so the missing close
    contributes nothing to any figure on the report.
