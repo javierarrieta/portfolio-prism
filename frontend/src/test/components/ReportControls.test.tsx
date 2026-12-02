@@ -165,11 +165,12 @@ describe('TaxReportTable', () => {
     expect(screen.getByTestId('total-realized-in-window')).not.toHaveTextContent('1,800.00')
   })
 
-  it('does not blame the dates when the server named what is missing', () => {
+  it('says widening the window past a sale can produce a missing price', () => {
     // Two different 422s reach the same panel. When the response listed missing symbols or
-    // pairs, the window cannot help -- the price or rate is not there -- and telling the
-    // user otherwise sends them fiddling with a control that is not even on this tab.
-    // Widening the window past a sale is the exception, and the copy no longer denies it.
+    // pairs, the price or rate is not there and the strategy cannot conjure it. A missing
+    // *price* is the one exception the window can fix: widen it past the sale and the
+    // position is flat, and a flat position needs no close. The copy says so -- but only
+    // for prices, because a wider window never supplies a missing pair rate.
     renderControls({
       error: {
         error: 'no price or rate exists at or before the requested date',
@@ -179,8 +180,24 @@ describe('TaxReportTable', () => {
     })
     expect(screen.getByText(/no price or rate for what is listed/i)).toBeInTheDocument()
     expect(screen.getByText(/changing the strategy will not produce it/i)).toBeInTheDocument()
+    expect(screen.getByText(/widening the window past a sale can/i)).toBeInTheDocument()
     expect(screen.queryByText(/changing the dates or the strategy/i)).toBeNull()
     expect(screen.queryByText(/the dates or the strategy have to change/i)).toBeNull()
+  })
+
+  it('offers the widening sentence for a missing price only, never for a missing rate', () => {
+    // A wider window answers nothing about a missing pair rate: the rate lookup runs at the
+    // transaction dates regardless of the window, so offering the widening sentence here
+    // would send the user fiddling with a control that cannot help.
+    renderControls({
+      error: {
+        error: 'no price or rate exists at or before the requested date',
+        missing_prices: [], missing_rates: [{ from: 'USD', to: 'EUR' }],
+        missing_prices_total: 0, missing_rates_total: 1, retryable: false,
+      },
+    })
+    expect(screen.getByText(/changing the strategy will not produce it\./i)).toBeInTheDocument()
+    expect(screen.queryByText(/widening the window past a sale can/i)).toBeNull()
   })
 
   it('does blame the window when nothing was listed', () => {
