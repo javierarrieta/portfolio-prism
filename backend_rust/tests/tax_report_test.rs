@@ -1048,3 +1048,86 @@ async fn a_closed_position_needs_no_close() {
     assert_ne!(report["totals"]["realized_cumulative"], "0");
     assert_ne!(report["totals"]["realized_in_window"], "0");
 }
+
+#[tokio::test]
+async fn a_window_ending_before_the_sale_still_refuses() {
+    // D6 item 4. The same holding that now produces a report for a window ending after
+    // the sale still refuses one ending before it, because there the position is open and
+    // genuinely needs a mark. The existing guard is buy-only, so it cannot see a flatness
+    // rule that treats "has sold at least once" as flat; this one can.
+    let (pool, user) = db_with_user("a_window_ending_before_the_sale_still_refuses").await;
+    let port_id = common::seed_portfolio(&pool, user, "Half Sold", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "GONE", "Gone Corp").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2022-01-03T00:00:00Z").await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 150.0, 0.0, "2022-02-04T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-02-03"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity, "6 units are still open on 2022-02-03");
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    assert_eq!(body["missing_prices"], serde_json::json!(["GONE"]));
+    assert_eq!(body["retryable"], false);
+}
+
+#[tokio::test]
+async fn a_split_only_asset_is_flat_and_needs_no_close() {
+    // D6 item 6. A SPLIT creates no lot and consumes none, so nothing is open and no close
+    // is needed. No prices are seeded: with a reachable close today's code already emits
+    // this shape, so a seeded fixture would pass before the change and prove nothing.
+    let (pool, user) = db_with_user("a_split_only_asset_is_flat_and_needs_no_close").await;
+    let port_id = common::seed_portfolio(&pool, user, "Split Only", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "SPLTT", "Split Only Corp").await;
+    common::seed_transaction_at(&pool, asset, "SPLIT", 2.0, 1.0, 0.0, "2024-03-01T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let report: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = report["asset_totals"].as_array().unwrap();
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0]["symbol"], "SPLTT");
+    assert_eq!(totals[0]["market_value"], "0");
+    assert_eq!(totals[0]["price_source"], serde_json::Value::Null);
+    assert!(report["rows"].as_array().unwrap().is_empty(), "nothing was sold and nothing is open");
+}
+
+#[tokio::test]
+async fn an_unreachable_rate_does_not_turn_a_missing_price_into_a_missing_rate() {
+    // D2's rule, stated as a guard: this payload is today's, and it must stay today's. The
+    // seeding has two halves and both are required. The pair row near `to` satisfies the
+    // route's prefetch (`stored_window_is_fresh` against the window end). No pair row near
+    // the transaction date makes the probe's own `get_rate` miss the database and take the
+    // offline mock's 404, which is what forces the probe to fail at all — with a fresh row
+    // at the transaction date the probe would succeed and the ordinary open-asset branch
+    // would answer instead, leaving this arm untested.
+    let (pool, user) =
+        db_with_user("an_unreachable_rate_does_not_turn_a_missing_price_into_a_missing_rate").await;
+    let port_id = common::seed_portfolio(&pool, user, "Probe", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "PROBE", "Probe Corp", "USD").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    common::seed_price(&pool, "USDEUR=X", day("2024-06-28"), "0.9000").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity);
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    assert_eq!(body["missing_prices"], serde_json::json!(["PROBE"]), "the symbol, not the pair");
+    assert_eq!(body["missing_rates"], serde_json::json!([]), "a missing price must not become a missing rate");
+}
