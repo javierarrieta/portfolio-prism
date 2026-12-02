@@ -1,5 +1,8 @@
 # Dated tax report: a CSV and a page for a window you choose
 
+> **Superseded 2026-12-01:** the behaviour described here changed in
+> `docs/release-notes/2026-12-01-closed-positions-need-no-price.md`.
+
 > **The test counts in this note are as-of 2026-11-09 and are not maintained.** The backend
 > suite, the access-gate handler count and the frontend suite have all grown since; the
 > live numbers are whatever `cargo test`, `bash scripts/check_access_gate.sh` and
