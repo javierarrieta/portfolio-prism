@@ -240,14 +240,21 @@ export interface components {
       asset_id: number;
       asset_type: string;
       cost_basis: string;
+      /**
+       * @description The asset's currency differs from the portfolio base, so its realized figures are
+       * converted at their transaction-date rates. Not an assertion that a valuation-date
+       * rate was used: a flat position converts its realized legs and marks nothing, so
+       * this is `true` beside a null `fx_rate_date_used`.
+       */
       fx_applied: boolean;
       /** Format: date */
       fx_rate_date_used?: string | null;
       market_value: string;
       /**
        * Format: date
-       * @description The close that priced this asset, and the date it actually came from. Null when
-       * the asset has no transaction at or before the window end, so no close was needed.
+       * @description The close that priced this asset, and the date it actually came from. Null when no
+       * close was needed — either the asset has no transaction at or before the window end,
+       * or it has no open position there.
        */
       price_date_used?: string | null;
       price_source?: components["schemas"]["PriceSource"] | null;

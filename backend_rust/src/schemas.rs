@@ -290,13 +290,18 @@ pub struct DatedReplay {
     pub open_lots: Vec<DatedLot>,
     pub sell_breakdowns: Vec<SellBreakdown>,
     /// The base-currency price the open lots were valued at. The report sums lot values
-    /// and never multiplies this by a quantity of its own.
+    /// and never multiplies this by a quantity of its own. `ZERO` when nothing is open —
+    /// no lot consumed it, so no valuation-date rate was fetched either.
     pub current_price_base: Decimal,
-    /// The date whose close priced the market value, or `None` when no conversion
-    /// happened. Compared case-insensitively, matching `get_rate`'s own identity rule —
+    /// The date whose close priced the market value, or `None` when no conversion priced
+    /// anything. Compared case-insensitively, matching `get_rate`'s own identity rule —
     /// an asset stored as `"usd"` in a `"USD"` portfolio needs no conversion and must not
     /// report one. Reports the date of the row that actually produced the rate, which
     /// `select_rate` may answer with an earlier date than the one requested.
+    ///
+    /// `None` does **not** mean no conversion happened: a flat position's realized legs
+    /// are converted at their transaction dates, and this field is null because nothing
+    /// was *marked*. That is the one case where `fx_applied` is true beside a null here.
     pub fx_rate_date_used: Option<NaiveDate>,
 }
 
@@ -424,11 +429,16 @@ pub struct AssetTotals {
     pub market_value: Decimal,
     #[serde(with = "decimal_json")]
     pub cost_basis: Decimal,
-    /// The close that priced this asset, and the date it actually came from. Null when
-    /// the asset has no transaction at or before the window end, so no close was needed.
+    /// The close that priced this asset, and the date it actually came from. Null when no
+    /// close was needed — either the asset has no transaction at or before the window end,
+    /// or it has no open position there.
     pub price_date_used: Option<NaiveDate>,
     pub fx_rate_date_used: Option<NaiveDate>,
     pub price_source: Option<PriceSource>,
+    /// The asset's currency differs from the portfolio base, so its realized figures are
+    /// converted at their transaction-date rates. Not an assertion that a valuation-date
+    /// rate was used: a flat position converts its realized legs and marks nothing, so
+    /// this is `true` beside a null `fx_rate_date_used`.
     pub fx_applied: bool,
     /// A SPLIT dated on or before the window end was applied to the lots in scope.
     pub split_applied: bool,

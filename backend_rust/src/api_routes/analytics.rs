@@ -830,6 +830,34 @@ pub(crate) fn normalize_strategy(strategy: Option<&str>) -> String {
     }
 }
 
+/// Why a `replay_at` call failed, shared by the two arms that run one -- the
+/// resolved-close arm and the open-lot probe. They answer the first two identically;
+/// only what `Rate` means for the report differs, so that arm stays at each call site.
+enum ReplayFailure {
+    /// The database failed. A 500.
+    Database(String),
+    /// We could not ask the provider. A 503.
+    Provider(String),
+    /// `no_rate_error` -- a plain `anyhow!` from the pricing layer with no type tag,
+    /// which is "this pair has no close near that date". The only remaining case.
+    Rate,
+}
+
+/// `replay_at` fails three ways and they are enumerated rather than inferred: a `sqlx`
+/// error, the pricing layer's typed `ProviderUnavailable`, and the untyped `no_rate_error`.
+/// Do not replace the call sites' matches with `?`: there is no
+/// `From<anyhow::Error> for ReportError`, and a catch-all would turn a missing rate into a
+/// whole-report 500.
+fn classify_replay_failure(e: &anyhow::Error) -> ReplayFailure {
+    if let Some(sq) = e.downcast_ref::<sqlx::Error>() {
+        return ReplayFailure::Database(sq.to_string());
+    }
+    if let Some(PricingError::ProviderUnavailable(detail)) = e.downcast_ref::<PricingError>() {
+        return ReplayFailure::Provider(detail.clone());
+    }
+    ReplayFailure::Rate
+}
+
 /// Why one asset's close could not be resolved.
 enum CloseFailure {
     /// No close exists at or before the date. A 422 item, not a provider outage.
@@ -981,40 +1009,90 @@ pub async fn build_tax_report(
         if expired() {
             return Err(ReportError::deadline());
         }
-        let (close, price_date_used, price_source) =
+        let (mut price_date_used, mut price_source, replay) =
             match resolve_close(currency_service, pool, &asset.symbol, window.to).await {
-                Ok(found) => found,
+                Ok((close, date_used, source)) => {
+                    let replay = match TaxLotEngine::replay_at(
+                        txs, window.to, window.to, close, &asset.currency,
+                        &portfolio.base_currency, currency_service, strategy, threshold_days, pool,
+                    )
+                    .await
+                    {
+                        Ok(replay) => replay,
+                        Err(e) => match classify_replay_failure(&e) {
+                            ReplayFailure::Database(detail) => {
+                                return Err(ReportError::internal(detail));
+                            }
+                            ReplayFailure::Provider(detail) => {
+                                return Err(ReportError::provider(detail));
+                            }
+                            // The symbol's close resolved, so the lookup that failed is the
+                            // pair's, and the item names it. The probe arm spells this same
+                            // gap as `missing_prices`, because there the symbol's close is
+                            // the lookup that did not answer.
+                            ReplayFailure::Rate => {
+                                missing.add_rate(&asset.currency, &portfolio.base_currency);
+                                continue;
+                            }
+                        },
+                    };
+                    (Some(date_used), Some(source), replay)
+                }
                 Err(CloseFailure::NoData) => {
-                    missing.add_price(&asset.symbol);
-                    continue;
+                    if expired() {
+                        return Err(ReportError::deadline());
+                    }
+                    // No close, but a close may be exactly what this asset does not need.
+                    // Ask the engine -- the only code that defines openness -- with a zero
+                    // price: a flat position marks nothing, so the price is irrelevant.
+                    match TaxLotEngine::replay_at(
+                        txs, window.to, window.to, Decimal::ZERO, &asset.currency,
+                        &portfolio.base_currency, currency_service, strategy, threshold_days, pool,
+                    )
+                    .await
+                    {
+                        Ok(probe) if !probe.open_lots.is_empty() => {
+                            missing.add_price(&asset.symbol);
+                            continue;
+                        }
+                        Ok(probe) => (None, None, probe),
+                        Err(e) => match classify_replay_failure(&e) {
+                            // A database failure is a database failure whoever found it, and
+                            // an unreachable provider must not be reported as a symbol the
+                            // user got wrong: both are classified as the resolved-close arm
+                            // classifies them.
+                            ReplayFailure::Database(detail) => {
+                                return Err(ReportError::internal(detail));
+                            }
+                            ReplayFailure::Provider(detail) => {
+                                return Err(ReportError::provider(detail));
+                            }
+                            // An unanswerable probe must not re-classify a missing price
+                            // into a missing rate: the symbol's close is the lookup that
+                            // did not answer, so the item names the symbol. The
+                            // resolved-close arm names the pair for this same gap.
+                            ReplayFailure::Rate => {
+                                eprintln!(
+                                    "WARN: open-lot probe failed for {}: {}",
+                                    asset.symbol, e
+                                );
+                                missing.add_price(&asset.symbol);
+                                continue;
+                            }
+                        },
+                    }
                 }
                 Err(CloseFailure::Provider(detail)) => return Err(ReportError::provider(detail)),
                 Err(CloseFailure::Database(detail)) => return Err(ReportError::internal(detail)),
             };
 
-        let replay = match TaxLotEngine::replay_at(
-            txs, window.to, window.to, close, &asset.currency, &portfolio.base_currency,
-            currency_service, strategy, threshold_days, pool,
-        )
-        .await
-        {
-            Ok(replay) => replay,
-            Err(e) => {
-                // `replay_at` can fail three ways and they are enumerated rather than
-                // inferred: the pricing layer's typed errors, a `sqlx` error, and
-                // `no_rate_error` — a plain `anyhow!` from that layer with no type tag,
-                // which is "this pair has no close near that
-                // date". The last one is the only remaining case.
-                if let Some(sq) = e.downcast_ref::<sqlx::Error>() {
-                    return Err(ReportError::internal(sq.to_string()));
-                }
-                if let Some(PricingError::ProviderUnavailable(detail)) = e.downcast_ref::<PricingError>() {
-                    return Err(ReportError::provider(detail.clone()));
-                }
-                missing.add_rate(&asset.currency, &portfolio.base_currency);
-                continue;
-            }
-        };
+        // Provenance is nulled because the position is flat, not because the close failed:
+        // a close that was resolved and then priced nothing is not information a tax file
+        // should carry, and leaving it would make the file depend on a warm cache.
+        if replay.open_lots.is_empty() {
+            price_date_used = None;
+            price_source = None;
+        }
 
         let in_window = |date: NaiveDate| {
             requested_from.is_none_or(|from| date >= from) && date <= window.to
@@ -1043,21 +1121,21 @@ pub async fn build_tax_report(
                 .expect("every breakdown came from this transaction set");
             for matched in &breakdown.matches {
                 rows.push(ReportRow::sold_lot(
-                    asset, Some(price_date_used), replay.fx_rate_date_used,
-                    Some(price_source), sell, breakdown, matched,
+                    asset, price_date_used, replay.fx_rate_date_used,
+                    price_source, sell, breakdown, matched,
                 ));
             }
             if breakdown.unmatched_qty > Decimal::ZERO {
                 rows.push(ReportRow::unmatched(
-                    asset, Some(price_date_used), replay.fx_rate_date_used,
-                    Some(price_source), sell, breakdown,
+                    asset, price_date_used, replay.fx_rate_date_used,
+                    price_source, sell, breakdown,
                 ));
             }
         }
         for lot in &replay.open_lots {
             rows.push(ReportRow::open_lot(
-                asset, Some(price_date_used), replay.fx_rate_date_used,
-                Some(price_source), lot,
+                asset, price_date_used, replay.fx_rate_date_used,
+                price_source, lot,
             ));
         }
 
@@ -1077,9 +1155,9 @@ pub async fn build_tax_report(
             unrealized_at_end,
             market_value,
             cost_basis,
-            price_date_used: Some(price_date_used),
+            price_date_used,
             fx_rate_date_used: replay.fx_rate_date_used,
-            price_source: Some(price_source),
+            price_source,
             fx_applied,
             split_applied,
         });

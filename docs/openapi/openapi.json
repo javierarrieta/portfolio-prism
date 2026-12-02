@@ -1619,7 +1619,8 @@
             "type": "string"
           },
           "fx_applied": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "The asset's currency differs from the portfolio base, so its realized figures are\nconverted at their transaction-date rates. Not an assertion that a valuation-date\nrate was used: a flat position converts its realized legs and marks nothing, so\nthis is `true` beside a null `fx_rate_date_used`."
           },
           "fx_rate_date_used": {
             "type": "string",
@@ -1632,7 +1633,7 @@
           "price_date_used": {
             "type": "string",
             "format": "date",
-            "description": "The close that priced this asset, and the date it actually came from. Null when\nthe asset has no transaction at or before the window end, so no close was needed.",
+            "description": "The close that priced this asset, and the date it actually came from. Null when no\nclose was needed — either the asset has no transaction at or before the window end,\nor it has no open position there.",
             "nullable": true
           },
           "price_source": {

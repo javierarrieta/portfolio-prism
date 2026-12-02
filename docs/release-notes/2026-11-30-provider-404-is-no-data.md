@@ -1,5 +1,8 @@
 # A symbol the provider has never heard of is no longer reported as an outage
 
+> **Superseded 2026-12-01:** the behaviour described here changed in
+> `docs/release-notes/2026-12-01-closed-positions-need-no-price.md`.
+
 Branch `fix/pricing-404-not-found`.
 
 ## What a user will notice

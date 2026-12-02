@@ -458,8 +458,9 @@ async fn the_undated_path_still_names_the_strategy_the_engine_used() {
 #[tokio::test]
 async fn a_window_end_on_a_non_trading_day_reports_the_close_it_used() {
     // 2024-06-30 is a Sunday and the fixture stops on the Friday before it (2 days, inside
-    // `PRICE_WINDOW_FRESH_DAYS = 4`), so the database answers and the file states which
-    // close priced the position. Silent substitution is the failure Goal 5 names.
+    // `PRICE_WINDOW_FRESH_DAYS = 4`), so the database answers. The open asset must state
+    // which close priced it — silent substitution is the failure Goal 5 names — while the
+    // flat asset states none, because its close priced nothing.
     let (pool, user) = db_with_user("a_window_end_on_a_non_trading_day_reports_the_close_it_used").await;
     let (port_id, _, _) = fixture(&pool, user, "2024-06-28").await;
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
@@ -476,12 +477,30 @@ async fn a_window_end_on_a_non_trading_day_reports_the_close_it_used() {
         report["context"]["requested_from"], "2024-01-01",
         "`to` alone is cumulative from the portfolio's first transaction",
     );
-    for totals in report["asset_totals"].as_array().unwrap() {
-        assert_eq!(totals["price_date_used"], "2024-06-28", "{}", totals["symbol"]);
-        assert_eq!(totals["price_source"], "database");
-    }
+    let totals = report["asset_totals"].as_array().unwrap();
+    let sold = totals.iter().find(|t| t["symbol"] == "SOLDIT").expect("SOLDIT");
+    let held = totals.iter().find(|t| t["symbol"] == "HELDIT").expect("HELDIT");
+
+    // SOLDIT is flat at the window end — 100 bought, 100 + 10 sold — so the close it
+    // resolved priced nothing. Reporting it would make this file's contents depend on
+    // whether the provider happened to answer.
+    assert_eq!(sold["price_date_used"], serde_json::Value::Null);
+    assert_eq!(sold["price_source"], serde_json::Value::Null);
+    assert_eq!(sold["market_value"], "0");
+    assert_eq!(sold["unrealized_at_end"], "0");
+    assert_ne!(sold["realized_cumulative"], "0", "the realized figure still travels");
+
+    // HELDIT is open, so the close it used is still the answer this test exists for.
+    assert_eq!(held["price_date_used"], "2024-06-28");
+    assert_eq!(held["price_source"], "database");
+
     for row in report["rows"].as_array().unwrap() {
-        assert_eq!(row["price_date_used"], "2024-06-28", "one close per asset, repeated on its rows");
+        let expected = if row["symbol"] == "SOLDIT" {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!("2024-06-28")
+        };
+        assert_eq!(row["price_date_used"], expected, "{}", row["symbol"]);
     }
 }
 
@@ -579,7 +598,9 @@ async fn a_dated_fx_report_converts_to_base_currency_and_reports_the_rate_date_i
     //    2024-03-29.
     // 2. `fx_applied` is true and `fx_rate_date_used` is non-null on the same asset.
     //    A provenance cell that says a conversion happened and then names no rate date
-    //    is the cell that lies.
+    //    is the cell that lies. A *flat* position is the one exception: it converts its
+    //    realized legs and marks nothing, so `fx_applied` is true beside a null rate date
+    //    and `fx_applied` refers to the realized conversion, not to a mark.
     // 3. Every converted money cell is in the PORTFOLIO base currency (EUR), not the
     //    asset's (USD). `LotMatch.buy_price` / `DatedLot.buy_price` are
     //    `tx_price * get_rate(asset, base, buy_date)` and `proceeds` is
@@ -641,8 +662,10 @@ async fn a_dated_fx_report_converts_to_base_currency_and_reports_the_rate_date_i
 
 /// The mirror of the FX test, and the other half of "the two provenance cells must never
 /// disagree": `fx_applied: false` beside a non-null `fx_rate_date_used` would claim a
-/// conversion that did not happen. The portfolio and its assets are all USD, so no pair
-/// exists and none may be demanded.
+/// conversion that did not happen. The converse is not an error for a flat position —
+/// `fx_applied: true` with a null rate date means the realized legs were converted and
+/// nothing was marked. The portfolio and its assets are all USD, so no pair exists and
+/// none may be demanded.
 #[tokio::test]
 async fn a_same_currency_asset_never_reports_a_rate_date() {
     let (pool, user) = db_with_user("a_same_currency_asset_never_reports_a_rate_date").await;
@@ -991,3 +1014,248 @@ async fn a_provider_outage_is_still_a_503_and_names_no_symbol() {
 // The shape of the 422 — `missing_prices`, `missing_rates`, both totals, the caps, and
 // the pair-not-symbol rule — stays pinned by the validation-failure tests and
 // `MissingItems` above, and the 422/503 mapping by `pricing_failure_status`.
+
+#[tokio::test]
+async fn a_closed_position_needs_no_close() {
+    // The live failure. GTQ1 was sold in 2022 and the provider has never heard of the
+    // symbol, so the dated report refused with `missing_prices` for a position that had
+    // no open lot at all. The close it demanded would not have changed a figure.
+    let (pool, user) = db_with_user("a_closed_position_needs_no_close").await;
+    let port_id = common::seed_portfolio(&pool, user, "Closed", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "GONE", "Gone Corp").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2022-01-03T00:00:00Z").await;
+    common::seed_transaction_at(&pool, asset, "SELL", 10.0, 150.0, 0.0, "2022-02-04T00:00:00Z").await;
+    // No price rows at all: the offline mock answers 404 for every symbol.
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-12-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "a flat position must not need a live price");
+    let report: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = report["asset_totals"].as_array().unwrap();
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0]["symbol"], "GONE");
+    assert_eq!(totals[0]["price_source"], serde_json::Value::Null, "nothing was priced");
+    assert_eq!(totals[0]["price_date_used"], serde_json::Value::Null);
+    assert_eq!(totals[0]["market_value"], "0");
+    assert_eq!(totals[0]["cost_basis"], "0");
+    assert_ne!(totals[0]["realized_cumulative"], "0", "the realized figure must survive");
+
+    // The rollup is what a tax file repeats, and an asset-level assertion alone would
+    // pass while the totals silently dropped the figure.
+    assert_ne!(report["totals"]["realized_cumulative"], "0");
+    assert_ne!(report["totals"]["realized_in_window"], "0");
+}
+
+#[tokio::test]
+async fn a_window_ending_before_the_sale_still_refuses() {
+    // D6 item 4. The same holding that now produces a report for a window ending after
+    // the sale still refuses one ending before it, because there the position is open and
+    // genuinely needs a mark. The existing guard is buy-only, so it cannot see a flatness
+    // rule that treats "has sold at least once" as flat; this one can.
+    let (pool, user) = db_with_user("a_window_ending_before_the_sale_still_refuses").await;
+    let port_id = common::seed_portfolio(&pool, user, "Half Sold", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "GONE", "Gone Corp").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2022-01-03T00:00:00Z").await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 150.0, 0.0, "2022-02-04T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-02-03"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity, "6 units are still open on 2022-02-03");
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    assert_eq!(body["missing_prices"], serde_json::json!(["GONE"]));
+    assert_eq!(body["retryable"], false);
+}
+
+#[tokio::test]
+async fn a_split_only_asset_is_flat_and_needs_no_close() {
+    // D6 item 6. A SPLIT creates no lot and consumes none, so nothing is open and no close
+    // is needed. No prices are seeded: with a reachable close today's code already emits
+    // this shape, so a seeded fixture would pass before the change and prove nothing.
+    let (pool, user) = db_with_user("a_split_only_asset_is_flat_and_needs_no_close").await;
+    let port_id = common::seed_portfolio(&pool, user, "Split Only", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "SPLTT", "Split Only Corp").await;
+    common::seed_transaction_at(&pool, asset, "SPLIT", 2.0, 1.0, 0.0, "2024-03-01T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let report: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = report["asset_totals"].as_array().unwrap();
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0]["symbol"], "SPLTT");
+    assert_eq!(totals[0]["market_value"], "0");
+    assert_eq!(totals[0]["price_source"], serde_json::Value::Null);
+    assert!(report["rows"].as_array().unwrap().is_empty(), "nothing was sold and nothing is open");
+}
+
+#[tokio::test]
+async fn an_unreachable_rate_does_not_turn_a_missing_price_into_a_missing_rate() {
+    // D2's rule, stated as a guard: this payload is today's, and it must stay today's. The
+    // seeding has two halves and both are required. The pair row near `to` satisfies the
+    // route's prefetch (`stored_window_is_fresh` against the window end). No pair row near
+    // the transaction date makes the probe's own `get_rate` miss the database and take the
+    // offline mock's 404, which is what forces the probe to fail at all — with a fresh row
+    // at the transaction date the probe would succeed and the ordinary open-asset branch
+    // would answer instead, leaving this arm untested.
+    let (pool, user) =
+        db_with_user("an_unreachable_rate_does_not_turn_a_missing_price_into_a_missing_rate").await;
+    let port_id = common::seed_portfolio(&pool, user, "Probe", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "PROBE", "Probe Corp", "USD").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    common::seed_price(&pool, "USDEUR=X", day("2024-06-28"), "0.9000").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity);
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    assert_eq!(body["missing_prices"], serde_json::json!(["PROBE"]), "the symbol, not the pair");
+    assert_eq!(body["missing_rates"], serde_json::json!([]), "a missing price must not become a missing rate");
+}
+
+/// The CSV as `(header, rows)`. No fixture here contains a comma inside a cell.
+fn parse_csv(body: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
+    let body = body.strip_prefix('\u{FEFF}').unwrap_or(body);
+    let lines: Vec<&str> = body.trim_end_matches("\r\n").split("\r\n").collect();
+    let header: Vec<&str> = lines[0].split(',').collect();
+    let rows = lines[1..].iter().map(|l| l.split(',').collect()).collect();
+    (header, rows)
+}
+
+fn csv_cell<'a>(header: &[&str], row: &'a [&'a str], column: &str) -> &'a str {
+    let i = header.iter().position(|c| *c == column).unwrap_or_else(|| panic!("no {column} column"));
+    row[i]
+}
+
+#[tokio::test]
+async fn a_flat_foreign_asset_reports_no_provenance_and_converts_nothing_at_the_end() {
+    // D3 applied across currencies: the close is reachable here (AAPL is seeded at
+    // 2024-03-29, inside the window), so this asset arrives on the Ok path and its close
+    // is discarded as well -- which is the point. A same-currency fixture would not show
+    // it, because `fx_rate_date_used` is already null there.
+    //
+    // `fx_fixture` is shared with the open-position FX test and is NOT edited: it leaves 4
+    // units open, and that test asserts market_value 468.0, cost_basis 348.0 and an
+    // OPEN_LOT row of 4. The remaining 4 are sold here, on the fixture's own sell date --
+    // a new date would fall outside `PRICE_WINDOW_FRESH_DAYS = 4` of the seeded pair rows
+    // and turn this into a `missing_rates` failure.
+    let (pool, user) = db_with_user("a_flat_foreign_asset_reports_no_provenance").await;
+    let (port_id, asset) = fx_fixture(&pool, user).await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 130.0, 0.0, "2024-03-08T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let report: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = &report["asset_totals"][0];
+    assert_eq!(totals["fx_applied"], true, "the realized figures really are converted");
+    assert_eq!(totals["fx_rate_date_used"], serde_json::Value::Null, "but nothing was marked");
+    assert_eq!(totals["price_date_used"], serde_json::Value::Null);
+    assert_eq!(totals["price_source"], serde_json::Value::Null);
+    assert_eq!(totals["market_value"], "0");
+    assert_eq!(totals["cost_basis"], "0");
+    assert_ne!(totals["realized_cumulative"], "0");
+}
+
+#[tokio::test]
+async fn a_flat_foreign_assets_csv_cells_are_empty_not_zero() {
+    // A zero in these cells would be a fabricated close. The three provenance cells must be
+    // empty on every row the flat foreign asset emits.
+    let (pool, user) = db_with_user("a_flat_foreign_assets_csv_cells_are_empty_not_zero").await;
+    let (port_id, asset) = fx_fixture(&pool, user).await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 130.0, 0.0, "2024-03-08T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?from=2024-01-01&to=2024-03-31&format=csv"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let body = resp.into_string().await.unwrap();
+    let (header, rows) = parse_csv(&body);
+
+    assert!(!rows.is_empty(), "the sell legs still emit rows");
+    for row in &rows {
+        assert_eq!(csv_cell(&header, row, "price_date_used"), "");
+        assert_eq!(csv_cell(&header, row, "price_source"), "");
+        assert_eq!(csv_cell(&header, row, "fx_rate_date_used"), "");
+        // The pairing this change introduces: the realized legs were converted, nothing
+        // was marked. A change that also dropped this cell would pass every other
+        // assertion in this test.
+        assert_eq!(csv_cell(&header, row, "fx_applied"), "true");
+    }
+}
+
+#[tokio::test]
+async fn a_probe_that_meets_an_outage_is_still_a_503() {
+    // D2's probe arm enumerates `sqlx` and "everything else". A provider outage is not
+    // "everything else": the close is a symbol the provider has never heard of (404 ->
+    // NoData -> the probe runs at all), and the pair's provider is down (503). Reporting
+    // that as `missing_prices` tells the user their ticker is wrong while the provider was
+    // merely unreachable -- the mirror image of the bug the 422 exists for, and the arm
+    // sixty lines above this one maps the same error to a 503.
+    let (pool, user) = db_with_user("a_probe_that_meets_an_outage_is_still_a_503").await;
+    let port_id = common::seed_portfolio(&pool, user, "Probe Outage", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "PROBE", "Probe Corp", "USD").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    // The pair is fresh at the window end, so the prefetch answers from the database and
+    // no request happens before the probe. Nothing is stored near the transaction date, so
+    // the probe's per-transaction `get_rate` goes outbound -- into the outage.
+    common::seed_price(&pool, "USDEUR=X", day("2024-06-28"), "0.9000").await;
+    let yahoo = MockYahoo::serving_with_miss_overrides([], [
+        (
+            "USDEUR=X",
+            "503 Service Unavailable",
+            r#"{"chart":{"result":null,"error":{"code":"internal.server.error","description":"The service is temporarily unavailable"}}}"#,
+        ),
+    ]);
+    let client = Client::tracked(build_rocket_pricing(pool, user, yahoo.base_url()))
+        .await
+        .unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::ServiceUnavailable, "an outage is not a data answer");
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    assert_eq!(body["retryable"], true);
+    assert!(
+        body["missing_prices"].as_array().unwrap().is_empty(),
+        "an outage names no symbol; nothing was answered about any symbol"
+    );
+}

@@ -91,10 +91,34 @@ impl MockYahoo {
         Self::build(responses, "404 Not Found", YAHOO_NOT_FOUND)
     }
 
+    /// Like [`MockYahoo::serving`], plus `(symbol, status, body)` entries that answer that
+    /// status instead of the global miss shape.
+    ///
+    /// This exists for the two-dimensional case a single global miss cannot express: a
+    /// symbol the provider has never heard of (404, which the pricing layer classifies as
+    /// `NoData`) beside a pair whose provider is down (503, `ProviderUnavailable`), in one
+    /// request. A route test needs both to reach a code path that classifies them
+    /// differently — the tax report's open-lot probe.
+    pub fn serving_with_miss_overrides<const N: usize, const M: usize>(
+        responses: [(&str, &str); N],
+        overrides: [(&str, &'static str, &'static str); M],
+    ) -> Self {
+        Self::build_inner(responses, "404 Not Found", YAHOO_NOT_FOUND, overrides)
+    }
+
     fn build<const N: usize>(
         responses: [(&str, &str); N],
         miss_status: &'static str,
         miss_body: &'static str,
+    ) -> Self {
+        Self::build_inner::<N, 0>(responses, miss_status, miss_body, [])
+    }
+
+    fn build_inner<const N: usize, const M: usize>(
+        responses: [(&str, &str); N],
+        miss_status: &'static str,
+        miss_body: &'static str,
+        overrides: [(&str, &'static str, &'static str); M],
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("free loopback port");
         let port = listener.local_addr().expect("loopback addr").port();
@@ -107,12 +131,19 @@ impl MockYahoo {
                 .map(|(symbol, body)| (symbol.to_string(), body.to_string()))
                 .collect(),
         );
+        let overrides: Arc<Vec<(String, &'static str, &'static str)>> = Arc::new(
+            overrides
+                .into_iter()
+                .map(|(symbol, status, body)| (symbol.to_string(), status, body))
+                .collect(),
+        );
 
         let (stop_loop, paths_seen) = (stop.clone(), paths.clone());
         let accept = std::thread::spawn(move || loop {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let (table, paths_seen) = (table.clone(), paths_seen.clone());
+                    let overrides = overrides.clone();
                     // One thread per connection: the engine issues price and rate
                     // requests concurrently, and a serial accept loop would make
                     // two in-flight requests wait on each other.
@@ -127,7 +158,7 @@ impl MockYahoo {
                         };
                         paths_seen.lock().unwrap().push(line.clone());
                         let (status, body) =
-                            route_chart_request(&line, &table, miss_status, miss_body);
+                            route_chart_request(&line, &table, &overrides, miss_status, miss_body);
                         let _ = write!(
                             stream,
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -192,6 +223,7 @@ impl Drop for MockYahoo {
 fn route_chart_request(
     line: &str,
     table: &[(String, String)],
+    overrides: &[(String, &'static str, &'static str)],
     miss_status: &'static str,
     miss_body: &'static str,
 ) -> (&'static str, String) {
@@ -200,8 +232,11 @@ fn route_chart_request(
         .nth(1)
         .map(|rest| rest.split(['?', ' ']).next().unwrap_or(rest))
         .unwrap_or("");
-    match table.iter().find(|(registered, _)| registered == symbol) {
-        Some((_, body)) => ("200 OK", body.clone()),
-        None => (miss_status, miss_body.to_string()),
+    if let Some((_, body)) = table.iter().find(|(registered, _)| registered == symbol) {
+        return ("200 OK", body.clone());
     }
+    if let Some((_, status, body)) = overrides.iter().find(|(sym, _, _)| sym == symbol) {
+        return (status, body.to_string());
+    }
+    (miss_status, miss_body.to_string())
 }

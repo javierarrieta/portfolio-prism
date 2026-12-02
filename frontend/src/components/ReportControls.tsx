@@ -100,8 +100,11 @@ export default function ReportControls(props: ReportControlsProps) {
           )}
           {nothingMissing && <p>{error.error}</p>}
           {/* Two different 422s land here and only one of them is the window's fault.
-              When the server named missing symbols or pairs, changing the dates or the
-              strategy will not help -- the price or rate simply is not there. */}
+              When the server named missing symbols or pairs, the price or rate is not there
+              and the strategy cannot conjure it. A missing *price* is the one exception:
+              widen the window past the sale and the position is flat, and a flat position
+              needs no close. The copy says so -- prices only, because a wider window never
+              supplies a missing pair rate. */}
           {error.retryable ? (
             <button className="btn btn-secondary" onClick={onRetry}>Try again</button>
           ) : nothingMissing ? (
@@ -112,7 +115,10 @@ export default function ReportControls(props: ReportControlsProps) {
             ) : (
               <p>
                 There is no price or rate for what is listed above on or before the window&apos;s
-                end. Changing the dates or the strategy will not produce it.
+                end. Changing the strategy will not produce it
+                {error.missing_prices.length > 0
+                  ? ', but widening the window past a sale can, because a position sold before the window\'s end needs no close.'
+                  : '.'}
               </p>
             )}
         </div>

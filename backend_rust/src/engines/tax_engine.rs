@@ -603,6 +603,37 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_replay_at_needs_no_price_for_a_flat_position() {
+        // A position bought and sold before the valuation date. `replay_at` spends the
+        // price only on open lots' `market_value`, so the valuation-date rate is not
+        // needed and must not be fetched: the newest pair row is 2024-03-01 and the
+        // valuation date is 2024-03-31, which is outside `PRICE_WINDOW_FRESH_DAYS`, so an
+        // implementation that still asks hits the offline mock's 404 and errors here.
+        let pool = priced_pool().await;
+        seed_fx(&pool, "EURUSD=X", &[
+            ("2024-01-01", "1.0000"),
+            ("2024-03-01", "1.1000"),
+        ]).await;
+        let txs = vec![
+            make_tx(1, "BUY", "10.0", "100.0", "0.0", "2024-01-01T00:00:00Z"),
+            make_tx(2, "SELL", "10.0", "130.0", "0.0", "2024-03-01T00:00:00Z"),
+        ];
+        let svc = crate::offline_pricing_service();
+
+        let out = TaxLotEngine::replay_at(
+            &txs, day("2024-03-31"), day("2024-03-31"),
+            Decimal::from_str("999.0").unwrap(), "EUR", "USD", &svc, "FIFO", 30, &pool,
+        )
+        .await
+        .expect("a flat position needs no close, so no rate lookup may fail");
+
+        assert!(out.open_lots.is_empty(), "10 bought, 10 sold");
+        assert_eq!(out.current_price_base, Decimal::ZERO);
+        assert_eq!(out.fx_rate_date_used, None, "no conversion priced anything");
+        assert_eq!(out.sell_breakdowns.len(), 1, "the realized leg still replays");
+    }
 }
 
 pub struct TaxLotEngine;
@@ -932,15 +963,40 @@ impl TaxLotEngine {
         }
 
         let mut fx_rate_date_used = None;
+
+        let (buy_lots, sell_breakdowns) = Self::replay(
+            &sorted_txs,
+            pool,
+            currency_service,
+            asset_currency,
+            base_currency,
+            strategy,
+            hybrid_threshold_days,
+        )
+        .await?;
+
+        // A flat position has no lot to mark: `current_price` is spent only on open lots'
+        // `market_value` and `unrealized_gain_loss`, so fetching a valuation-date rate here
+        // would be an outbound call that cannot change a figure. Returning early is what
+        // lets the report answer for a holding whose symbol the provider has forgotten.
+        if !buy_lots.iter().any(|lot| lot.qty > Decimal::ZERO) {
+            return Ok(DatedReplay {
+                open_lots: Vec::new(),
+                sell_breakdowns,
+                current_price_base: Decimal::ZERO,
+                fx_rate_date_used: None,
+            });
+        }
+
         // Case-insensitive on purpose, to match `get_rate`'s own identity rule: it
         // uppercases both sides and short-circuits equal currencies. An asset stored as
         // "usd" in a "USD" portfolio needs no conversion, and `get_rate` returns rate 1
         // with `date_used = valuation_date`. A plain `!=` here would take the branch and then
         // report `fx_rate_date_used = Some(valuation_date)` — "a conversion happened on
         // this date" when none did. Money is unaffected either way; only the provenance
-        // cell would lie. `replay` (:621) and `calculate_lots` (:778) still use a plain
+        // cell would lie. `replay` (:639) and `calculate_lots` (:795) still use a plain
         // `!=`; neither exposes provenance, so the difference is invisible today and is
-        // tracked rather than changed here, since :778 is the live undated path.
+        // tracked rather than changed here, since :795 is the live undated path.
         let current_price_base = if !asset_currency.eq_ignore_ascii_case(base_currency) {
             // The market-value leg marks the position at the close the caller quoted for
             // `valuation_date`, so it is converted at that date's rate. The realized legs
@@ -960,17 +1016,6 @@ impl TaxLotEngine {
         } else {
             current_price
         };
-
-        let (buy_lots, sell_breakdowns) = Self::replay(
-            &sorted_txs,
-            pool,
-            currency_service,
-            asset_currency,
-            base_currency,
-            strategy,
-            hybrid_threshold_days,
-        )
-        .await?;
 
         let mut open_lots = Vec::new();
         for lot in buy_lots {
