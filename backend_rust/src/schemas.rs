@@ -429,6 +429,10 @@ pub struct AssetTotals {
     pub price_date_used: Option<NaiveDate>,
     pub fx_rate_date_used: Option<NaiveDate>,
     pub price_source: Option<PriceSource>,
+    /// The asset's currency differs from the portfolio base, so its realized figures are
+    /// converted at their transaction-date rates. Not an assertion that a valuation-date
+    /// rate was used: a flat position converts its realized legs and marks nothing, so
+    /// this is `true` beside a null `fx_rate_date_used`.
     pub fx_applied: bool,
     /// A SPLIT dated on or before the window end was applied to the lots in scope.
     pub split_applied: bool,
