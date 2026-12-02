@@ -1,10 +1,11 @@
 # Pricing identity: an asset is an ISIN and a venue, not a ticker
 
 - **Date:** 2026-12-01
-- **Status:** Spec under Goldfish review. Round 1 repairs applied; **round 2 in progress**
-  (2026-12-02), starting with CF-B1 — §13 is now three slices and the price-table split has
-  left this document (D4, §4, §9, §10). Not approved for implementation; §14 lists what
-  still blocks it.
+- **Status:** Spec under Goldfish review. Round 1 repairs applied; **round 2 applied
+  2026-12-02, CF-B1–CF-B8** — three slices with the price-table split in its own spec (D4),
+  resolution-only `IdentityResolver` (§5.1), venue through the bundle at a `v2` (D10),
+  `(isin, exchange)` uniqueness (D1), the repair script (§13.1), and the positive case
+  measured (O7). Not approved for implementation; §14 lists what still blocks it.
   **Justification revised 2026-12-01:** this is latent-risk work, not a bug fix. The defect
   that motivated it turned out to be something else entirely (§15), and it has since shipped
   separately — PR #101, released as `0bb33d3`. It stays open on the operator's explicit call —
@@ -138,14 +139,43 @@ status quo, and it is what produced this document.
 
 **Implements:** §4 (1), §5.4.
 
-**Open, and it contradicts D1 as written:** `services/assets.rs:80-91` refuses any asset
-whose ISIN already exists in the portfolio (`WriteError::IsinExists` → 409), so two
-listings of one fund cannot be stored today — which D1 requires. See §14.
+**Settled 2026-12-02 (CF-B6): the check becomes `(isin, exchange)`, and the symbol key
+stays.**
+
+`services/assets.rs:80-91` refuses any asset whose ISIN already exists in the portfolio
+(`SELECT id FROM assets WHERE portfolio_id = $1 AND isin = $2`, then `WriteError::IsinExists`
+→ 409), so two listings of one fund cannot be stored today — which D1 requires. The query
+gains the venue:
+
+```sql
+SELECT id FROM assets
+WHERE portfolio_id = $1 AND isin = $2
+  AND exchange IS NOT DISTINCT FROM $3
+```
+
+`IS NOT DISTINCT FROM` rather than `=`: `exchange` is nullable (a statement may not carry
+one), and `= NULL` matches nothing, which would silently allow a second null-venue row with
+the same ISIN — the duplicate this check exists to refuse. `WriteError::IsinExists` keeps its
+name and its 409; only the predicate widens, so no caller changes.
+
+**No database unique index is added for `(isin, exchange)`, deliberately.** A Postgres
+unique index treats NULLs as distinct, so it would allow exactly the duplicate this change is
+about — two rows with one ISIN and no venue — while looking like an enforcement. The write
+check above *can* express the rule (`IS NOT DISTINCT FROM`), so the rule lives there. If a
+future migration wants it in the database, it needs `NULLS NOT DISTINCT`, which is why it is
+a decision rather than an oversight.
+
+**`uq_assets_portfolio_symbol` stays.** It is the portfolio-unique key on the *label*, and
+the label should still not collide inside a portfolio — two rows called `SWDA` would make
+every CSV ambiguous. What changes is only the claim about what `symbol` *means*, not whether
+it is unique. §1's "symbol is a label, printed, never queried" is therefore still not true
+while this index exists, and the honest statement is the narrower one: **`symbol` is a label
+that happens to be unique inside a portfolio; nothing resolves or prices from it.**
 
 ### D2 — The provider symbol is derived, never stored on `assets`
 
-No `assets.pricing_symbol` column. Provider coupling lives behind a `PriceSource` trait
-and in a resolution table that is regenerable and deletable.
+No `assets.pricing_symbol` column. Provider coupling lives behind an `IdentityResolver`
+seam (§5.1) and in a resolution table that is regenerable and deletable.
 
 *Rejected: `assets.pricing_symbol` (nullable, provider-facing), the roadmap's step 3.*
 It works, and it puts a provider's naming scheme into the identity table, which means the
@@ -294,6 +324,36 @@ cannot be partially rolled back. The split gets its own migration in its own spe
 
 **Implements:** §4, §8.
 
+### D10 — `exchange` round-trips through the backup, which costs a `v2`
+
+`BundleAsset` (`docs/backup-schema/v1.json`) lists `asset_type`, `currency`, `isin`, `name`,
+`ref`, `sector`, `symbol`, `transactions` and sets `additionalProperties: false`, so a venue
+is **dropped by a restore today** — silently, because the field was never in the format.
+
+That is not a cosmetic gap. `docs/backup-schema/README.md` makes the documented recovery path
+for this app a bundle: an identity that does not survive one is not an identity, however well
+it is stored in `assets`. And the versioning policy is explicit that a field added to the
+format needs `vN+1.json` plus a `vN -> vN+1` upgrader — so this is additive storage with a
+non-additive *format* consequence.
+
+**Decided: take the `v2`.** `exchange` becomes a nullable `BundleAsset` property;
+`docs/backup-schema/v2.json` is generated; `ACCEPTED_VERSIONS` gains `v2` and keeps `v1`;
+`restore.rs` gains a `v1 -> v2` upgrader that leaves `exchange` null; the schema drift guard
+pins the new artifact; `accepted_versions_are_exactly_v1` becomes
+`accepted_versions_are_exactly_v1_and_v2`. `collect()` emits the venue and the restore path
+writes it.
+
+*Rejected: ship slice 1 without it and let a restore drop venues.* It would make two assets
+that differ only by listing indistinguishable after a round trip — which is the one
+distinction this whole design exists to create, lost at the moment the operator needs it
+most.
+
+*Rejected: put `exchange` in the bundle without bumping the version.* `additionalProperties:
+false` means a `v1` bundle carrying the field is invalid, and accepting it would let a
+`v1` claim a shape it never had. The policy's test is exactly this case.
+
+**Implements:** §9 (the round-trip test), §13 slice 1.
+
 ## 4. Target schema
 
 **Slice 1 is additive.** Nothing is dropped, renamed or re-keyed, so it applies to a live
@@ -351,55 +411,56 @@ Two facts that specification inherits, recorded here so they are not rediscovere
 
 ## 5. The resolver
 
-### 5.1 Shape — **not settled; see §14**
+### 5.1 Shape — resolution only, and a seam the repo would accept
 
-The intent is a per-provider seam for *resolution*, with provider naming behind it and
-nowhere else. The shape below is the first sketch and it does not survive contact with the
-call sites; §14 records the decision.
+**Settled 2026-12-02 (CF-B2): the trait covers resolution and nothing else.** It is named
+`IdentityResolver`, not `PriceSource`, and it has no `price` method.
 
 ```rust
-trait PriceSource {
-    /// One listing, several candidates, or none. Never a guess.
-    fn resolve(&self, isin: &str, mic: Option<&str>) -> Resolve;
-    /// The close, or why there is none.
-    fn price(&self, provider_symbol: &str, date: NaiveDate) -> Price;
+/// Resolution only. Pricing keeps its existing socket seam (`src/test_provider.rs`, injected
+/// through `base_url` and enforced by `check_pricing_seam.sh`), because a trait mock there
+/// would bypass URL building and response parsing — which is the code that actually failed.
+#[async_trait]
+pub trait IdentityResolver: Send + Sync {
+    /// Resolve a batch. Order matches the request; one outcome per query, never a guess.
+    /// A transport failure is per-item (`ProviderDown`/`RateLimited`), not a whole-batch
+    /// `Err`: one rate-limited job must not discard the items that resolved.
+    async fn resolve_many(&self, batch: &[ResolveQuery<'_>]) -> Vec<ResolveOutcome>;
+
+    /// Which provider this resolver writes rows for, so the write path can key
+    /// `asset_pricing_identity` without knowing the adapter.
+    fn provider(&self) -> &'static str;
 }
+
+pub struct ResolveQuery<'a> { pub isin: &'a str, pub mic: Option<&'a str> }
 ```
 
-What is wrong with it, stated so the decision is answerable:
+`ResolveOutcome` is §7's taxonomy, one variant per row: `Resolved { provider_symbol,
+currency }`, `Ambiguous(Vec<Candidate>)`, `NoUniversalId`, `UnknownSymbol`, `ProviderDown`,
+`RateLimited { retry_after: Option<Duration> }`. Three consequences worth naming:
 
-- **The name is taken.** `schemas::PriceSource` already exists (`schemas.rs:351`, variants
-  `Database`/`Provider`), is returned by `resolve_close` (`analytics.rs:866,868`) and is
-  registered in the OpenAPI components. The file that needs both is `analytics.rs`.
-- **No `async`, no `Result`, and neither `Resolve` nor `Price` is defined.** Every adapter
-  is a network call, and the error type has to reach §7's taxonomy.
-- **`price(symbol, date)` is single-date; the call sites are windows.** `analytics.rs:899`,
-  `stats_engine.rs:139,154` and `get_rate`'s FX prefetch all fetch ranges, governed by
-  `stored_window_is_fresh` / `PRICE_WINDOW_FRESH_DAYS` (`currency_service.rs:33`) and
-  `FX_LOOKBACK_DAYS` (`:26`). None of that is expressible in the sketch.
-- **No FX method, and `resolve` requires an ISIN.** A currency pair has neither. §5.4 puts
-  `get_rate` behind this trait and §9 requires the fake to cover FX.
-- **No corporate-actions method.** Split sync needs `events=splits`; `price` returns a
-  close.
-- **No write-back contract.** Every existing path is DB-first, then provider, then persists
-  what it fetched (`cache_price`, the upsert near `currency_service.rs:904`). The sketch has
-  no pool and no write contract, so nobody owns writing the resolution into
-  `asset_pricing_identity` — which is slice 1's actual write path, whether or not
-  `asset_prices` ever exists.
-- **Single ISIN, while §5.3 demands batching.** There is no `resolve_many`.
-- **Adapter precedence is undefined.** The PK `(asset_id, provider)` permits rows for more
-  than one provider and nothing says which wins.
+- **No name collision.** `schemas::PriceSource` (`schemas.rs:351`, `Database`/`Provider`)
+  keeps its name and its place in the OpenAPI components. The file that needs both is
+  `analytics.rs`, and only one of them is a trait.
+- **Batching is in the signature from the start**, because §5.3's rate limits are the reason
+  this seam exists and a single-ISIN method would be retrofitted immediately.
+- **No FX, no splits, no windows, no write-back.** Those belong to the price path, which
+  keeps the shape it has: `get_price`, `get_historical_prices` and `get_rate` take symbols
+  and windows, read the database first and persist what they fetched. Pushing them behind
+  this trait was the mistake the sketch made; §5.4 now records that the FX rows are
+  untouched by slice 1 at all.
 
-Whether the trait covers pricing at all is the open question, not a detail: this repo has a
-documented, tested, CI-enforced position *against* a trait mock for the price path —
-`src/test_provider.rs` is a loopback stand-in injected through `base_url`, and its header
-says a trait mock "would bypass URL building and response parsing, which is the code that
-actually failed". The resolver genuinely has no seam (`lookup.rs:88` hardcodes the OpenFIGI
-URL); the price path already has one.
+The write-back is the caller's job, not the trait's: `services::assets` resolves on save and
+writes `asset_pricing_identity` inside the same transaction as the asset row, so a resolver
+that later changes shape cannot leave a half-written identity behind.
 
-Adapters, once settled, own provider naming and nothing else does — including
-`fx_symbol`'s `EURUSD=X`, which is Yahoo syntax currently sitting in
-`currency_service.rs:40` and is the reason an FX pair's provider form is in the database.
+**What is still open (§14 O2, O8, O9):** whether `openfigi` is the only adapter shipped
+(yes in slice 1), what the REST and MCP surfaces do with `Ambiguous` and `NoUniversalId`,
+and the cache's re-resolve policy. The shape above does not depend on those answers.
+
+`fx_symbol`'s `EURUSD=X` does **not** move: it is existing behaviour in
+`currency_service.rs:40`, the pair's provider form stays in `historical_prices` until the
+split (D4), and nothing in slice 1 writes or reads a pair differently.
 
 ### 5.2 The venue mapping is a standard, not a guess
 
@@ -419,6 +480,16 @@ Frankfurt SE, `GB` as Berlin SE and `GE` as "XETRA EU Stars". Which code is Xetr
 must be built from OpenFIGI's published exchange-code list
 ([openfigi.com/about/exchange-codes](https://www.openfigi.com/about/exchange-codes),
 downloadable as CSV) and reviewed row by row, not written from intuition about suffixes.
+
+**Measured 2026-12-02, and it changes what the table has to do.** OpenFIGI's `/v3/mapping`
+response for `US0378331005` returns 303 listings and the fields `figi`, `name`, `ticker`,
+`exchCode`, `securityType`, `marketSector`, `shareClassFIGI`, `securityDescription`,
+`securityType2`, `compositeFIGI` — **no `micCode`.** So a resolver keyed on MIC cannot simply
+read the venue back out of the mapping response: the MIC→`exchCode` table is the hop, it is
+load-bearing rather than cosmetic, and it is the reason CF-B4's "a dozen or two rows, checked
+by hand" is a *requirement* rather than a preference. The same response is why one ISIN with no
+venue is unanswerable: 303 rows, one ticker, and no rule inside the payload that picks the one
+the user meant.
 
 That CSV also settles the regeneration question: the rows come from a **downloaded
 artifact**, not from calling `/filter` at build time — which §5.3 measures at 5
@@ -641,9 +712,20 @@ backup-schema artifact diffs, plus:
 - `check_pricing_seam.sh` does not watch the new resolver client — it greps for
   `CurrencyService::new()` outside `main.rs`, so a resolver constructing its own HTTP client
   walks through a door the existing gate does not. Extend it to that constructor.
-- **A round-trip test for `exchange` through the backup bundle** — see O4. Whatever O4
-  decides, the test is the same: export a portfolio whose asset has a venue, restore it, and
-  assert the venue survives. Today it would not.
+- **A round-trip test for `exchange` through the backup bundle** (D10). Export a portfolio
+  whose asset has a venue, restore it, and assert the venue survives — today it does not,
+  because `BundleAsset` has no such field. Plus a `v1` fixture restored through the
+  `v1 -> v2` upgrader, asserting the venue comes back null rather than the restore failing.
+  Both are bundle-version tests, so they live beside the existing version tests and go red
+  the moment `v2` is forgotten.
+- **`accepted_versions_are_exactly_v1` is rewritten** to
+  `accepted_versions_are_exactly_v1_and_v2`. It exists to fail when a version is added
+  without being declared, which is the mistake this slice can make.
+- **A test for the repair script's two properties that can be tested without a live
+  provider**: a dry run writes no row (assert `asset_pricing_identity` is empty afterwards),
+  and `--apply` writes exactly the rows the dry run printed, leaving an `Ambiguous` row
+  untouched. Both take the resolver fake, so they belong with the hermetic resolver tests
+  above rather than in a shell-gate test.
 
 **Gates that belong to the split's spec, not this one:** the `migration_type_check` half of
 `0007`, the backfill fan-out/drop/guard cases, the `price_uniqueness_test` rewrite, and the
@@ -736,10 +818,10 @@ The bundle is worth a sentence here because it is the one deferred item with a l
 consequence: `export.rs:180-212` builds its symbol set from holdings, so pair rows were
 never in a bundle and D5 costs nothing. But `BundleAsset` has no `exchange` field and
 unknown fields are rejected, so a restore today silently drops every venue. That matters more
-than it looks: the *documented recovery path* for this app is drop-and-reimport, so a venue
-that does not survive a bundle is not an identity however well it is stored. That is O4, not a
-deferral — and, unlike when this was written, it is no longer masked by the rollout itself
-being a reimport, because §10's rollout is now additive.
+than it looks: the *documented recovery path* for this app is a bundle, so a venue that does
+not survive one is not an identity however well it is stored. **Decided in D10:**
+`BundleAsset` gains `exchange` and the format takes its `v2` bump with a `v1 -> v2`
+upgrader.
 
 ## 13. Landing order
 
@@ -748,9 +830,13 @@ order put the only `DROP TABLE` first, where it bought nothing and could fail al
 
 1. **Identity, read and write — this spec, first PR.** `assets.exchange`, the ISIN index,
    `asset_pricing_identity` (§4), the resolver behind an `IdentityResolver` seam, the
-   `openfigi` adapter, `OPENFIGI_API_KEY` wiring, the write path that resolves on save, and
+   `openfigi` adapter, `OPENFIGI_API_KEY` wiring, the write path that resolves on save,
    §5.4's call sites switched to the **resolved provider symbol** with the currency taken
-   from the quote envelope (D7). Additive DDL (§10): no drop, no backfill, no restore remap.
+   from the quote envelope (D7), and the bundle `v2` that carries the venue (D10). Additive
+   DDL (§10): no drop, no backfill, no restore remap — the only non-additive thing in the
+   slice is the bundle *format*, which is versioned rather than edited. Includes the
+   repair script below, because resolutions are only written on save and every existing row
+   predates the resolver.
 2. **Import and review UI — this spec, second PR.** CSV `isin` and `exchange` columns,
    `ProposalAsset.exchange`, the listing picker for the ambiguous case (D3), the currency
    proposal, and the priceability verdict (§6). Depends on slice 1 for the resolver; touches
@@ -776,6 +862,31 @@ see. Anyone judging this by "does the bug go away" will find it already gone.
 Each step keeps the tree green; the gate goes last because its job is to keep the call sites
 switched, so it can only fail on code written before it.
 
+### 13.1 The repair path, without which slice 1 only helps new rows
+
+Resolution happens on write. Nothing in this design writes `symbol`, `isin` or `exchange`
+after the fact, and the documented recovery path is a bundle — which reproduces the same
+unresolved row. So a shipped slice 1 would leave every existing asset priced by its label
+until somebody edits it, and an asset with no ISIN could not be repaired at all.
+
+**`scripts/reresolve_pricing_identity.sh` (or its `cargo run --bin` equivalent)**, with these
+properties:
+
+- **Dry run by default.** It walks assets whose `isin` is set and which have no
+  `asset_pricing_identity` row, resolves them in batches (§5.3), and prints a table:
+  `symbol | isin | exchange | outcome | provider_symbol | currency`. Nothing is written.
+- **`--apply` writes only what the dry run printed**, in one transaction, and only rows whose
+  outcome is `Resolved`. `Ambiguous` rows are printed with their candidates and left alone —
+  that is a human decision (D3), and a script that guesses is the thing this design removes.
+- **Idempotent and re-runnable.** `ON CONFLICT (asset_id, provider) DO UPDATE` sets
+  `resolved_at` and the symbol; a second run changes nothing.
+- **It reports, loudly, how many it could not resolve** and why (`NoUniversalId`,
+  `UnknownSymbol`, `RateLimited`), because a repair script that silently skips is the failure
+  mode §7 exists to prevent.
+
+Not in slice 1: a route or UI to edit identity (§12). The script is the operator's tool; the
+route is a later slice with its own access-gate question.
+
 ## 14. Open decisions blocking implementation
 
 These came out of round 1 of the Goldfish review (`goldfish_review_report.md`). They are
@@ -784,17 +895,17 @@ decisions, not defects, and each rewrites part of the document above.
 | # | Decision | Why it blocks |
 | --- | --- | --- |
 | O1 | **Stage order.** **ANSWERED 2026-12-02, and adopted.** §13 is now three slices: identity read/write (additive DDL), import UI, then the price-table split as its own specification. The schema-risky work is last and isolated. The live-bug argument that originally drove this is spent — PR #101 fixed that report — so the case for slice 1 is §1's wrong-issuer 200, not a 404 (§15). | Resolved; §4 and §13 are rewritten around it. |
-| O2 | **Trait scope.** Does the new seam cover pricing, or resolution only? The repo has a documented, CI-enforced position against a trait mock for the price path (§5.1). Resolution genuinely has no seam. Also: rename off `PriceSource`. | §5.1, §9, and which stage owns the write-back. |
+| O2 | **Trait scope.** **ANSWERED 2026-12-02: resolution only.** `IdentityResolver` with `resolve_many` and `provider()`; the price path keeps its socket seam (`src/test_provider.rs` + `check_pricing_seam.sh`), and `schemas::PriceSource` keeps its name (§5.1). | Resolved; §5.1 rewritten, §9's resolver-fake bullet narrowed to resolution. |
 | O3 | **Is the price-table split in this spec at all?** **ANSWERED 2026-12-02: no.** It is its own specification (§13 slice 3), taking D4's full form with its own rollback and its own deploy runbook. The roadmap's smaller move — add `asset_id` in place, keep one table — is explicitly rejected in D4, not deferred to it. | Removed from §4 and §9; the split's spec inherits §4's two recorded consequences. |
-| O4 | **Does `exchange` round-trip through the backup?** Today it does not. Fixing it is a bundle version bump with an upgrader, because `docs/backup-schema/README.md` makes an added field a v2. | §12, and whether venues survive the documented recovery path. |
-| O5 | **D1's identity is contradicted by existing constraints.** `WriteError::IsinExists` refuses a second asset with a known ISIN in one portfolio, so two listings of one fund cannot be stored. Relax to `(isin, exchange)`? Does `uq_assets_portfolio_symbol` stay? | D1, §4, and whether the design can express its own model. |
-| O6 | **Repair path for the existing row.** No route writes `symbol`, `isin` or `exchange`; resolution happens on write; the CSV has no ISIN column yet. Drop-and-reimport reproduces the broken row. | The motivating defect ships unfixed without this. |
-| O7 | **Measure the positive case.** **ANSWERED 2026-12-01, and the answer is no.** `ES0143416115` (Siemens Gamesa) is delisted — Xetra last trading day 2023-02-17 — so no resolver can price it, and every Yahoo suffix form 404s. The design's success condition cannot be demonstrated with this holding, and the fallback that would "succeed" resolves to a different company. | The motivating defect is not an identity defect. See O13. |
+| O4 | **Does `exchange` round-trip through the backup?** **ANSWERED 2026-12-02: yes, at a `v2`.** `BundleAsset` gains a nullable `exchange`, `v2.json` is generated, `ACCEPTED_VERSIONS` gains `v2` keeping `v1`, and `restore.rs` gains a `v1 -> v2` upgrader (D10). | Resolved; §9 owns the round-trip test, §13 slice 1 owns the bump. |
+| O5 | **D1's identity is contradicted by existing constraints.** **ANSWERED 2026-12-02.** `WriteError::IsinExists` widens to `(isin, exchange)` with `IS NOT DISTINCT FROM`, and `uq_assets_portfolio_symbol` stays because the label should not collide (§3 D1). | Resolved; one query changes, no caller. |
+| O6 | **Repair path for the existing row.** **ANSWERED 2026-12-02.** A one-shot `reresolve_pricing_identity.sh`: dry run by default, prints every outcome, `--apply` writes only `Resolved` rows in one transaction, idempotent, and reports what it could not resolve (§13.1). A route to edit identity stays deferred (§12). | Resolved; §13.1 owns the properties, §9 the test. |
+| O7 | **Measure the positive case.** **ANSWERED 2026-12-02, and the honest answer has two halves.** *Negative, 2026-12-01:* `ES0143416115` is delisted — Xetra's last trading day 2023-02-17 — so no resolver can price it, every Yahoo suffix form 404s, and the fallback that would "succeed" returns a different company (§1). *Positive, 2026-12-02, measured:* `US0378331005` → OpenFIGI returns **303 listings** with `exchCode` `US` carrying ticker `AAPL`, and `AAPL` → Yahoo returns `200` with `currency: USD`, `exchangeName: NMS`, last close `351.45`. **The chain closes.** Two findings from that measurement are not comfortable: OpenFIGI's `/v3/mapping` response carries **no `micCode` field** (only `exchCode`), so the MIC→`exchCode` table is load-bearing and cannot be read off the mapping response; and Yahoo rate-limited this workspace's egress IP twice during the measurement (`Edge: Too Many Requests`), which is §5.3's per-IP limit observed rather than read. | The design is demonstrable for a live listing. What remains unmeasured: any *real user holding* that is failing today and still tradable — GTQ1 is not one (§15), and the operator has not supplied another. |
 | O8 | **§7's empty cells** — what `Ambiguous`, `NoUniversalId` and `ProviderDown` return on the REST lookup route and the MCP tool. | Deleting the pick rule changes a documented route as a side effect. |
 | O9 | **Resolution cache policy.** No TTL, no re-resolve trigger, nothing states whether an automated resolve may overwrite `source='human'`. `resolved_at` currently has no reader. | A wrong listing is permanent and legible but not fixable. |
 | O10 | **§6's endpoint.** No route is named for the per-asset preview, no batch size, no mid-preview outage behaviour. | The section the operator's bug actually routes through. |
 | O11 | **Who runs the migration.** The outage-window half is answered: `0007` is additive, so the old binary keeps serving and there is no window between migrate and roll (§10). What remains is staffing. | §10 states an ordering it does not staff. |
-| O12 | **Is this one spec or three?** O1 + O2 + O3 together suggest *resolver + identity*, *price-table ownership*, *import UI* are three changes with three risk profiles and three rollbacks. | Everything above. |
+| O12 | **Is this one spec or three?** **ANSWERED 2026-12-02: three, with two here.** Slice 1 (identity read/write) and slice 2 (import UI) are this document's two PRs; slice 3 (the price-table split) is its own spec with its own rollback (§13). Risk profiles differ, so the splits differ. | Resolved; §13 is rewritten around it. |
 | O13 | **What does the app do with a delisted security?** **ANSWERED 2026-12-01, and it is not what this spec builds.** The operator sold GTQ1 well before the 2023 delisting, so there is no open position to mark. The report fails anyway because a **closed** position is required to have a live price — see §15. | The reported defect has a different, much smaller cause. §15. |
 
 ## 15. What `No price for GTQ1` actually was
