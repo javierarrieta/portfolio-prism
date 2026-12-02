@@ -379,3 +379,107 @@ Spec grew 435 → 517 lines. zoom_out is right that it is larger than the change
 without — the prose cuts landed in §4, not in §5.
 
 Convergence counter: **0 clean rounds**. Round 5 required.
+
+---
+
+# Round 5 — 2026-12-01
+
+Five fresh reviewers again.
+
+| Reviewer | Blockers | Majors | Nits |
+| --- | --- | --- | --- |
+| design_critic | 1 | 8 | 4 |
+| codebase_details | 1 | 1 | 5 |
+| structural | 2 | 7 | 11 |
+| implementation_readiness | 1 | 6 | 7 |
+| zoom_out | 1 | 4 | 3 |
+| **Total** | **6** | **26** | **~30** |
+
+**NOT CLEAN. The loop has now run five rounds with zero clean rounds and has reached its cap.**
+
+**The one blocker, found by four reviewers independently (and by the author before the round
+finished):** §5.2's sketch wrote `replay_at(...).await?` in the `Ok` arm. `replay_at` returns
+`anyhow::Result`, `ReportError` has no `From<anyhow::Error>`, so it does not compile — and the
+catch-all conversion an implementer would reach for replaces the three-way arm that maps
+`ProviderUnavailable` → 503 and everything else to `missing.add_rate` + `continue`, turning a
+missing rate into a whole-report 500. The prose four lines below said that arm "stays as
+written", so the snippet and the prose contradicted each other. zoom_out noted this is the same
+defect class as round 3's RB1, and that in this document a snippet/prose contradiction in §5.2 is
+what gets built. Fixed by showing the nested `match` with its three branches named.
+
+**Convergent findings (2+ independent confirmations), all fixed:**
+
+- `close` was a dead binding — the tail's only consumer was the `replay_at` call the sketch had
+  already moved into the arms. Dropped; one fewer local, one fewer `Option`.
+- The inconclusive-probe test asserted **today's behaviour backwards**: for a foreign asset the
+  pair prefetch runs before `resolve_close`, so an unseeded pair yields `missing_rates`, not
+  `missing_prices`; and a pair seeded fresh at the transaction dates makes the probe *succeed*,
+  so the arm D2 calls load-bearing had no test at all. Third round running in which a §7 test
+  would not exercise its target branch. Fixture now states both halves of the seeding and why
+  each is required.
+- The FX test needed the opposite seeding, and `fx_fixture` already provides it.
+- `ReportControls.tsx:114-115` was an open decision inside the change list, flagged three times.
+  **Decided: delete `"the dates or"`,** leaving "Changing the strategy will not produce it" —
+  true before and after. No test pins the sentence, so the cost is one new assertion.
+- D6 item 2 claimed provenance was nulled "on both routes' payloads"; the undated route's
+  `AssetTaxSummary` has no provenance field and D5 refuses to touch it. D6 is what the release
+  note reproduces verbatim, so the scope error would have shipped to users.
+- The uniformity test duplicated an existing test that is already a flat-asset-with-reachable-close
+  case. Folded into an extension rather than a second test.
+- The instruction to add a flat case to the `replay_at`/`calculate_lots` equivalence pin was
+  **unactionable**: that pin is USD/USD comparing open-lot fields, and a foreign flat case cannot
+  call `calculate_lots` at all — that is D5's own unfixed defect. Dropped.
+- `Some(…)` wrappers at `:1045-1061` and `:1070` understated as "pass them through".
+- Supersede markers had no text or placement; regeneration commands were unnamed. Both now literal.
+
+**New, and the most consequential single finding of the round:** the uniformity rule creates
+`fx_applied: true` with `fx_rate_date_used: null` on a flat foreign asset, and the test suite's
+own comment calls that pairing "the cell that lies" (`tax_report_test.rs:580-582`). `fx_applied`
+has no doc comment, so the reading existed only in the author's head. The pairing is defensible —
+realized figures really are converted, at transaction-date rates — so uniformity stands, but
+§5.3 now requires a doc comment saying so.
+
+Also: the probe's `Err(_)` swallowed `sqlx::Error` into a non-retryable 422 with no trace (now a
+`WARN`, per the `analytics.rs:192` convention); an `expired()` check was added before the probe;
+§8's "one indexed read" contradicted §5.2's own deadline paragraph and is restated as HTTP with
+retries and a quota dimension; D6 gained the SPLIT-only/zero-quantity case, which is real,
+user-visible, and was in neither D6 nor §7; §6's disambiguation heuristic named `realized_pnl`,
+which is not a field of `AssetTotals` at all, and the correct signal is non-zero
+`realized_cumulative` since `realized_in_window` is 0 for the live case; a Deployment / rollback /
+post-deploy-confirmation section was added, which every sibling spec has and this one lacked; and
+the round archaeology finally came out, including a review-round counter sitting in the Status
+field.
+
+**Reviewer claims checked and rejected:**
+
+- zoom_out's §2/§15 duplication is real and the `:975-999` vs `:976-999` drift proves it; §2 was
+  compressed and the two documents now cross-reference rather than both transcribe.
+- structural's M4 concluded the inconclusive arm is **untestable at the route**. Rejected after
+  measuring both freshness calls: the prefetch anchors on `window.to` over `FX_SERIES_WINDOW_DAYS
+  = 365`, `get_rate` anchors on each transaction date over `FX_LOOKBACK_DAYS = 30`. Different
+  anchor, different span, so the state is constructible — which is what reviewers 1, 2 and 4
+  specified.
+- implementation_readiness's nit 14 claimed `report_csv_test.rs:453` and `tax_report_test.rs:306`
+  were off by one. Both are the `async fn` lines; checked directly.
+- design_critic's `stats_engine` floor at `:256` and `fx_pricing_test.rs:174` were both wrong
+  again; `:255` and `:173` are correct, and `:174` had been adopted from round 4's reviewer.
+
+**The loop's own recommendation, recorded because it overrides a mechanical reading of the
+convergence rule.** zoom_out: *"The loop has run four rounds with zero clean rounds and its growth
+is now review-driven rather than defect-driven; the ratchet should be broken by
+approving-to-implement-with-edits, not by another fanout."* It found the mechanism correct and
+minimal, tried to break it through the SPLIT, over-sell, sell-before-buy, deadline and mixed
+rate/close states, and could not. Its three unblockers are all applied above.
+
+Spec 517 → 550 lines: it **grew**, despite the cuts. The author's commit message claimed a
+shrink to 400 and that claim was false; this paragraph is the correction.
+
+Two of zoom_out's three identified cuts were made (§2's duplicated trace compressed, the
+twelve-name not-breaking list moved here) but were smaller than the additions: the corrected
+§5.2 sketch alone is roughly twice the length of the one it replaced, and Deployment, the
+`fx_applied` contract and the SPLIT case all added lines. The largest identified cut —
+deduplicating the three deferred defects out of D4/D5/§8, worth ~70-80 lines — was not made.
+Recorded here so a later pass does not re-measure it.
+
+Convergence counter: **0 clean rounds, cap reached.** Next step is the operator's call, not
+another automatic fanout.
