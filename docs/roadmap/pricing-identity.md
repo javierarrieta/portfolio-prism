@@ -1,5 +1,8 @@
 # One symbol cannot be four things
 
+> **Superseded 2026-12-01:** the diagnosis here is superseded by
+> `docs/superpowers/specs/2026-12-01-closed-position-pricing-design.md`.
+
 Status: **superseded by a spec.** Recorded 2026-11-30, from a Degiro import on titan that
 stored the Xetra ticker `GTQ1` and made the tax report answer
 `pricing provider unavailable: status 404 Not Found`.

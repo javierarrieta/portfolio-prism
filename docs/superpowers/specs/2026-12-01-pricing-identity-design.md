@@ -4,15 +4,15 @@
 - **Status:** Spec under Goldfish review, round 1 repairs applied. Not approved for
   implementation; §14 lists the decisions that block it.
   **Justification revised 2026-12-01:** this is latent-risk work, not a bug fix. The defect
-  that motivated it turned out to be something else entirely (§15) and is fixed separately in
-  `2026-12-01-closed-position-pricing-design.md`. It stays open on the operator's explicit
-  call — the identity coupling is "a bomb waiting to explode" — and §1's ticker-reuse case is
-  the evidence for that, not a rhetorical flourish.
+  that motivated it turned out to be something else entirely (§15), and it has since shipped
+  separately — PR #101, released as `0bb33d3`. It stays open on the operator's explicit call —
+  the identity coupling is "a bomb waiting to explode" — and §1's ticker-reuse case is the
+  evidence for that, not a rhetorical flourish.
 - **Supersedes:** the ordering in `docs/roadmap/pricing-identity.md` — its step 1 (a bad
   ticker must be legible) shipped as #92, and its steps 2–3 are what this design replaces
   with a provider-neutral one.
 - **Implementation plan:** not yet written.
-- **Review record:** `goldfish_review_report.md` (repo root, uncommitted).
+- **Review record:** `goldfish_review_report.md` (repo root).
 
 Every claim marked *measured* was run on 2026-12-01 against the code at `a4af2e1`, the
 live cluster's manifests, or the public providers. Claims that are inference say so.
@@ -408,11 +408,11 @@ trait PriceSource {
 What is wrong with it, stated so the decision is answerable:
 
 - **The name is taken.** `schemas::PriceSource` already exists (`schemas.rs:351`, variants
-  `Database`/`Provider`), is returned by `resolve_close` (`analytics.rs:868,873`) and is
+  `Database`/`Provider`), is returned by `resolve_close` (`analytics.rs:866,868`) and is
   registered in the OpenAPI components. The file that needs both is `analytics.rs`.
 - **No `async`, no `Result`, and neither `Resolve` nor `Price` is defined.** Every adapter
   is a network call, and the error type has to reach §7's taxonomy.
-- **`price(symbol, date)` is single-date; the call sites are windows.** `analytics.rs:871`,
+- **`price(symbol, date)` is single-date; the call sites are windows.** `analytics.rs:899`,
   `stats_engine.rs:139,154` and `get_rate`'s FX prefetch all fetch ranges, governed by
   `stored_window_is_fresh` / `PRICE_WINDOW_FRESH_DAYS` (`currency_service.rs:33`) and
   `FX_LOOKBACK_DAYS` (`:26`). None of that is expressible in the sketch.
@@ -505,9 +505,9 @@ skip OpenFIGI.
 | Site | Today | After |
 | --- | --- | --- |
 | `analytics.rs:187` | current price by `asset.symbol` | resolved provider symbol |
-| `analytics.rs:852`, `:871` (`resolve_close`) | window read and provider fetch by symbol | resolved provider symbol |
-| `analytics.rs:985` | the dated report's per-asset close, `resolve_close(…, &asset.symbol, …)` | resolved provider symbol |
-| `analytics.rs:969` | **FX** prefetch: `fx_symbol(&asset.currency, &portfolio.base_currency)` | `fx_rates` by currency pair |
+| `analytics.rs:880`, `:899` (`resolve_close`) | window read and provider fetch by symbol | resolved provider symbol |
+| `analytics.rs:1013` | the dated report's per-asset close, `resolve_close(…, &asset.symbol, …)` | resolved provider symbol |
+| `analytics.rs:991` | **FX** prefetch: `fx_symbol(&asset.currency, &portfolio.base_currency)` | `fx_rates` by currency pair |
 | `stats_engine.rs:139`, `:154`, `:195` | series and current price by symbol | `asset_prices` by `asset_id` |
 | `currency_service.rs:535` (`get_rate`) | pair series by `fx_symbol` string | `fx_rates` by currency pair |
 | `currency_service.rs:612`, `:621` (`get_price`) | provider call and cache read keyed by symbol | `asset_id` for the read, resolved symbol for the fetch |
@@ -720,7 +720,7 @@ deployment step in `k8s-titan`, not a code change — and §1's own evidence abo
   assets and owners — bounded by holdings × history, noise at this scale. The less obvious
   cost is calls: `get_price` caches by symbol today, so N assets sharing a label cost one
   provider call; keyed by `asset_id`, each is its own cache row and its own outbound
-  request, on a path `analytics.rs:168-172` describes as hit on every portfolio open.
+  request, on a path `analytics.rs:169-172` describes as hit on every portfolio open.
 - **Restore maps bundle symbols to `asset_id`, and the bundle cannot disambiguate.**
   `restore.rs:301` iterates **every** portfolio in the bundle, `bundle.prices` is flat and
   carries no portfolio attribution, and the repo explicitly permits one symbol in two
@@ -787,6 +787,11 @@ decisions, not defects, and each rewrites part of the document above.
 | O5 | **D1's identity is contradicted by existing constraints.** `WriteError::IsinExists` refuses a second asset with a known ISIN in one portfolio, so two listings of one fund cannot be stored. Relax to `(isin, exchange)`? Does `uq_assets_portfolio_symbol` stay? | D1, §4, and whether the design can express its own model. |
 | O6 | **Repair path for the existing row.** No route writes `symbol`, `isin` or `exchange`; resolution happens on write; the CSV has no ISIN column yet. Drop-and-reimport reproduces the broken row. | The motivating defect ships unfixed without this. |
 | O7 | **Measure the positive case.** **ANSWERED 2026-12-01, and the answer is no.** `ES0143416115` (Siemens Gamesa) is delisted — Xetra last trading day 2023-02-17 — so no resolver can price it, and every Yahoo suffix form 404s. The design's success condition cannot be demonstrated with this holding, and the fallback that would "succeed" resolves to a different company. | The motivating defect is not an identity defect. See O13. |
+| O8 | **§7's empty cells** — what `Ambiguous`, `NoUniversalId` and `ProviderDown` return on the REST lookup route and the MCP tool. | Deleting the pick rule changes a documented route as a side effect. |
+| O9 | **Resolution cache policy.** No TTL, no re-resolve trigger, nothing states whether an automated resolve may overwrite `source='human'`. `resolved_at` currently has no reader. | A wrong listing is permanent and legible but not fixable. |
+| O10 | **§6's endpoint.** No route is named for the per-asset preview, no batch size, no mid-preview outage behaviour. | The section the operator's bug actually routes through. |
+| O11 | **Who runs the migration, and the outage window** between `0007` and the image roll. | §10 states an ordering it does not staff. |
+| O12 | **Is this one spec or three?** O1 + O2 + O3 together suggest *resolver + identity*, *price-table ownership*, *import UI* are three changes with three risk profiles and three rollbacks. | Everything above. |
 | O13 | **What does the app do with a delisted security?** **ANSWERED 2026-12-01, and it is not what this spec builds.** The operator sold GTQ1 well before the 2023 delisting, so there is no open position to mark. The report fails anyway because a **closed** position is required to have a live price — see §15. | The reported defect has a different, much smaller cause. §15. |
 
 ## 15. What `No price for GTQ1` actually was
@@ -797,45 +802,56 @@ delisting. It is not an identity failure, and no resolver in this document fixes
 1. The buys and sells are in `transactions`. The asset row never goes away — position is
    derived from transactions, and `assets` has no closed or active flag.
 2. The dated report iterates every asset with **any** transaction at or before the window
-   end (`in_scope`, `analytics.rs:951`). Sold years ago still satisfies that.
-3. It then demands a close at or before the window end (`analytics.rs:985`, `resolve_close`
-   at `:852`). The database read is a **narrow** window, `[to − FX_LOOKBACK_DAYS, to]`
-   (`window_start` at `:858`, used at `:861` and `:871`), so a cached 2021 row does not
+   end (`in_scope`, `analytics.rs:979`). Sold years ago still satisfies that.
+3. It then demands a close at or before the window end (`analytics.rs:1013`, `resolve_close`
+   at `:880`). The database read is a **narrow** window, `[to − FX_LOOKBACK_DAYS, to]`
+   (`window_start` at `:886`, used at `:889` and `:899`), so a cached 2021 row does not
    satisfy it. The provider is asked, and Yahoo
    404s — the security is delisted (§1).
-4. `NoData` → `missing.add_price("GTQ1")` (`:988`) → the report refuses to produce a tax
+4. `NoData` → `missing.add_price("GTQ1")` (`:1055`) → the report refuses to produce a tax
    document, and the UI prints `No price for GTQ1`
    (`frontend/src/components/ReportControls.tsx:91`).
 5. **The close is never used.** `replay_at` spends `current_price` only on `market_value`
-   and `unrealized_gain_loss` of **open** lots (`tax_engine.rs:976-999`). Realized P&L comes
-   from `replay()`, which takes no price parameter at all (`tax_engine.rs:639-647`). A flat
+   and `unrealized_gain_loss` of **open** lots (`tax_engine.rs:1021-1046`). Realized P&L comes
+   from `replay()`, which takes no price parameter at all (`tax_engine.rs:670-819`). A flat
    position has no open lots, so the missing close
    contributes nothing to any figure on the report.
 6. The undated paths have the same disease with a softer symptom: `analytics.rs:187-194`
-   logs a WARN and substitutes zero, and `stats_engine.rs:198` does it again. Zero is the
+   logs a WARN and substitutes zero, and `stats_engine.rs:199` does it again. Zero is the
    right value for a flat asset — but each portfolio open still pays a doomed provider call.
 7. **The FX leg is not involved, and that is corroborating evidence.** The live row is
-   `EUR` in a `EUR` portfolio, so `fx_applied` is false (`analytics.rs:944`) and the report
+   `EUR` in a `EUR` portfolio, so `fx_applied` is false (`analytics.rs:972`) and the report
    never asks for a rate — which is why the failure named `missing_prices` and not
    `missing_rates`. The sale was 2022-02-04, a year before the delisting, and realized P&L
    comes from the transaction's own price and fee, so no figure in the report was ever
    silently wrong. The bug is a refusal to produce a correct document, not a wrong number.
 
-**The defect: a closed position is required to have a live market price.** The fix is to skip
-the close when nothing is open at the window end, and it is not free of subtlety: "open" must
-be decided the way the engine decides it, because a `SPLIT` is a ratio multiplier applied to
-open lots (`tax_engine.rs:771`), so a signed sum of transaction quantities is wrong.
+**The defect: a closed position is required to have a live market price.** It is not free of
+subtlety to decide "open": the answer must come from the engine, because a `SPLIT` is a ratio
+multiplier applied to open lots (`tax_engine.rs:802-815`), so a signed sum of transaction
+quantities is wrong.
 
-Two shapes, both small, neither in this spec's scope:
+**SHIPPED 2026-12-02, PR #101 (`0bb33d3`).** Recorded here because this document predicted the
+wrong shape and a reader deserves the correction. The two candidate shapes were:
 
-- **(a) reorder inside `replay_at`.** It already receives `currency_service` and `pool`, so
-  it can build the lots first and obtain a close only if one remains open. Needs
-  `resolve_close` reachable from the engine rather than private to `analytics.rs`.
-- **(b) two-pass at the call site.** Run `replay_at` with a zero price — realized P&L is
-  unaffected — inspect `open_lots`, and fetch a real close only when it is non-empty. Costs a
-  second engine run for every genuinely held asset.
+- **(a) reorder inside `replay_at`**, obtaining a close only if a lot remains open. This needs
+  `resolve_close` reachable from the engine, which moves the API's provenance taxonomy
+  (`CloseFailure`, `PriceSource`, the `missing_*` caps) into the engine layer.
+- **(b) two-pass at the call site** — run `replay_at` with a zero price, inspect `open_lots`,
+  fetch a real close only when non-empty. Costs a second engine run for every held asset.
 
-(a) is the better shape: one run, and the rule lives next to the lot logic that defines it.
+What shipped is **neither, and cheaper than both**. `replay_at` builds its lots first and
+returns early when none has quantity, so a flat position never fetches a valuation-date rate at
+all — that half is (a) without moving `resolve_close`. The call site keeps its order and asks
+the openness question **only when `resolve_close` has already failed with `NoData`**, reusing
+that probe's result for the row and the totals — so a genuinely held asset runs `replay()`
+exactly once, which (b) could not promise. The earlier claim that "(a) is the better shape: one
+run, and the rule lives next to the lot logic" was right about the rule and wrong about the
+cost: the failure-driven version gets one run *and* keeps the taxonomy where it belongs.
+
+One consequence worth carrying into this document: a flat position reports **no** pricing
+provenance, on the resolved-close path as well as the probe path. Otherwise a tax file's
+contents would depend on whether a provider happened to answer.
 
 **Consequence for this document.** The identity work no longer has a live defect attached to
 it, and O7 can never be demonstrated with this holding — the closed-position fix (§15) is what
@@ -846,8 +862,3 @@ silently reassigned by the real world — `GAM` on Madrid moved from this ISIN t
 company (§1) — and nothing in the current schema would notice. The dangerous direction is not
 a 404, it is a 200 for the wrong issuer. On that basis the work stands, and it should be
 judged on §1's ticker-reuse case and §11's risks rather than on a bug it does not fix.
-| O8 | **§7's empty cells** — what `Ambiguous`, `NoUniversalId` and `ProviderDown` return on the REST lookup route and the MCP tool. | Deleting the pick rule changes a documented route as a side effect. |
-| O9 | **Resolution cache policy.** No TTL, no re-resolve trigger, nothing states whether an automated resolve may overwrite `source='human'`. `resolved_at` currently has no reader. | A wrong listing is permanent and legible but not fixable. |
-| O10 | **§6's endpoint.** No route is named for the per-asset preview, no batch size, no mid-preview outage behaviour. | The section the operator's bug actually routes through. |
-| O11 | **Who runs the migration, and the outage window** between `0007` and the image roll. | §10 states an ordering it does not staff. |
-| O12 | **Is this one spec or three?** O1 + O2 + O3 together suggest *resolver + identity*, *price-table ownership*, *import UI* are three changes with three risk profiles and three rollbacks. | Everything above. |
