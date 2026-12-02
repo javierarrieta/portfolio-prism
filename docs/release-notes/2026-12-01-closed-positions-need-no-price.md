@@ -17,14 +17,15 @@ realized figures really are converted, at their transaction-date rates.
 
 **An asset whose only transaction in the window is a SPLIT** now produces an `asset_totals`
 entry of zeros and no rows, instead of demanding a close for a position that has no lots.
+Same-currency holdings only: a foreign one still needs its pair covered at the split's date.
 
 **What still refuses, and why it can look flaky:**
 
 - A window ending *before* the sale. There the position is open and genuinely needs a mark,
   so the same holding produces a report for a later window and a `422` for an earlier one.
   The message does not say the window is the variable.
-- A foreign holding whose currency pair is not fresh at the window end. That refusal is
-  older than this change and also affects open positions.
+- A foreign holding whose currency pair has no close near one of its **transaction dates**.
+  The refusal names the symbol, not the pair, because that is the lookup that failed.
 
 ## What did not change
 

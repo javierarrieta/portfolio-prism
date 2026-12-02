@@ -1211,5 +1211,51 @@ async fn a_flat_foreign_assets_csv_cells_are_empty_not_zero() {
         assert_eq!(csv_cell(&header, row, "price_date_used"), "");
         assert_eq!(csv_cell(&header, row, "price_source"), "");
         assert_eq!(csv_cell(&header, row, "fx_rate_date_used"), "");
+        // The pairing this change introduces: the realized legs were converted, nothing
+        // was marked. A change that also dropped this cell would pass every other
+        // assertion in this test.
+        assert_eq!(csv_cell(&header, row, "fx_applied"), "true");
     }
+}
+
+#[tokio::test]
+async fn a_probe_that_meets_an_outage_is_still_a_503() {
+    // D2's probe arm enumerates `sqlx` and "everything else". A provider outage is not
+    // "everything else": the close is a symbol the provider has never heard of (404 ->
+    // NoData -> the probe runs at all), and the pair's provider is down (503). Reporting
+    // that as `missing_prices` tells the user their ticker is wrong while the provider was
+    // merely unreachable -- the mirror image of the bug the 422 exists for, and the arm
+    // sixty lines above this one maps the same error to a 503.
+    let (pool, user) = db_with_user("a_probe_that_meets_an_outage_is_still_a_503").await;
+    let port_id = common::seed_portfolio(&pool, user, "Probe Outage", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "PROBE", "Probe Corp", "USD").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    // The pair is fresh at the window end, so the prefetch answers from the database and
+    // no request happens before the probe. Nothing is stored near the transaction date, so
+    // the probe's per-transaction `get_rate` goes outbound -- into the outage.
+    common::seed_price(&pool, "USDEUR=X", day("2024-06-28"), "0.9000").await;
+    let yahoo = MockYahoo::serving_with_miss_overrides([], [
+        (
+            "USDEUR=X",
+            "503 Service Unavailable",
+            r#"{"chart":{"result":null,"error":{"code":"internal.server.error","description":"The service is temporarily unavailable"}}}"#,
+        ),
+    ]);
+    let client = Client::tracked(build_rocket_pricing(pool, user, yahoo.base_url()))
+        .await
+        .unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::ServiceUnavailable, "an outage is not a data answer");
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    assert_eq!(body["retryable"], true);
+    assert!(
+        body["missing_prices"].as_array().unwrap().is_empty(),
+        "an outage names no symbol; nothing was answered about any symbol"
+    );
 }

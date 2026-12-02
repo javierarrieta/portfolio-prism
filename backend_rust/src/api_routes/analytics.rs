@@ -1034,11 +1034,18 @@ pub async fn build_tax_report(
                         Ok(probe) => (None, None, probe),
                         Err(e) => {
                             // A database failure is a database failure whoever found it, so
-                            // it is classified as the arm above classifies it. Anything else
-                            // means the probe could not answer, and an unanswerable probe
-                            // must not re-classify a missing price into a missing rate.
+                            // it is classified as the arm above classifies it, and so is a
+                            // provider outage: an unreachable provider must not be reported
+                            // as a symbol the user got wrong. Anything else means the probe
+                            // could not answer, and an unanswerable probe must not
+                            // re-classify a missing price into a missing rate.
                             if let Some(sq) = e.downcast_ref::<sqlx::Error>() {
                                 return Err(ReportError::internal(sq.to_string()));
+                            }
+                            if let Some(PricingError::ProviderUnavailable(detail)) =
+                                e.downcast_ref::<PricingError>()
+                            {
+                                return Err(ReportError::provider(detail.clone()));
                             }
                             eprintln!(
                                 "WARN: open-lot probe failed for {}: {}",

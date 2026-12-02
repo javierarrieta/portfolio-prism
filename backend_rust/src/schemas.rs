@@ -290,13 +290,18 @@ pub struct DatedReplay {
     pub open_lots: Vec<DatedLot>,
     pub sell_breakdowns: Vec<SellBreakdown>,
     /// The base-currency price the open lots were valued at. The report sums lot values
-    /// and never multiplies this by a quantity of its own.
+    /// and never multiplies this by a quantity of its own. `ZERO` when nothing is open —
+    /// no lot consumed it, so no valuation-date rate was fetched either.
     pub current_price_base: Decimal,
-    /// The date whose close priced the market value, or `None` when no conversion
-    /// happened. Compared case-insensitively, matching `get_rate`'s own identity rule —
+    /// The date whose close priced the market value, or `None` when no conversion priced
+    /// anything. Compared case-insensitively, matching `get_rate`'s own identity rule —
     /// an asset stored as `"usd"` in a `"USD"` portfolio needs no conversion and must not
     /// report one. Reports the date of the row that actually produced the rate, which
     /// `select_rate` may answer with an earlier date than the one requested.
+    ///
+    /// `None` does **not** mean no conversion happened: a flat position's realized legs
+    /// are converted at their transaction dates, and this field is null because nothing
+    /// was *marked*. That is the one case where `fx_applied` is true beside a null here.
     pub fx_rate_date_used: Option<NaiveDate>,
 }
 
