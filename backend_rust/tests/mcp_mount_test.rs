@@ -13,13 +13,15 @@
 
 use backend_rust::agent::staging;
 use backend_rust::auth::pat;
+use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::asynchronous::Client;
 use serde_json::{json, Value};
 
 mod common;
 use common::{
-    build_rocket, build_rocket_oidc, build_rocket_with_agent_config, db_with_user,
+    build_rocket, build_rocket_oidc, build_rocket_with_agent_config, build_rocket_with_identity,
+    db_with_user,
 };
 
 async fn client(caller: &str) -> (sqlx::PgPool, i64, Client) {
@@ -844,5 +846,122 @@ async fn an_unmounted_surface_does_not_advertise_a_door() {
         client.get("/mcp").dispatch().await.status(),
         Status::NotFound,
         "an unmounted surface must not answer 405"
+    );
+}
+
+// --- identity on the staged write path ---------------------------------------------
+
+/// The proposal both identity tests below stage: one asset whose ISIN is the only thing
+/// there is to resolve from. The symbol is deliberately the label, not the listing — what
+/// the resolver answers is the symbol the provider knows.
+fn proposal_with_isin() -> Value {
+    json!({
+        "target": {"kind": "new", "name": "Depot", "base_currency": "EUR"},
+        "assets": [{
+            "symbol": "IWDA", "isin": "IE00B4L5Y983", "asset_type": "ETF",
+            "transactions": [
+                {"type": "BUY", "date": "2024-03-01", "quantity": "1.5", "price": "82.34", "fee": "0.00"}
+            ]
+        }]
+    })
+}
+
+/// Stage through `/mcp`, approve over the session route, apply through `/mcp`, and answer
+/// with the apply result.
+///
+/// One helper because the three steps are inseparable: an apply before the approval writes
+/// nothing, and re-doing the sequence in each test is how one of them ends up approving a
+/// different handle than it applies.
+async fn stage_approve_and_apply(client: &Client, secret: &str, proposal: Value) -> Value {
+    let (_, resp) = rpc(
+        client,
+        call(2, "stage_import", json!({"payload": proposal})),
+        Some(secret),
+    )
+    .await;
+    let handle = payload(&resp)["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("stage failed: {resp}"))
+        .to_string();
+
+    let approval = client
+        .post(format!("/api/staged-batches/{handle}/approve"))
+        .dispatch()
+        .await;
+    assert_eq!(approval.status(), Status::Ok, "a human approves the handle");
+
+    let (_, resp) = rpc(
+        client,
+        call(4, "apply_staged", json!({"handle": handle})),
+        Some(secret),
+    )
+    .await;
+    payload(&resp)
+}
+
+/// The tool resolves, because the resolver the process manages reaches it.
+///
+/// This is the half that a diff cannot prove: `apply_staged` called `staging::apply`, which
+/// carries a no-op resolver, so a staged import recorded no identity at all while the direct
+/// `apply_with_resolver` tests passed. Asserting the row exists is the only way to know the
+/// wiring is live on the path an agent actually uses.
+#[tokio::test]
+async fn a_staged_import_through_the_tool_records_the_identity_it_resolved() {
+    let (pool, user) = db_with_user("mcp_identity_resolved").await;
+    let client = Client::tracked(build_rocket_with_identity(
+        pool.clone(),
+        user,
+        FakeResolver::new(vec![(
+            vec!["IE00B4L5Y983"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "IWDA.AS".into(),
+                name: None,
+            },
+        )]),
+    ))
+    .await
+    .expect("valid rocket");
+    let secret = token(&pool, user, &["read", "import"]).await;
+    rpc(&client, initialize(1), Some(&secret)).await;
+
+    let applied = stage_approve_and_apply(&client, &secret, proposal_with_isin()).await;
+    assert_eq!(applied["status"], json!("applied"), "apply failed: {applied}");
+
+    let row: (String, String, String) = sqlx::query_as(
+        "SELECT provider, provider_symbol, source FROM asset_pricing_identity",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the staged apply must record the identity it resolved");
+    // `isin-unique`: a staged proposal carries no MIC, so no venue selected the listing.
+    assert_eq!(row, ("openfigi".into(), "IWDA.AS".into(), "isin-unique".into()));
+}
+
+/// §7's import column, on the path the agent uses.
+///
+/// The default test rocket's resolver answers `ProviderDown` for every ISIN — the honest
+/// "no network here" answer — and the import has to land anyway: every row of a broker
+/// statement goes through this path, so a provider outage that refused the write would lose
+/// the statement. The asset is stored and priced by its label; nothing is recorded as
+/// resolved.
+#[tokio::test]
+async fn a_staged_import_through_the_tool_survives_a_provider_outage() {
+    let (pool, user, client) = client("mcp_identity_outage").await;
+    let secret = token(&pool, user, &["read", "import"]).await;
+    rpc(&client, initialize(1), Some(&secret)).await;
+
+    let applied = stage_approve_and_apply(&client, &secret, proposal_with_isin()).await;
+    assert_eq!(applied["status"], json!("applied"), "apply failed: {applied}");
+
+    let (assets, identity): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM assets), (SELECT count(*) FROM asset_pricing_identity)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (assets, identity),
+        (1, 0),
+        "the asset is stored and priced by its label; nothing was resolved to record"
     );
 }
