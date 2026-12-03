@@ -129,33 +129,45 @@ impl StatsEngine {
             start_date
         };
 
-        let symbols: Vec<String> = assets.iter().map(|a| a.symbol.clone()).collect();
         let symbol_isin: HashMap<&str, Option<&str>> = assets.iter()
             .map(|a| (a.symbol.as_str(), a.isin.as_deref()))
             .collect();
 
+        // Fetch by the resolved symbol, key by the label. The two must not collapse into
+        // one variable: the daily loop below reads this map with `asset.symbol`, so a fetch
+        // key that also became the write key would make every lookup miss — silently,
+        // because the miss is `.unwrap_or(Decimal::ZERO)` and `has_prices` would still find
+        // the symbol in the map.
+        let asset_ids: Vec<i64> = assets.iter().map(|a| a.id).collect();
+        let provider_symbols = crate::services::identity::provider_symbols_for(pool, &asset_ids).await;
+
         let mut price_map: HashMap<(NaiveDate, String), Decimal> = HashMap::new();
-        for symbol in &symbols {
-            match currency_service.get_historical_prices(symbol, start_date, end_date, pool).await {
+        for asset in assets {
+            let fetch_as = provider_symbols
+                .get(&asset.id)
+                .map(String::as_str)
+                .unwrap_or(&asset.symbol);
+            match currency_service.get_historical_prices(fetch_as, start_date, end_date, pool).await {
                 Ok(daily_prices) => {
                     for (date, price) in daily_prices {
-                        price_map.insert((date, symbol.clone()), price);
+                        price_map.insert((date, asset.symbol.clone()), price);
                     }
                 }
                 Err(e) => {
-                    eprintln!("WARN: Failed to get historical prices for {}: {}", symbol, e);
+                    eprintln!("WARN: Failed to get historical prices for {}: {}", fetch_as, e);
                     // An outage must not erase the closes already in the database. The
                     // pricing layer's `Err` is the honest answer about the provider, and
                     // it stays honest; this is the consumer's own rule, and it is what
                     // the pre-branch swallow used to do by accident — serve the stored
                     // window so the series degrades to its last known value instead of
-                    // collapsing to zero for every date.
+                    // collapsing to zero for every date. The fallback reads by the same
+                    // symbol the fetch asked for, or it would reintroduce the miss.
                     if let Ok(stored) = currency_service
-                        .get_historical_prices_from_db(symbol, start_date, end_date, pool)
+                        .get_historical_prices_from_db(fetch_as, start_date, end_date, pool)
                         .await
                     {
                         for (date, price) in stored {
-                            price_map.insert((date, symbol.clone()), price);
+                            price_map.insert((date, asset.symbol.clone()), price);
                         }
                     }
                 }
@@ -188,7 +200,8 @@ impl StatsEngine {
             }
         }
 
-        for symbol in &symbols {
+        for asset in assets {
+            let symbol = &asset.symbol;
             let has_prices = price_map.keys().any(|(_, s)| s == symbol);
             if !has_prices {
                 let isin = symbol_isin.get(symbol.as_str()).and_then(|&i| i);

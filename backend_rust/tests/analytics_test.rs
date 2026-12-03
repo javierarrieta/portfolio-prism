@@ -4,6 +4,7 @@ use common::{
     build_rocket,
     db_with_user,
     seed_asset,
+    seed_daily_prices,
     seed_portfolio,
     seed_price,
     seed_split_sync,
@@ -14,6 +15,7 @@ use chrono::{Datelike, NaiveDate, Utc};
 use rocket::http::Status;
 use rocket::local::asynchronous::Client;
 use backend_rust::db::DbPool;
+use rust_decimal::Decimal;
 
 #[tokio::test]
 async fn test_tax_summary_empty_portfolio() {
@@ -323,4 +325,92 @@ async fn a_split_scales_the_original_quantity_alongside_the_remaining_one() {
     // 60 bought and 20 sold pre-split, then everything doubles: 120 opened, 80 left.
     assert_eq!(lot["original_qty"], "120.0", "60 bought, doubled by a 2:1 split");
     assert_eq!(lot["remaining_qty"], "80.0", "40 left after the sell, doubled by the split");
+}
+
+/// The `(date, value)` pairs `GET /performance` reports, parsed out of the weekly
+/// history it serialises.
+async fn weekly_series(client: &Client, portfolio_id: i64) -> Vec<(NaiveDate, Decimal)> {
+    let resp = client
+        .get(format!("/api/portfolios/{portfolio_id}/performance"))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    body["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|week| {
+            (
+                NaiveDate::parse_from_str(week["date"].as_str().unwrap(), "%Y-%m-%d").unwrap(),
+                week["value"].as_str().unwrap().parse::<Decimal>().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label() {
+    // The failure this exists for: `symbols` was both the argument handed to
+    // `get_historical_prices` and the key `price_map` was written under, while the
+    // series is *read* with `asset.symbol`. Fetch the resolved instrument but leave the
+    // write key on the fetched spelling and every lookup misses; the miss is
+    // `.unwrap_or(Decimal::ZERO)`, and `has_prices` still sees the symbol in the map, so
+    // the chart reads zero from the first buy onward and nothing warns.
+    //
+    // Two portfolios, identical except that one asset is resolved — its closes are
+    // stored under the provider's spelling, `RES.DE` — and the other is priced by its
+    // own label. Same instrument, same closes, so the two series must agree.
+    let (pool, user) = db_with_user("a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label").await;
+    let buy_day = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+    let buy_date = "2024-01-02T00:00:00Z";
+    // The window the engine asks for opens a year before the first transaction and ends
+    // today, and the pricing layer answers from the database only when the newest stored
+    // row is within `PRICE_WINDOW_FRESH_DAYS` of the end. So the seed is dense and runs
+    // from the window's start to today; a gap in either place reaches the provider.
+    let seeded_from = (buy_day - chrono::Duration::days(365)).to_string();
+    let today = Utc::now().date_naive().to_string();
+
+    let labelled = seed_portfolio(&pool, user, "Series label", "USD").await;
+    let labelled_asset = seed_asset(&pool, labelled, "PLAIN", "Priced by its label").await;
+    seed_transaction_at(&pool, labelled_asset, "BUY", 10.0, 100.0, 0.0, buy_date).await;
+    seed_daily_prices(&pool, "PLAIN", &seeded_from, &today, "110.0").await;
+
+    let resolved = seed_portfolio(&pool, user, "Series resolved", "USD").await;
+    let resolved_asset = seed_asset(&pool, resolved, "RES", "Priced by its provider symbol").await;
+    seed_transaction_at(&pool, resolved_asset, "BUY", 10.0, 100.0, 0.0, buy_date).await;
+    seed_daily_prices(&pool, "RES.DE", &seeded_from, &today, "110.0").await;
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source) \
+         VALUES ($1, 'openfigi', 'RES.DE', 'isin+venue')",
+    )
+    .bind(resolved_asset)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+    let labelled_series = weekly_series(&client, labelled).await;
+    let resolved_series = weekly_series(&client, resolved).await;
+
+    assert_eq!(
+        resolved_series, labelled_series,
+        "the same instrument and the same closes must report the same series"
+    );
+
+    // The weeks before the first buy hold no position and are zero in both portfolios,
+    // so they cannot tell the two apart. From the buy onward is exactly the stretch a
+    // fetch keyed one way and read another turns into zeros.
+    let mut priced_weeks = 0;
+    for (date, value) in &resolved_series {
+        if *date < buy_day {
+            continue;
+        }
+        assert!(
+            *value > Decimal::ZERO,
+            "no silent zeros: the resolved asset reports {value} for the week of {date}"
+        );
+        priced_weeks += 1;
+    }
+    assert!(priced_weeks > 0, "the seed must report weeks from the first buy onward");
 }
