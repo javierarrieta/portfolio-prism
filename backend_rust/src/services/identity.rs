@@ -1,6 +1,9 @@
 //! Asset identity: an ISIN plus a venue, and the venue's mapping to a provider's dialect.
 
+use std::collections::HashMap;
 use std::time::Duration;
+
+use sqlx::PgPool;
 
 /// ISO 10383 venues this deployment's statements can produce, mapped to OpenFIGI's
 /// `exchCode`. Hand-checked from OpenFIGI's published exchange-code list
@@ -493,6 +496,39 @@ fn yahoo_suffix_for(mic: &str) -> Option<&'static str> {
         .iter()
         .find(|(m, _)| *m == mic)
         .map(|(_, suffix)| *suffix)
+}
+
+/// The provider symbols for a batch of assets, keyed by `asset_id`.
+///
+/// **Absence means "no resolution", not "no price".** Callers fall back to `assets.symbol`
+/// (§5.4), so an empty map is the ordinary state for every asset imported before 1a and for
+/// every CSV-imported asset, which has no ISIN to resolve from. This function deliberately
+/// does not substitute the label: a reader must be able to tell "resolved" from "fell back",
+/// and the gate in `check_no_symbol_pricing.sh` depends on that distinction being visible at
+/// the call site.
+///
+/// One query per call. `build_tax_report` and `compute_performance` both run per portfolio
+/// open, so a per-asset read here would be an N+1 on the hottest path in the app.
+pub async fn provider_symbols_for(pool: &PgPool, asset_ids: &[i64]) -> HashMap<i64, String> {
+    if asset_ids.is_empty() {
+        return HashMap::new();
+    }
+    // `provider_symbol` is written in the price provider's dialect (§5.1), which is what the
+    // price path needs. There is one row per (asset, provider); 1a writes only `openfigi`.
+    sqlx::query_as::<_, (i64, String)>(
+        "SELECT asset_id, provider_symbol FROM asset_pricing_identity
+          WHERE asset_id = ANY($1)",
+    )
+    .bind(asset_ids)
+    .fetch_all(pool)
+    .await
+    .map(|rows| rows.into_iter().collect())
+    .unwrap_or_else(|e| {
+        // A failed read is a missing cache, not a failed report: the fallback is the label,
+        // and refusing here would turn a database hiccup into a pricing outage.
+        eprintln!("WARN: could not read pricing identity: {e}");
+        HashMap::new()
+    })
 }
 
 #[cfg(test)]
