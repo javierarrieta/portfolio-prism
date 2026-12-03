@@ -339,8 +339,8 @@ impl OpenFigiResolver {
 impl IdentityResolver for OpenFigiResolver {
     async fn resolve_many(&self, batch: &[ResolveQuery<'_>]) -> Vec<ResolveOutcome> {
         let mut outcomes = Vec::with_capacity(batch.len());
-        for chunk in batch.chunks(self.batch_size()) {
-            outcomes.extend(self.resolve_chunk(chunk).await);
+        for range in batches(batch.len(), self.batch_size()) {
+            outcomes.extend(self.resolve_chunk(&batch[range]).await);
         }
         outcomes
     }
@@ -352,9 +352,6 @@ impl IdentityResolver for OpenFigiResolver {
 
 #[derive(serde::Deserialize)]
 struct FigiJob {
-    /// `null` for an ISIN the provider could not map. The per-job `error` string that comes
-    /// with it ("No identifier found.") says the same thing, so it is deliberately not
-    /// modelled: both spellings are `UnknownSymbol`.
     data: Option<Vec<FigiRecord>>,
 }
 
@@ -366,7 +363,7 @@ struct FigiRecord {
     exch_code: Option<String>,
 }
 
-/// A whole chunk's outcome from a response that is not 200; `None` means "parse the body".
+/// A whole chunk's outcome from a response that is not 2xx; `None` means "parse the body".
 /// Pure, so the 429 rule is tested without a socket: `RateLimited` is its own answer and
 /// must never be folded into `UnknownSymbol`.
 fn status_outcomes(
@@ -380,11 +377,27 @@ fn status_outcomes(
     let outcome = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         ResolveOutcome::RateLimited { retry_after }
     } else {
-        // 5xx, and also 400/401/403: either the provider is down or it would not answer
-        // us. `ProviderDown`, never `UnknownSymbol` — §7's inversion, in either direction.
+        // Every other non-2xx — 5xx, 401, 403, 400 and 404 alike — is `ProviderDown`.
+        // This endpoint answers "no identifier found" with a 200 and `data: null`, which
+        // `outcome_for` turns into `UnknownSymbol`; a 404 from `/v3/mapping` therefore means
+        // the endpoint moved or the provider faulted, not that the caller's ISIN is wrong.
+        // Reporting it as `UnknownSymbol` would blame the user's ticker for the API having
+        // moved — §7's inversion, in the other direction.
         ResolveOutcome::ProviderDown
     };
     Some(vec![outcome; len])
+}
+
+/// The index ranges one request may carry, in order. Pure, so the arithmetic is tested
+/// without a socket: OpenFIGI rejects more than [`OpenFigiResolver::MAX_JOBS_ANONYMOUS`]
+/// jobs, and a resolver that posted the whole batch would turn an entire import into
+/// `ProviderDown` on the first request.
+fn batches(len: usize, size: usize) -> Vec<std::ops::Range<usize>> {
+    debug_assert!(size > 0, "a batch size of zero never advances");
+    (0..len)
+        .step_by(size)
+        .map(|start| start..(start + size).min(len))
+        .collect()
 }
 
 /// What one job's records mean. Every decision lives here so it can be tested without a
@@ -466,6 +479,10 @@ fn yahoo_suffix_for(mic: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    // `FakeResolver` and `offline_identity_resolver` are `#[cfg(debug_assertions)]`, so the
+    // tests that build one are gated the same way and `mod tests` is not: `cargo test
+    // --release` must still compile the table and outcome tests.
+    #[cfg(debug_assertions)]
     fn query<'a>(isin: &'a str, mic: Option<&'a str>) -> ResolveQuery<'a> {
         ResolveQuery { isin, mic }
     }
@@ -486,6 +503,7 @@ mod tests {
         ]
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn a_single_listing_resolves_without_a_venue() {
         let r = FakeResolver::new(vec![(
@@ -496,6 +514,7 @@ mod tests {
         assert_eq!(out, vec![ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), name: None }]);
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn several_listings_without_a_venue_are_ambiguous_not_a_guess() {
         // The rule this replaces picked `exchCode == "LX"` then the first row.
@@ -510,6 +529,7 @@ mod tests {
         assert!(matches!(out[0], ResolveOutcome::Ambiguous(ref c) if c.len() == 2));
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn one_outcome_per_query_in_order() {
         let r = FakeResolver::new(vec![
@@ -521,6 +541,7 @@ mod tests {
         assert!(matches!(out[1], ResolveOutcome::UnknownSymbol));
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn an_unscripted_isin_is_unknown_not_a_guess() {
         // The fallback is a field, not a literal `"*"` ISIN: the answer for an ISIN nobody
@@ -533,6 +554,7 @@ mod tests {
         assert!(matches!(out[0], ResolveOutcome::UnknownSymbol));
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn the_offline_resolver_never_lets_a_call_fail_a_write() {
         let out = offline_identity_resolver()
@@ -679,11 +701,15 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_that_is_not_a_200_is_provider_down_never_unknown_symbol() {
+    fn an_answer_that_is_not_a_2xx_is_provider_down_never_unknown_symbol() {
         for status in [
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             reqwest::StatusCode::UNAUTHORIZED,
             reqwest::StatusCode::BAD_REQUEST,
+            // A 404 is here on purpose: OpenFIGI answers "no such identifier" with a 200
+            // and `data: null`, so a 404 from this endpoint is a fault, not an answer
+            // about the ISIN. Reporting it as `UnknownSymbol` would blame the caller.
+            reqwest::StatusCode::NOT_FOUND,
         ] {
             assert_eq!(
                 status_outcomes(status, None, 1),
@@ -701,5 +727,32 @@ mod tests {
             OpenFigiResolver::new(Some("key".into())).batch_size(),
             100
         );
+    }
+
+    #[test]
+    fn a_batch_is_split_into_the_chunks_one_request_may_carry() {
+        assert!(batches(0, 10).is_empty(), "nothing to send is no request");
+
+        assert_eq!(batches(10, 10), vec![0..10], "a full batch is one request");
+        assert_eq!(
+            batches(11, 10),
+            vec![0..10, 10..11],
+            "the eleventh job needs a second request, not the same oversized one"
+        );
+        assert_eq!(batches(13, 10), vec![0..10, 10..13]);
+        assert_eq!(batches(101, 100), vec![0..100, 100..101], "the keyed size");
+
+        let chunks = batches(300, 10);
+        assert_eq!(chunks.len(), 30, "300 ISINs anonymous is 30 requests, not one");
+        assert!(chunks.iter().all(|range| range.len() == 10), "no chunk exceeds the limit");
+        assert_eq!(chunks.first(), Some(&(0..10)));
+        assert_eq!(chunks.last(), Some(&(290..300)));
+
+        // The last chunk carries whatever is left over, and nothing is dropped.
+        let tail = batches(303, 10);
+        assert_eq!(tail.len(), 31);
+        assert_eq!(tail.last(), Some(&(300..303)));
+        let covered: usize = tail.iter().map(|range| range.len()).sum();
+        assert_eq!(covered, 303, "every query lands in exactly one chunk");
     }
 }
