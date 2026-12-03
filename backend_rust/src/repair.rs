@@ -12,7 +12,7 @@
 
 use crate::db::DbPool;
 use crate::services::assets::{Resolution, upsert_identity};
-use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery};
+use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery, normalise_mic};
 
 /// What one run found, per row of §7's taxonomy, plus the population this command cannot
 /// reach at all.
@@ -103,11 +103,27 @@ pub async fn reresolve_identity(
     );
 
     for chunk in candidates.chunks(CHUNK) {
+        // The stored venue is normalised here because the column only constrains its case: a
+        // hand-edited, restored or older-build value can be a string no MIC table knows.
+        // `ResolveQuery`'s contract is that `mic` is already normalised, and `outcome_for`
+        // reads an unrecognised one as "no venue stated" — so passing the raw value would have
+        // the match ignore the venue while `source` below still claimed it selected the
+        // listing. The same gate the create path applies (`api_routes::transactions`).
+        let mics: Vec<Option<String>> = chunk
+            .iter()
+            .map(|asset| {
+                asset
+                    .exchange
+                    .as_deref()
+                    .and_then(|mic| normalise_mic(mic).ok().flatten())
+            })
+            .collect();
         let queries: Vec<ResolveQuery<'_>> = chunk
             .iter()
-            .map(|asset| ResolveQuery {
+            .zip(&mics)
+            .map(|(asset, mic)| ResolveQuery {
                 isin: &asset.isin,
-                mic: asset.exchange.as_deref(),
+                mic: mic.as_deref(),
             })
             .collect();
         let outcomes = resolver.resolve_many(&queries).await;
@@ -118,7 +134,7 @@ pub async fn reresolve_identity(
         );
 
         let mut resolved = Vec::new();
-        for (asset, outcome) in chunk.iter().zip(outcomes) {
+        for ((asset, mic), outcome) in chunk.iter().zip(&mics).zip(outcomes) {
             print_row(asset, &outcome);
             match outcome {
                 ResolveOutcome::Resolved {
@@ -130,9 +146,11 @@ pub async fn reresolve_identity(
                         Resolution {
                             provider: resolver.provider().to_string(),
                             provider_symbol,
-                            // The same rule both write paths apply: a stored venue was used
-                            // to select the listing, so it is part of what the row means.
-                            source: if asset.exchange.is_some() {
+                            // The same rule both write paths apply: a venue that was known and
+                            // therefore used to select the listing is part of what the row
+                            // means. A venue that is not a MIC was not used, so the row says
+                            // `isin-unique` rather than claiming a selection nobody made.
+                            source: if mic.is_some() {
                                 "isin+venue"
                             } else {
                                 "isin-unique"
@@ -295,13 +313,21 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
+        // The date comes from the database rather than from `chrono::Utc::now()`:
+        // `upsert_identity` writes `now()::date`, the *session's* date, and nothing pins the
+        // server's timezone. Comparing it to the test process's UTC date passes all day and
+        // fails for the hours the two disagree, on any non-UTC server.
+        let today: chrono::NaiveDate = sqlx::query_scalar("SELECT now()::date")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
         assert_eq!(
             rows,
             vec![(
                 asset,
                 "VWCE.AS".to_string(),
                 "isin-unique".to_string(),
-                chrono::Utc::now().date_naive(),
+                today,
             )],
             "one row, replaced, with a refreshed resolved_at"
         );

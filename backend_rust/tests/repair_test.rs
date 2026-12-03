@@ -6,10 +6,13 @@
 //!
 //! What these tests pin is the command's *decision* rules, not its printing: a dry run writes
 //! nothing; `--apply` writes only what resolved and leaves an ambiguous row for a human; a
-//! second run is a no-op; and the count of assets that have no ISIN at all — the CSV-imported
-//! population, which no resolver can help — is reported rather than silently skipped.
+//! rate-limited row does not take a resolved row down with it; a second run is a no-op; and the
+//! count of assets that have no ISIN at all — the CSV-imported population, which no resolver
+//! can help — is reported rather than silently skipped.
 
 mod common;
+
+use std::time::Duration;
 
 use backend_rust::db::DbPool;
 use backend_rust::repair::reresolve_identity;
@@ -120,6 +123,100 @@ async fn apply_writes_only_resolved_rows_and_leaves_ambiguous_alone() {
     .await
     .expect("the resolved row belongs to the asset that resolved");
     assert_eq!(written, ("openfigi".to_string(), "AAPL".to_string()));
+}
+
+/// A venue this deployment cannot map is not a venue, and the row must not say it was used.
+///
+/// `assets.exchange` has a `CHECK` for its case and none for membership, so a hand-edited,
+/// restored or older-build value can be a string no MIC table knows. `ResolveQuery`'s contract
+/// is that `mic` is already normalised and `outcome_for` reads anything else as "no venue
+/// stated"; passing the raw value would make the listing match ignore the venue while `source`
+/// still claimed `isin+venue` — the row would overstate how its symbol was chosen. The same
+/// gate the create path applies (`api_routes::transactions`) is the fix, and `source` is where
+/// it is observable: this fixture's answer is scripted, so the label is the whole assertion.
+#[tokio::test]
+async fn a_venue_that_is_not_a_mic_is_not_claimed_as_the_one_that_selected_the_listing() {
+    let (pool, user) = db_with_user("repair_bogus_mic").await;
+    let (_, asset) = seed_with_isin(&pool, user, "AAA", "US0378331005").await;
+    // Only reachable by editing the row: `services::assets::insert` refuses an unknown MIC
+    // (`WriteError::MicInvalid`), which is exactly why the repair command cannot assume the
+    // column only ever holds values it recognises.
+    sqlx::query("UPDATE assets SET exchange = 'ZZZZ' WHERE id = $1")
+        .bind(asset)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let resolver = FakeResolver::new(vec![(
+        vec!["US0378331005"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "AAPL".into(),
+            ticker: Some("AAPL".into()),
+            name: None,
+            security_type: None,
+        },
+    )]);
+
+    let report = reresolve_identity(&pool, &resolver, true)
+        .await
+        .expect("the apply run writes to the database");
+    assert_eq!(report.resolved, 1);
+
+    let source: String =
+        sqlx::query_scalar("SELECT source FROM asset_pricing_identity WHERE asset_id = $1")
+            .bind(asset)
+            .fetch_one(&pool)
+            .await
+            .expect("the resolved row exists");
+    assert_eq!(
+        source, "isin-unique",
+        "an unmappable venue selected nothing, so the row does not claim one did"
+    );
+}
+
+/// One rate-limited answer must not cost the row that resolved beside it.
+///
+/// §7 makes an outcome per item, never per batch, and the repair repeats that: the write is
+/// per resolved row, and a chunk is not abandoned because one row in it was throttled. Without
+/// this the command would be all-or-nothing against a provider that throttles precisely when
+/// the import is large, which is when an operator reaches for it.
+#[tokio::test]
+async fn a_rate_limited_row_does_not_take_the_row_that_resolved_down_with_it() {
+    let (pool, user) = db_with_user("repair_rate_limited").await;
+    let (_, resolved) = seed_with_isin(&pool, user, "AAA", "US0378331005").await;
+    let (_, limited) = seed_with_isin(&pool, user, "BBB", "IE00BK5BQT80").await;
+    let resolver = FakeResolver::new(vec![
+        (
+            vec!["US0378331005"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "AAPL".into(),
+                ticker: Some("AAPL".into()),
+                name: None,
+                security_type: None,
+            },
+        ),
+        (
+            vec!["IE00BK5BQT80"],
+            ResolveOutcome::RateLimited {
+                retry_after: Some(Duration::from_secs(30)),
+            },
+        ),
+    ]);
+
+    let report = reresolve_identity(&pool, &resolver, true)
+        .await
+        .expect("a throttled row is not an error");
+    assert_eq!((report.resolved, report.rate_limited), (1, 1));
+
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT asset_id FROM asset_pricing_identity")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids,
+        vec![resolved],
+        "the resolved row is written and the throttled one is left for the next run"
+    );
+    assert!(!ids.contains(&limited));
 }
 
 #[tokio::test]
