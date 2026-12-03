@@ -11,8 +11,8 @@
 //! can help — is reported rather than silently skipped.
 //!
 //! `--force` is the other half of O9: the cache has no TTL, so a *wrong* resolution never
-//! expires and needs an explicit way to be replaced. Force re-resolves rows whose
-//! `source <> 'human'`, never touches a human's row, and writes only under `--apply`.
+//! expires and needs an explicit way to be replaced. Force re-resolves any asset whose
+//! identity is not a human's, never touches a human's row, and writes only under `--apply`.
 
 mod common;
 

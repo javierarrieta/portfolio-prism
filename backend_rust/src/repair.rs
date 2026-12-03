@@ -78,10 +78,10 @@ struct UnresolvedAsset {
 /// what a repair run means by default.
 ///
 /// `force` is the other half of O9. "No TTL" means a resolution never expires, so a **wrong**
-/// one would otherwise be permanent; force widens the candidates to rows whose
-/// `source <> 'human'` and prints each row's previous symbol beside the new one, so the
-/// operator can see what changed before running it with `--apply`. A `source='human'` row is
-/// never touched, forced or not: a human's listing choice outranks the resolver permanently.
+/// one would otherwise be permanent; force widens the candidates to any asset whose identity
+/// is not a human's, and prints each row's previous symbol beside the new one, so the operator
+/// can see what changed before running it with `--apply`. A `source='human'` row is never
+/// touched, forced or not: a human's listing choice outranks the resolver permanently.
 ///
 /// A database failure is the only error — "nothing resolved" is a report, not a failure — and
 /// it is returned rather than counted, so the caller can exit non-zero and an operator does
