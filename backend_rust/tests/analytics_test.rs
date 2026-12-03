@@ -2,6 +2,7 @@ mod common;
 
 use common::{
     build_rocket,
+    build_rocket_pricing,
     db_with_user,
     seed_asset,
     seed_daily_prices,
@@ -10,6 +11,7 @@ use common::{
     seed_split_sync,
     seed_transaction,
     seed_transaction_at,
+    MockYahoo,
 };
 use chrono::{Datelike, NaiveDate, Utc};
 use rocket::http::Status;
@@ -380,6 +382,10 @@ async fn a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label() 
     let resolved_asset = seed_asset(&pool, resolved, "RES", "Priced by its provider symbol").await;
     seed_transaction_at(&pool, resolved_asset, "BUY", 10.0, 100.0, 0.0, buy_date).await;
     seed_daily_prices(&pool, "RES.DE", &seeded_from, &today, "110.0").await;
+    // The label names a different listing, so a read keyed to the label — or a fetch of
+    // both spellings — reports 10 x 100.0 here against the expected 10 x 110.0, rather
+    // than merely a value that happens to be non-zero.
+    seed_daily_prices(&pool, "RES", &seeded_from, &today, "100.0").await;
     sqlx::query(
         "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source) \
          VALUES ($1, 'openfigi', 'RES.DE', 'isin+venue')",
@@ -413,4 +419,110 @@ async fn a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label() 
         priced_weeks += 1;
     }
     assert!(priced_weeks > 0, "the seed must report weeks from the first buy onward");
+}
+
+/// A close and no timestamps: the provider answered the latest quote, and the dated
+/// range request parses to nothing. That is what makes the current-price backfill
+/// reachable — a close stored for today would make the window fresh instead.
+const LATEST_QUOTE_ONLY: &str =
+    r#"{"chart":{"result":[{"timestamp":[],"indicators":{"quote":[{"close":[42.50]}]}}],"error":null}}"#;
+
+#[tokio::test]
+async fn a_window_that_stops_short_still_prices_a_resolved_asset_from_the_stored_closes() {
+    // The price read's error arm is the path a provider outage takes, and it has its own
+    // rule: serve the stored window rather than collapse to zero. It must read the symbol
+    // the fetch asked for. Keyed to the label it only *reads* differently once the asset is
+    // resolved, and then a resolved asset falls back to no closes at all and the series is
+    // zeros — no warning that the fallback did nothing.
+    //
+    // The closes stop seven days short of today, beyond `PRICE_WINDOW_FRESH_DAYS`, so
+    // `get_historical_prices` asks the provider, the 404 mock answers `NoData`, and the
+    // fallback is what prices the portfolio. Stopping short also keeps this test honest
+    // about the map's key: a mis-keyed insert leaves the map empty here, and there is no
+    // close for today with which the current-price backfill could paper over it.
+    let (pool, user) = db_with_user("a_window_that_stops_short_still_prices_a_resolved_asset_from_the_stored_closes").await;
+    let buy_day = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+    let last_seeded = Utc::now().date_naive() - chrono::Duration::days(7);
+    let seeded_from = (buy_day - chrono::Duration::days(365)).to_string();
+
+    let port_id = seed_portfolio(&pool, user, "Stale window", "USD").await;
+    let asset_id = seed_asset(&pool, port_id, "RES", "Priced by its provider symbol").await;
+    seed_transaction_at(&pool, asset_id, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    seed_daily_prices(&pool, "RES.DE", &seeded_from, &last_seeded.to_string(), "110.0").await;
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source) \
+         VALUES ($1, 'openfigi', 'RES.DE', 'isin+venue')",
+    )
+    .bind(asset_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+    let series = weekly_series(&client, port_id).await;
+
+    // Bounded at the last stored close: past it there is no price in either the database
+    // or the provider, so the trailing week is legitimately zero.
+    let mut priced_weeks = 0;
+    for (date, value) in &series {
+        if *date < buy_day || *date > last_seeded {
+            continue;
+        }
+        assert_eq!(
+            *value,
+            "1100.00".parse::<Decimal>().unwrap(),
+            "the week of {date} must be priced from the stored close the fallback reads"
+        );
+        priced_weeks += 1;
+    }
+    assert!(priced_weeks > 0, "the seed must report weeks from the first buy to the last stored close");
+}
+
+#[tokio::test]
+async fn the_current_price_backfill_asks_the_provider_for_the_resolved_symbol() {
+    // The backfill that runs when a symbol has no closes in the window is the third site
+    // in `calculate_portfolio_performance` that names a symbol, and it named the label.
+    // A label can be a different listing, so a resolved asset was quoted from the wrong
+    // instrument — and, unlike the dated lookups, this one is invisible in the series
+    // because the backfill then writes that price under the label.
+    //
+    // A close stored for today would make the dated window fresh and the backfill would
+    // never run, so the provider has to answer the latest quote here: the mock serves a
+    // chart with a close and no timestamps, which `get_price` reads and
+    // `get_historical_prices` rejects as no data.
+    let (pool, user) = db_with_user("the_current_price_backfill_asks_the_provider_for_the_resolved_symbol").await;
+    let buy_day = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+
+    let port_id = seed_portfolio(&pool, user, "Current quote", "USD").await;
+    let asset_id = seed_asset(&pool, port_id, "RES", "Priced by its provider symbol").await;
+    seed_transaction_at(&pool, asset_id, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source) \
+         VALUES ($1, 'openfigi', 'RES.DE', 'isin+venue')",
+    )
+    .bind(asset_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The label's own quote, so a backfill keyed to the label reports 10 x 100.0 — a
+    // plausible number that is still the wrong instrument — instead of a bare zero.
+    seed_price(&pool, "RES", Utc::now().date_naive(), "100.0").await;
+
+    let yahoo = MockYahoo::serving([("RES.DE", LATEST_QUOTE_ONLY)]);
+    let client = Client::tracked(build_rocket_pricing(pool, user, yahoo.base_url())).await.unwrap();
+    let series = weekly_series(&client, port_id).await;
+
+    let mut priced_weeks = 0;
+    for (date, value) in &series {
+        if *date < buy_day {
+            continue;
+        }
+        assert_eq!(
+            *value,
+            "425.00".parse::<Decimal>().unwrap(),
+            "the week of {date} must be priced from the resolved symbol's quote (10 x 42.50)"
+        );
+        priced_weeks += 1;
+    }
+    assert!(priced_weeks > 0, "the backfill must price the weeks from the first buy onward");
 }

@@ -204,8 +204,18 @@ impl StatsEngine {
             let symbol = &asset.symbol;
             let has_prices = price_map.keys().any(|(_, s)| s == symbol);
             if !has_prices {
+                // The third spelling of "which symbol do we price with" in this function,
+                // and deliberately the same answer as the two above: this backfill writes
+                // into the map the label-keyed series reads, so asking the label here would
+                // price a resolved asset as whatever else that label happens to name. `isin`
+                // stays the asset's own — it selects a listing for `get_price`'s EODHD
+                // branch, it is not a price lookup.
+                let fetch_as = provider_symbols
+                    .get(&asset.id)
+                    .map(String::as_str)
+                    .unwrap_or(&asset.symbol);
                 let isin = symbol_isin.get(symbol.as_str()).and_then(|&i| i);
-                let current_price = match currency_service.get_price(symbol, isin, pool).await {
+                let current_price = match currency_service.get_price(fetch_as, isin, pool).await {
                     Ok(price) => price,
                     Err(e) => {
                         eprintln!("WARN: no price for {}: {}", symbol, e);
