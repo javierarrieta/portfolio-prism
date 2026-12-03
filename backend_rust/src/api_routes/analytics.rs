@@ -267,7 +267,13 @@ pub async fn sync_portfolio_splits(
         ..Default::default()
     };
     for asset in &assets {
-        match currency_service.sync_splits_for_asset(asset, pool).await {
+        // The provider spelling when one is resolved, the label otherwise (§5.4). One-element
+        // read for now; the report task replaces it with the request-scoped map.
+        let split_symbol = crate::services::identity::provider_symbols_for(pool, &[asset.id])
+            .await
+            .remove(&asset.id)
+            .unwrap_or_else(|| asset.symbol.clone());
+        match currency_service.sync_splits_for_asset(&split_symbol, asset.id, pool).await {
             Ok(n) => out.splits_inserted += n,
             Err(e) => out.failures.push(SyncSplitFailure {
                 asset_id: asset.id,

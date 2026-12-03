@@ -12,7 +12,6 @@
 
 mod common;
 
-use backend_rust::models::Asset;
 use backend_rust::services::currency_service::CurrencyService;
 use common::{
     MockYahoo,
@@ -47,20 +46,6 @@ async fn split_rows(pool: &DbPool, asset_id: i64) -> Vec<String> {
     .into_iter()
     .map(|(d,)| d)
     .collect()
-}
-
-fn asset(id: i64, portfolio_id: i64) -> Asset {
-    Asset {
-        id,
-        portfolio_id,
-        symbol: SYMBOL.to_string(),
-        name: "Split me".to_string(),
-        asset_type: "STOCK".to_string(),
-        sector: None,
-        currency: "USD".to_string(),
-        isin: None,
-        exchange: None,
-    }
 }
 
 #[tokio::test]
@@ -170,10 +155,9 @@ async fn a_transaction_older_than_the_last_sync_reopens_the_throttle() {
 
     let yahoo = MockYahoo::serving([(SYMBOL, SPLIT_ME)]);
     let svc = CurrencyService::with_base_url(yahoo.base_url());
-    let a = asset(asset_id, port_id);
 
     assert_eq!(
-        svc.sync_splits_for_asset(&a, &pool).await.unwrap(),
+        svc.sync_splits_for_asset(SYMBOL, asset_id, &pool).await.unwrap(),
         0,
         "the split predates the only trade, so the first sync correctly inserts nothing"
     );
@@ -182,7 +166,7 @@ async fn a_transaction_older_than_the_last_sync_reopens_the_throttle() {
     seed_transaction_at(&pool, asset_id, "BUY", 10.0, 60.0, 0.0, "2024-01-01T00:00:00Z").await;
 
     assert_eq!(
-        svc.sync_splits_for_asset(&a, &pool).await.unwrap(),
+        svc.sync_splits_for_asset(SYMBOL, asset_id, &pool).await.unwrap(),
         1,
         "a trade older than the last sync's coverage must reopen the throttle"
     );
@@ -204,7 +188,7 @@ async fn a_throttle_within_the_window_and_covering_the_history_suppresses_the_fe
     let svc = CurrencyService::with_base_url(yahoo.base_url());
 
     assert_eq!(
-        svc.sync_splits_for_asset(&asset(asset_id, port_id), &pool).await.unwrap(),
+        svc.sync_splits_for_asset(SYMBOL, asset_id, &pool).await.unwrap(),
         0,
         "a seeded throttle covering the asset's whole history must short-circuit"
     );
@@ -241,4 +225,33 @@ async fn deleting_an_asset_drops_its_throttle_row() {
         .await
         .unwrap();
     assert_eq!(left.0, 0, "the throttle row must not outlive the asset");
+}
+
+#[tokio::test]
+async fn split_sync_asks_for_the_symbol_it_is_given() {
+    // The signature is the point: it took `&Asset` and built the chart URL from
+    // `asset.symbol`, so a resolved asset still fetched the label's chart — the whole
+    // reason the identity table exists. Passing the symbol makes that impossible to get
+    // wrong silently, and the mock's request log is what proves the URL was built from
+    // the argument rather than from the stored label.
+    let (pool, user) = db_with_user("split_sync_asks_for_the_symbol_it_is_given").await;
+    let port_id = seed_portfolio(&pool, user, "Resolved", "USD").await;
+    // The label, which is what the URL used to be built from.
+    let asset_id = seed_asset(&pool, port_id, "VWCE", "Resolved label").await;
+
+    // No provider answer for anything, so the count is 0. The assertion is which symbol
+    // was asked for.
+    let yahoo = MockYahoo::serving::<0>([]);
+    let svc = CurrencyService::with_base_url(yahoo.base_url());
+
+    let n = svc.sync_splits_for_asset("VWCE.DE", asset_id, &pool).await.unwrap();
+    assert_eq!(n, 0);
+
+    let paths = yahoo.paths();
+    assert_eq!(paths.len(), 1, "one fetch, saw {paths:?}");
+    assert!(
+        paths[0].starts_with("GET /v8/finance/chart/VWCE.DE?"),
+        "the chart URL must carry the symbol the caller passed, not the asset's label; saw {:?}",
+        paths[0]
+    );
 }
