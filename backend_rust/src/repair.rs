@@ -425,4 +425,15 @@ mod tests {
             "one row, replaced, with a refreshed resolved_at"
         );
     }
+
+    /// [`resolved_detail`] is three strings and no other logic — and those strings are force
+    /// mode's whole product, because the operator's question is "did this change?". A bare
+    /// symbol would answer the same way for a replacement and a confirmation, which is why
+    /// `(unchanged)` exists and why this pins all three arms rather than the interesting one.
+    #[test]
+    fn resolved_detail_names_what_the_reresolve_replaced() {
+        assert_eq!(resolved_detail("VWCE.DE", Some("VWCE.AS")), "VWCE.DE (was VWCE.AS)");
+        assert_eq!(resolved_detail("VWCE.DE", Some("VWCE.DE")), "VWCE.DE (unchanged)");
+        assert_eq!(resolved_detail("VWCE.DE", None), "VWCE.DE");
+    }
 }

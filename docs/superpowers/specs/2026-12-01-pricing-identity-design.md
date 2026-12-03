@@ -643,7 +643,8 @@ runbook with its own outage window.
   it is listed here as an accepted gap rather than a solved problem.
 - **Both resolvers down.** Nothing new resolves. Existing assets keep pricing by label (the
   fallback), and `source='human'` stays available. The same persistence is why a wrong
-  resolution is permanent: nothing expires or re-resolves (O9).
+  resolution is permanent: nothing expires on a timer (O9), the repair command does not
+  re-resolve a row unless it is asked to, and `--force` is that explicit ask.
 - **The MIC table is wrong for a venue.** A wrong mapping produces `UnknownSymbol` — loud, not a
   wrong price. The dangerous direction, a mapping to a *different real listing*, is caught by
   the UI showing the resolved symbol before anything is written. A MIC with no row collapses
@@ -664,7 +665,7 @@ runbook with its own outage window.
 | A route or UI that edits `symbol`, `isin` or `exchange` | §5.4: the absence is load-bearing; needs 1b first |
 | The restore remap for `asset_prices` | belongs to the split (D4) |
 | Populating `asset_pricing_identity.currency` | D7 — the quote is in hand only at price time, and §6 is where it is read |
-| A `--force` re-resolve mode | **Built 2026-12-03, as a follow-up to 1b** — `--reresolve-identity --force` re-resolves rows whose `source <> 'human'`, prints old and new, and never touches a human row. It stays listed here for the reason it exists rather than as outstanding work: O9 decided *no TTL*, so nothing expires, and a wrong resolution would otherwise be permanent (the repair command's default still only fills missing rows) |
+| A `--force` re-resolve mode | **Built 2026-12-03, as a follow-up to 1b** — `--reresolve-identity --force` re-resolves assets whose identity is not a human's, prints old and new, and never touches a human row. It stays listed here for the reason it exists rather than as outstanding work: O9 decided *no TTL*, so nothing expires, and a wrong resolution would otherwise be permanent (the repair command's default still only fills missing rows) |
 | Retiring the bundle's `prices` section shape | the register is `docs/backup-schema/README.md`; independent of the `v2` field bump |
 
 ## 13. Landing order
@@ -729,7 +730,7 @@ slice 2, which is why they no longer block 1a.
 | # | Question | Blocks |
 | --- | --- | --- |
 | O8 | What `GET /api/assets/lookup` and MCP `lookup_asset` return for `Ambiguous` and `NoUniversalId`. The route has no field for candidates; the tool has no picker. Cheapest answer on the table: delegate `resolve_isin` to the resolver and add a `candidates` array, which also removes the second OpenFIGI client. | 1b's gate, slice 2 |
-| O9 | **Resolution cache policy.** **ANSWERED 2026-12-02: no TTL.** A resolution never expires on a timer; `resolved_at` is a display date, not a freshness gate, and nothing reads it for a decision. An automated resolve never overwrites a row with `source='human'` — a human's listing choice outranks the resolver permanently. The consequence, stated rather than discovered: a **wrong** resolution is also permanent until something forces a re-resolve. That is §11's ticker-reuse risk with a named remedy: a `--force` mode on the repair command that re-resolves rows where `source <> 'human'`, printing old and new before writing. Not in 1b; it is the smallest thing that makes "no TTL" livable — and it is what got built next (2026-12-03), so the remedy is no longer outstanding while the no-TTL policy itself is unchanged. | Resolved for 1b; `--force` followed and is built. |
+| O9 | **Resolution cache policy.** **ANSWERED 2026-12-02: no TTL.** A resolution never expires on a timer; `resolved_at` is a display date, not a freshness gate, and nothing reads it for a decision. An automated resolve never overwrites a row with `source='human'` — a human's listing choice outranks the resolver permanently. The consequence, stated rather than discovered: a **wrong** resolution is also permanent until something forces a re-resolve. That is §11's ticker-reuse risk with a named remedy: a `--force` mode on the repair command that re-resolves assets whose identity is not a human's, printing old and new before writing. Not in 1b; it is the smallest thing that makes "no TTL" livable — and it is what got built next (2026-12-03), so the remedy is no longer outstanding while the no-TTL policy itself is unchanged. | Resolved for 1b; `--force` followed and is built. |
 | O10 | §6's endpoint: no route named, no batch size, no mid-preview outage behaviour. | Slice 2 |
 | O11 | Who runs `0007`, and the `--reresolve-identity` pass, on the day. | 1a deploy |
 

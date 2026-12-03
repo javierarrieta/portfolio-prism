@@ -460,3 +460,53 @@ async fn a_second_force_apply_leaves_one_row_with_the_same_symbol() {
     assert_eq!(rows[0].2, "isin-unique", "the source follows the new resolution");
 }
 
+/// Force is also a repair: an asset with no identity row at all is filled by the same run.
+///
+/// This is the clause `--force` shares with the default mode, and the reason it is easy to
+/// lose: every other force test seeds a row, so a candidate query that only looked at
+/// existing rows would leave the tests green and silently skip every pre-resolver asset the
+/// command exists for. The two assets are asserted by id and symbol so the fill is named
+/// rather than inferred from a count.
+#[tokio::test]
+async fn force_also_fills_a_missing_row() {
+    let (pool, user) = db_with_user("repair_force_fills_missing").await;
+    let (_, filled) = seed_with_isin(&pool, user, "VWCE", "IE00BK5BQT80").await;
+    let (_, replaced) = seed_with_isin(&pool, user, "AAA", "US0378331005").await;
+    seed_identity(&pool, replaced, "AAPL.OLD", "isin+venue").await;
+    let resolver = FakeResolver::new(vec![
+        (
+            vec!["IE00BK5BQT80"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "VWCE.DE".into(),
+                ticker: Some("VWCE".into()),
+                name: None,
+                security_type: None,
+            },
+        ),
+        (
+            vec!["US0378331005"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "AAPL".into(),
+                ticker: Some("AAPL".into()),
+                name: None,
+                security_type: None,
+            },
+        ),
+    ]);
+
+    let report = reresolve_identity(&pool, &resolver, true, true)
+        .await
+        .expect("the forced apply writes to the database");
+    assert_eq!(
+        (report.resolved, report.changed),
+        (2, 2),
+        "one row was filled and one replaced; both are changes the operator could not see before"
+    );
+
+    let rows = identity_rows(&pool).await;
+    assert_eq!(
+        rows.iter().map(|row| (row.0, row.1.as_str())).collect::<Vec<_>>(),
+        vec![(filled, "VWCE.DE"), (replaced, "AAPL")],
+        "the asset that had no row got one, and the asset that had one was re-resolved"
+    );
+}
