@@ -183,6 +183,8 @@ export interface components {
     AssetCreate: {
       asset_type: string;
       currency: string;
+      /** @description ISO 10383 MIC, stored uppercase. Empty means "the statement did not say". */
+      exchange?: string;
       isin?: string;
       name: string;
       sector?: string | null;

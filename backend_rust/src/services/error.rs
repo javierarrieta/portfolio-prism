@@ -20,6 +20,8 @@ pub enum WriteError {
     /// The ISIN is present but is not 12 alphanumeric characters with a valid
     /// check digit.
     IsinInvalid,
+    /// The venue is not an ISO 10383 MIC this deployment knows.
+    MicInvalid,
     /// A `SPLIT` with a zero or negative quantity or price. A split ratio of
     /// zero is not a ratio.
     InvalidSplit,
@@ -39,6 +41,7 @@ impl From<WriteError> for Status {
             WriteError::SymbolExists => Status::BadRequest,
             WriteError::IsinExists => Status::Conflict,
             WriteError::IsinInvalid => Status::BadRequest,
+            WriteError::MicInvalid => Status::BadRequest,
             WriteError::InvalidSplit => Status::BadRequest,
             WriteError::DateOutOfRange => Status::BadRequest,
             WriteError::Database => Status::InternalServerError,

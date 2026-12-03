@@ -1440,6 +1440,10 @@
           "currency": {
             "type": "string"
           },
+          "exchange": {
+            "type": "string",
+            "description": "ISO 10383 MIC, stored uppercase. Empty means \"the statement did not say\"."
+          },
           "isin": {
             "type": "string"
           },

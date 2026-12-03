@@ -37,6 +37,19 @@ fn asset_create(symbol: &str) -> AssetCreate {
         sector: None,
         currency: "USD".to_string(),
         isin: String::new(),
+        exchange: String::new(),
+    }
+}
+
+fn create_with(symbol: &str, isin: Option<&str>, exchange: Option<&str>) -> AssetCreate {
+    AssetCreate {
+        symbol: symbol.to_string(),
+        name: symbol.to_string(),
+        asset_type: "STOCK".to_string(),
+        sector: None,
+        currency: "EUR".to_string(),
+        isin: isin.unwrap_or("").to_string(),
+        exchange: exchange.unwrap_or("").to_string(),
     }
 }
 
@@ -318,4 +331,107 @@ async fn a_lowercase_row_is_found_by_the_check_rather_than_slipping_past_it() {
         WriteError::SymbolExists,
         "a collision the service can name, not a database error from the index"
     );
+}
+
+/// One ISIN, two venues, one portfolio: the case D1 exists for.
+///
+/// The check that used to refuse this is `SELECT id … WHERE portfolio_id = $1 AND isin = $2`,
+/// which treats a fund listed in Xetra and Amsterdam as one asset and makes the second listing
+/// impossible to record. Identity is (ISIN, venue), not ISIN alone.
+#[tokio::test]
+async fn two_listings_of_one_fund_can_both_be_stored() {
+    let (pool, user) = db_with_user("two_listings_one_fund").await;
+    let port = seed_portfolio(&pool, user, "Listings", "EUR").await;
+
+    let a = assets::insert(
+        &mut pool.acquire().await.unwrap(),
+        port,
+        &create_with("VWCE", Some("IE00BK5BQT80"), Some("XETR")),
+    )
+    .await;
+    let b = assets::insert(
+        &mut pool.acquire().await.unwrap(),
+        port,
+        &create_with("VWCE2", Some("IE00BK5BQT80"), Some("XAMS")),
+    )
+    .await;
+    assert!(a.is_ok(), "first listing: {a:?}");
+    assert!(
+        b.is_ok(),
+        "second listing of the same ISIN at another venue: {b:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_isin_at_the_same_venue_is_still_refused() {
+    let (pool, user) = db_with_user("same_isin_same_venue").await;
+    let port = seed_portfolio(&pool, user, "Dup", "EUR").await;
+    let mut conn = pool.acquire().await.unwrap();
+    assets::insert(
+        &mut conn,
+        port,
+        &create_with("AAA", Some("IE00BK5BQT80"), Some("XETR")),
+    )
+    .await
+    .unwrap();
+    let again = assets::insert(
+        &mut conn,
+        port,
+        &create_with("BBB", Some("IE00BK5BQT80"), Some("XETR")),
+    )
+    .await;
+    assert_eq!(again.unwrap_err(), WriteError::IsinExists);
+}
+
+#[tokio::test]
+async fn two_null_venue_rows_with_one_isin_are_refused() {
+    // `= NULL` would match nothing here and admit the duplicate the check exists for.
+    let (pool, user) = db_with_user("null_venue_dup").await;
+    let port = seed_portfolio(&pool, user, "NullVenue", "EUR").await;
+    let mut conn = pool.acquire().await.unwrap();
+    assets::insert(
+        &mut conn,
+        port,
+        &create_with("AAA", Some("IE00BK5BQT80"), None),
+    )
+    .await
+    .unwrap();
+    let again = assets::insert(
+        &mut conn,
+        port,
+        &create_with("BBB", Some("IE00BK5BQT80"), None),
+    )
+    .await;
+    assert_eq!(
+        again.unwrap_err(),
+        WriteError::IsinExists,
+        "IS NOT DISTINCT FROM, not ="
+    );
+}
+
+#[tokio::test]
+async fn a_lowercase_mic_is_stored_uppercase_not_500() {
+    let (pool, user) = db_with_user("lowercase_mic").await;
+    let port = seed_portfolio(&pool, user, "Case", "EUR").await;
+    let a = assets::insert(
+        &mut pool.acquire().await.unwrap(),
+        port,
+        &create_with("AAA", None, Some("xetr")),
+    )
+    .await
+    .expect("a lowercase venue is normalised, not rejected by the CHECK");
+    assert_eq!(a.exchange.as_deref(), Some("XETR"));
+}
+
+#[tokio::test]
+async fn an_unknown_mic_is_a_named_refusal_not_a_database_error() {
+    let (pool, user) = db_with_user("unknown_mic").await;
+    let port = seed_portfolio(&pool, user, "Unknown", "EUR").await;
+    let bad = assets::insert(
+        &mut pool.acquire().await.unwrap(),
+        port,
+        &create_with("AAA", None, Some("ZZZZ")),
+    )
+    .await;
+    assert_eq!(bad.unwrap_err(), WriteError::MicInvalid);
 }

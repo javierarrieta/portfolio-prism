@@ -1399,6 +1399,9 @@ async fn resolve_asset(
             .clone()
             .unwrap_or_else(|| base_currency.to_string()),
         isin: pa.isin.clone().unwrap_or_default(),
+        // A staged proposal carries no venue — `ProposalAsset` has no MIC field — so the
+        // asset takes the same "the statement did not say" value an empty `AssetCreate` does.
+        exchange: String::new(),
     };
     let asset = asset_service::insert(tx, portfolio_id, &create)
         .await

@@ -5,6 +5,7 @@ use crate::models::Asset;
 use crate::schemas::AssetCreate;
 use crate::services::currency_service::CurrencyService;
 use crate::services::error::WriteError;
+use crate::services::identity::normalise_mic;
 
 /// Insert one asset row and return it.
 ///
@@ -30,11 +31,16 @@ use crate::services::error::WriteError;
 /// still both pass the `SELECT`, but exactly one `INSERT` lands and the other gets a database
 /// error — which is the correct outcome and the reason the index exists.
 ///
-/// `isin` has the same shape and no index: the check below is a `SELECT`-then-`INSERT` with a
-/// window, and two concurrent writers can each store a row for one ISIN in one portfolio.
+/// `isin` has the same shape and no unique index: the check below is a `SELECT`-then-`INSERT`
+/// with a window, and two concurrent writers can each store a row for one ISIN in one portfolio.
 /// It is left that way on purpose rather than by omission — closing it needs the same
 /// audit-first migration, and the audit script reports existing ISIN collisions so the
 /// decision is made with the data in view. Do not read the symbol index as covering it.
+/// `0007`'s `assets_portfolio_isin` is not unique and closes nothing; it serves the lookup.
+///
+/// The ISIN check is on `(isin, exchange)`, with `IS NOT DISTINCT FROM` rather than `=`: one
+/// ISIN is legitimately two assets when it trades at two venues, and `= NULL` matches nothing,
+/// so the plain comparison would have admitted two venue-less rows for one ISIN.
 ///
 /// A note for whoever adds the ISIN one: do not normalize symbols in a migration to make the
 /// data match a constraint. `historical_prices` is keyed by the symbol string, not by
@@ -46,6 +52,11 @@ pub async fn insert(
     create: &AssetCreate,
 ) -> Result<Asset, WriteError> {
     let symbol = create.symbol.to_uppercase();
+
+    // Uppercase here for the same reason `symbol` and `isin` are: every caller stores the
+    // same canonical form, and the column's CHECK only enforces that it *is* uppercase —
+    // a lowercase MIC reaching it is a raw 23514, which maps to a 500.
+    let exchange = normalise_mic(&create.exchange).map_err(|_| WriteError::MicInvalid)?;
 
     let existing = sqlx::query_as!(
         Asset,
@@ -79,9 +90,11 @@ pub async fn insert(
         // error under sqlx-postgres, not a compile error. The value is only tested
         // for presence, but the row still has to decode.
         let isin_exists: Option<i64> = sqlx::query_scalar!(
-            "SELECT id FROM assets WHERE portfolio_id = $1 AND isin = $2",
+            "SELECT id FROM assets WHERE portfolio_id = $1 AND isin = $2
+               AND exchange IS NOT DISTINCT FROM $3",
             portfolio_id,
-            &isin_upper
+            &isin_upper,
+            exchange.as_deref()
         )
         .fetch_optional(&mut *conn)
         .await
@@ -100,15 +113,16 @@ pub async fn insert(
 
     sqlx::query_as!(
         Asset,
-        "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+        "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin, exchange)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *",
         portfolio_id,
         &symbol,
         &create.name,
         create.asset_type.to_uppercase(),
         create.sector.as_deref(),
         &resolved_currency,
-        isin.as_deref()
+        isin.as_deref(),
+        exchange.as_deref()
     )
     .fetch_one(&mut *conn)
     .await
