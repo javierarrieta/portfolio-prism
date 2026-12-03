@@ -33,12 +33,21 @@ async fn one_query_returns_every_resolution_it_was_asked_for() {
     let port = seed_portfolio(&pool, user, "P", "EUR").await;
     let a = seed_asset(&pool, port, "AAA", "A").await;
     let b = seed_asset(&pool, port, "BBB", "B").await;
+    // A third resolution the request does not name, in a portfolio it does not name either.
+    // In production the argument is one portfolio's ids, and an unscoped read would put
+    // another portfolio's symbols in this map — a price series nobody asked for, and one the
+    // caller would then apply to an asset that is not in the report. Without this row, a
+    // query missing its `WHERE` answers exactly `{a, b}` and the test above passes.
+    let other = seed_portfolio(&pool, user, "Other", "EUR").await;
+    let c = seed_asset(&pool, other, "CCC", "C").await;
     sqlx::query(
         "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
-         VALUES ($1,'openfigi','AAA.DE','isin+venue'), ($2,'openfigi','BBB.AS','isin+venue')",
+         VALUES ($1,'openfigi','AAA.DE','isin+venue'), ($2,'openfigi','BBB.AS','isin+venue'),
+                ($3,'openfigi','CCC.TO','isin+venue')",
     )
     .bind(a)
     .bind(b)
+    .bind(c)
     .execute(&pool)
     .await
     .unwrap();
@@ -46,6 +55,37 @@ async fn one_query_returns_every_resolution_it_was_asked_for() {
     let got = provider_symbols_for(&pool, &[a, b]).await;
     assert_eq!(got.get(&a).map(String::as_str), Some("AAA.DE"));
     assert_eq!(got.get(&b).map(String::as_str), Some("BBB.AS"));
+    assert_eq!(got.len(), 2, "only the ids asked for may be in the answer");
+    assert_eq!(
+        got.get(&c),
+        None,
+        "`CCC.TO` belongs to a portfolio nobody asked about"
+    );
+}
+
+/// The degrade path: a read that fails is a missing cache, not a failed report.
+///
+/// `a_portfolio_with_no_resolutions_reads_as_empty` cannot pin this. Its read
+/// *succeeds* and returns zero rows, so an implementation that `expect`ed on the error —
+/// turning a transient database failure into a panic that fails `build_tax_report` — would
+/// leave it green. Here the table is renamed away first, so the query really does fail, and
+/// the contract is that the caller still gets an empty map (and so still falls back to the
+/// label). Asserting anything at all also means the call did not panic.
+#[tokio::test]
+async fn a_failed_read_degrades_to_an_empty_map() {
+    let (pool, user) = db_with_user("identity_read_fails").await;
+    let port = seed_portfolio(&pool, user, "P", "EUR").await;
+    let a = seed_asset(&pool, port, "AAA", "A").await;
+    sqlx::query("ALTER TABLE asset_pricing_identity RENAME TO asset_pricing_identity_gone")
+        .execute(&pool)
+        .await
+        .expect("the test owns this database, so it can break the table");
+
+    let got = provider_symbols_for(&pool, &[a]).await;
+    assert!(
+        got.is_empty(),
+        "a failed read is a cache miss, not an error: {got:?}"
+    );
 }
 
 /// An empty request takes no connection, not merely "returns an empty map".

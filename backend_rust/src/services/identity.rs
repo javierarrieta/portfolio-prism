@@ -514,7 +514,8 @@ pub async fn provider_symbols_for(pool: &PgPool, asset_ids: &[i64]) -> HashMap<i
         return HashMap::new();
     }
     // `provider_symbol` is written in the price provider's dialect (§5.1), which is what the
-    // price path needs. There is one row per (asset, provider); 1a writes only `openfigi`.
+    // price path needs. The primary key guarantees **at most** one row per (asset, provider),
+    // not one per asset — 1a writes only `openfigi`, so today the distinction is invisible.
     sqlx::query_as::<_, (i64, String)>(
         "SELECT asset_id, provider_symbol FROM asset_pricing_identity
           WHERE asset_id = ANY($1)",
