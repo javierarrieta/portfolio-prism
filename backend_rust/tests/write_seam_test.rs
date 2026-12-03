@@ -385,7 +385,9 @@ async fn the_same_isin_at_the_same_venue_is_still_refused() {
 
 #[tokio::test]
 async fn two_null_venue_rows_with_one_isin_are_refused() {
-    // `= NULL` would match nothing here and admit the duplicate the check exists for.
+    // Neither write can prove a different listing, so the second is the same asset. A plain
+    // `exchange IS NOT DISTINCT FROM $3` was considered and is not enough on its own: it is
+    // true here, but false for a known venue written against an unknown one.
     let (pool, user) = db_with_user("null_venue_dup").await;
     let port = seed_portfolio(&pool, user, "NullVenue", "EUR").await;
     let mut conn = pool.acquire().await.unwrap();
@@ -405,7 +407,7 @@ async fn two_null_venue_rows_with_one_isin_are_refused() {
     assert_eq!(
         again.unwrap_err(),
         WriteError::IsinExists,
-        "IS NOT DISTINCT FROM, not ="
+        "two unknown venues cannot prove a different listing"
     );
 }
 
@@ -434,4 +436,32 @@ async fn an_unknown_mic_is_a_named_refusal_not_a_database_error() {
     )
     .await;
     assert_eq!(bad.unwrap_err(), WriteError::MicInvalid);
+}
+
+/// An unknown venue cannot prove a different listing, however it got to the check.
+///
+/// `IS NOT DISTINCT FROM` alone treated NULL as its own venue, so a staged import — which
+/// carries no MIC, `agent/staging.rs` fills `exchange` with the empty string — silently
+/// duplicated a fund already stored with `XETR` and split its cost basis. Before the venue
+/// existed, `isin = $2` matched regardless of venue and refused it. Only two *known* and
+/// different venues may coexist; anything else is the same asset.
+#[tokio::test]
+async fn an_unknown_venue_cannot_create_a_second_asset_for_a_known_isin() {
+    let (pool, user) = db_with_user("unknown_venue_no_second").await;
+    let port = seed_portfolio(&pool, user, "NoSecond", "EUR").await;
+    let mut conn = pool.acquire().await.unwrap();
+    assets::insert(
+        &mut conn,
+        port,
+        &create_with("AAA", Some("IE00BK5BQT80"), Some("XETR")),
+    )
+    .await
+    .unwrap();
+    let second = assets::insert(
+        &mut conn,
+        port,
+        &create_with("BBB", Some("IE00BK5BQT80"), None),
+    )
+    .await;
+    assert_eq!(second.unwrap_err(), WriteError::IsinExists);
 }

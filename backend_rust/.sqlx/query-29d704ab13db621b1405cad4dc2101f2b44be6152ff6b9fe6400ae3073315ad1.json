@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM assets WHERE portfolio_id = $1 AND isin = $2\n               AND exchange IS NOT DISTINCT FROM $3",
+  "query": "SELECT id FROM assets\n             WHERE portfolio_id = $1 AND isin = $2\n               AND NOT ($3::text IS NOT NULL AND exchange IS NOT NULL AND exchange <> $3)",
   "describe": {
     "columns": [
       {
@@ -20,5 +20,5 @@
       false
     ]
   },
-  "hash": "c6650fad6012ea7e1a134c67005c955bf46ddede8fad72979d42746155ba1a06"
+  "hash": "29d704ab13db621b1405cad4dc2101f2b44be6152ff6b9fe6400ae3073315ad1"
 }

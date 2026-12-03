@@ -38,9 +38,15 @@ use crate::services::identity::normalise_mic;
 /// decision is made with the data in view. Do not read the symbol index as covering it.
 /// `0007`'s `assets_portfolio_isin` is not unique and closes nothing; it serves the lookup.
 ///
-/// The ISIN check is on `(isin, exchange)`, with `IS NOT DISTINCT FROM` rather than `=`: one
-/// ISIN is legitimately two assets when it trades at two venues, and `= NULL` matches nothing,
-/// so the plain comparison would have admitted two venue-less rows for one ISIN.
+/// The ISIN check is on `(isin, exchange)`: one ISIN is legitimately two assets when it trades
+/// at two venues. The predicate is deliberately **not** `exchange IS NOT DISTINCT FROM $3`.
+/// That comparison treats an unknown venue as a venue of its own, so an asset stored with
+/// `XETR` and a second write with no venue would not match — and a staged import carries no
+/// MIC, so re-importing a fund already held at Xetra would have written a second asset for it
+/// and split the cost basis. A wrong venue is cheaper than a split lot: only two *known* and
+/// different venues may coexist, and an unknown venue on either side is refused as a duplicate.
+/// Two venue-less rows for one ISIN are therefore refused too, which `IS NOT DISTINCT FROM`
+/// would have allowed.
 ///
 /// A note for whoever adds the ISIN one: do not normalize symbols in a migration to make the
 /// data match a constraint. `historical_prices` is keyed by the symbol string, not by
@@ -89,9 +95,20 @@ pub async fn insert(
         // `assets.id` is BIGINT; reading it as `i32` is a runtime mismatched-types
         // error under sqlx-postgres, not a compile error. The value is only tested
         // for presence, but the row still has to decode.
+        //
+        // Read as a rule, not as a comparison: refuse the write unless the stored venue and
+        // the incoming one are both known and different. `$3 IS NULL` (no venue on the write)
+        // and `exchange IS NULL` (no venue stored) both fall through to a refusal, because
+        // neither can prove this is a different listing. See the doc comment above for the
+        // staged-import duplicate this replaced.
+        //
+        // `$3::text` is not decoration: `$3 IS NOT NULL` gives Postgres nothing to infer a
+        // type from, so the bare form fails to prepare with "could not determine data type
+        // of parameter $3" before the query ever runs.
         let isin_exists: Option<i64> = sqlx::query_scalar!(
-            "SELECT id FROM assets WHERE portfolio_id = $1 AND isin = $2
-               AND exchange IS NOT DISTINCT FROM $3",
+            "SELECT id FROM assets
+             WHERE portfolio_id = $1 AND isin = $2
+               AND NOT ($3::text IS NOT NULL AND exchange IS NOT NULL AND exchange <> $3)",
             portfolio_id,
             &isin_upper,
             exchange.as_deref()
