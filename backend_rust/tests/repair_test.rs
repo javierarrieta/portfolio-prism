@@ -9,6 +9,10 @@
 //! rate-limited row does not take a resolved row down with it; a second run is a no-op; and the
 //! count of assets that have no ISIN at all — the CSV-imported population, which no resolver
 //! can help — is reported rather than silently skipped.
+//!
+//! `--force` is the other half of O9: the cache has no TTL, so a *wrong* resolution never
+//! expires and needs an explicit way to be replaced. Force re-resolves rows whose
+//! `source <> 'human'`, never touches a human's row, and writes only under `--apply`.
 
 mod common;
 
@@ -41,6 +45,38 @@ async fn seed_with_isin(pool: &DbPool, user: i64, symbol: &str, isin: &str) -> (
     (portfolio_id, asset_id)
 }
 
+/// An identity row as a previous run left it.
+///
+/// `resolved_at` is backdated so that a re-resolve which writes the same symbol is still
+/// observable: `upsert_identity` refreshes that date, so a row nobody wrote keeps the old one.
+/// `'human'` is a legal `source` (`0007`'s `CHECK`) that no code writes yet — the route that
+/// would is §12's deferred editor — which is why forcing one is the test's job here.
+async fn seed_identity(pool: &DbPool, asset_id: i64, symbol: &str, source: &str) {
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity
+             (asset_id, provider, provider_symbol, source, resolved_at)
+         VALUES ($1, 'openfigi', $2, $3, DATE '2020-01-01')",
+    )
+    .bind(asset_id)
+    .bind(symbol)
+    .bind(source)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The whole identity table, so a test can assert both the symbol and that no second row
+/// appeared beside it.
+async fn identity_rows(pool: &DbPool) -> Vec<(i64, String, String, chrono::NaiveDate)> {
+    sqlx::query_as(
+        "SELECT asset_id, provider_symbol, source, resolved_at FROM asset_pricing_identity
+          ORDER BY asset_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn a_dry_run_writes_nothing() {
     let (pool, user) = db_with_user("repair_dry_run").await;
@@ -55,7 +91,7 @@ async fn a_dry_run_writes_nothing() {
         },
     )]);
 
-    let report = reresolve_identity(&pool, &resolver, false)
+    let report = reresolve_identity(&pool, &resolver, false, false)
         .await
         .expect("a dry run reads the database");
     assert_eq!(report.resolved, 1, "the dry run still reports what it would write");
@@ -99,7 +135,7 @@ async fn apply_writes_only_resolved_rows_and_leaves_ambiguous_alone() {
         ),
     ]);
 
-    let report = reresolve_identity(&pool, &resolver, true)
+    let report = reresolve_identity(&pool, &resolver, true, false)
         .await
         .expect("the apply run writes to the database");
     assert_eq!((report.resolved, report.ambiguous), (1, 1));
@@ -156,7 +192,7 @@ async fn a_venue_that_is_not_a_mic_is_not_claimed_as_the_one_that_selected_the_l
         },
     )]);
 
-    let report = reresolve_identity(&pool, &resolver, true)
+    let report = reresolve_identity(&pool, &resolver, true, false)
         .await
         .expect("the apply run writes to the database");
     assert_eq!(report.resolved, 1);
@@ -202,7 +238,7 @@ async fn a_rate_limited_row_does_not_take_the_row_that_resolved_down_with_it() {
         ),
     ]);
 
-    let report = reresolve_identity(&pool, &resolver, true)
+    let report = reresolve_identity(&pool, &resolver, true, false)
         .await
         .expect("a throttled row is not an error");
     assert_eq!((report.resolved, report.rate_limited), (1, 1));
@@ -233,7 +269,7 @@ async fn a_second_apply_changes_nothing() {
         },
     )]);
 
-    reresolve_identity(&pool, &resolver, true)
+    reresolve_identity(&pool, &resolver, true, false)
         .await
         .expect("the first apply writes");
     let before: (String, chrono::NaiveDate) =
@@ -241,7 +277,7 @@ async fn a_second_apply_changes_nothing() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    let report = reresolve_identity(&pool, &resolver, true)
+    let report = reresolve_identity(&pool, &resolver, true, false)
         .await
         .expect("the second apply reads");
     let after: (String, chrono::NaiveDate) =
@@ -260,8 +296,167 @@ async fn it_reports_assets_it_cannot_repair_at_all() {
     let (pool, user) = db_with_user("repair_no_isin").await;
     let (_, _) = seed_with_isin(&pool, user, "CCC", "").await;
     let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
-    let report = reresolve_identity(&pool, &resolver, false)
+    let report = reresolve_identity(&pool, &resolver, false, false)
         .await
         .expect("the dry run reads");
     assert_eq!(report.no_isin, 1);
 }
+
+/// A previous run's resolution is not permanent: `--force` replaces it.
+///
+/// This is the gap O9 knowingly left. "No TTL" means an automated resolution never expires,
+/// so a symbol that was wrong when it was stored would otherwise be wrong forever — the
+/// ticker-reuse case in §11, and a stale suffix after a listing change. `assets::upsert_identity`
+/// already replaces a row on `(asset_id, provider)`; force is what makes the command reach it.
+#[tokio::test]
+async fn force_re_resolves_an_automated_row_and_reports_the_change() {
+    let (pool, user) = db_with_user("repair_force_automated").await;
+    let (_, asset) = seed_with_isin(&pool, user, "VWCE", "IE00BK5BQT80").await;
+    seed_identity(&pool, asset, "VWCE.AS", "isin+venue").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: None,
+            security_type: None,
+        },
+    )]);
+
+    let report = reresolve_identity(&pool, &resolver, true, true)
+        .await
+        .expect("the forced apply writes to the database");
+    assert_eq!((report.resolved, report.changed), (1, 1));
+
+    let rows = identity_rows(&pool).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "the row is replaced in place, not added beside the old one"
+    );
+    assert_eq!(rows[0].0, asset);
+    assert_eq!(
+        rows[0].1, "VWCE.DE",
+        "the previous resolution is replaced, not kept"
+    );
+}
+
+/// A human's listing choice outranks the resolver permanently (§14 O9), forced or not.
+///
+/// The resolver is scripted to answer *differently* from the stored row, so a run that
+/// overwrote it would be visible as a changed symbol. Without force this asset is not a
+/// candidate at all (it has a row); with force the only thing keeping it out of the write is
+/// the `source='human'` guard, which is what this asserts. The backdated `resolved_at` is the
+/// second half: not touching the row means not even refreshing its date.
+#[tokio::test]
+async fn force_leaves_a_human_row_alone_even_when_the_resolver_would_answer_differently() {
+    let (pool, user) = db_with_user("repair_force_human").await;
+    let (_, asset) = seed_with_isin(&pool, user, "VWCE", "IE00BK5BQT80").await;
+    seed_identity(&pool, asset, "VWCE.AS", "human").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: None,
+            security_type: None,
+        },
+    )]);
+
+    let report = reresolve_identity(&pool, &resolver, true, true)
+        .await
+        .expect("the forced apply reads the database");
+    assert_eq!(
+        (report.resolved, report.changed),
+        (0, 0),
+        "a human row is not even asked about, so nothing was resolved or changed"
+    );
+
+    let rows = identity_rows(&pool).await;
+    assert_eq!(rows.len(), 1, "no second row was written beside the human's");
+    assert_eq!(
+        rows[0],
+        (
+            asset,
+            "VWCE.AS".to_string(),
+            "human".to_string(),
+            chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
+        ),
+        "the human's symbol and date are exactly as they were"
+    );
+}
+
+/// `--force` alone is still a dry run: it prints what would change and writes nothing.
+#[tokio::test]
+async fn force_without_apply_writes_nothing() {
+    let (pool, user) = db_with_user("repair_force_dry_run").await;
+    let (_, asset) = seed_with_isin(&pool, user, "VWCE", "IE00BK5BQT80").await;
+    seed_identity(&pool, asset, "VWCE.AS", "isin+venue").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: None,
+            security_type: None,
+        },
+    )]);
+
+    let report = reresolve_identity(&pool, &resolver, false, true)
+        .await
+        .expect("a dry run reads the database");
+    assert_eq!(
+        (report.resolved, report.changed),
+        (1, 1),
+        "the dry run reports what would change"
+    );
+
+    let rows = identity_rows(&pool).await;
+    assert_eq!(
+        rows,
+        vec![(
+            asset,
+            "VWCE.AS".to_string(),
+            "isin+venue".to_string(),
+            chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
+        )],
+        "nothing is written, and the row keeps its symbol and its date"
+    );
+}
+
+/// A second `--apply --force` re-resolves again (that is what force means) but changes
+/// nothing: one row, the same symbol, and `changed` reports zero.
+#[tokio::test]
+async fn a_second_force_apply_leaves_one_row_with_the_same_symbol() {
+    let (pool, user) = db_with_user("repair_force_idempotent").await;
+    let (_, asset) = seed_with_isin(&pool, user, "VWCE", "IE00BK5BQT80").await;
+    seed_identity(&pool, asset, "VWCE.AS", "isin+venue").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: None,
+            security_type: None,
+        },
+    )]);
+
+    let first = reresolve_identity(&pool, &resolver, true, true)
+        .await
+        .expect("the first forced apply writes");
+    assert_eq!(first.changed, 1);
+    let second = reresolve_identity(&pool, &resolver, true, true)
+        .await
+        .expect("the second forced apply reads");
+    assert_eq!(
+        (second.resolved, second.changed),
+        (1, 0),
+        "force asks again; the answer is the one already stored, so nothing changed"
+    );
+
+    let rows = identity_rows(&pool).await;
+    assert_eq!(rows.len(), 1, "still one row");
+    assert_eq!(rows[0].1, "VWCE.DE");
+    assert_eq!(rows[0].2, "isin-unique", "the source follows the new resolution");
+}
+

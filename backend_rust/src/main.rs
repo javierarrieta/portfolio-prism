@@ -40,6 +40,18 @@ fn apply_requested() -> bool {
     std::env::args().any(|arg| arg == "--apply")
 }
 
+/// Whether `--reresolve-identity` should also re-resolve rows that already have an automated
+/// identity, not just fill the missing ones.
+///
+/// O9 decided the cache has **no TTL**, so a wrong resolution never expires on a timer —
+/// `--force` is the explicit replacement, and without it a bad symbol would be permanent.
+/// It still never touches a `source='human'` row: a human's listing choice outranks the
+/// resolver permanently. Combinable with `--apply`; alone it prints what would change and
+/// writes nothing, like the fill-missing mode.
+fn force_requested() -> bool {
+    std::env::args().any(|arg| arg == "--force")
+}
+
 /// Refuse to start, naming the reason.
 ///
 /// `exit(1)` rather than `return Err`: `main`'s error type is `rocket::Error`,
@@ -95,7 +107,13 @@ async fn main() -> Result<(), rocket::Error> {
         };
         // The same resolver the server builds, so a repair resolves the way a write does.
         let resolver = openfigi_resolver();
-        match backend_rust::repair::reresolve_identity(&pool, &resolver, apply_requested()).await
+        match backend_rust::repair::reresolve_identity(
+            &pool,
+            &resolver,
+            apply_requested(),
+            force_requested(),
+        )
+        .await
         {
             Ok(_) => return Ok(()),
             // A database error is the only failure: an unresolved row is a report, not a

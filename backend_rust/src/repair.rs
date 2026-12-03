@@ -21,6 +21,12 @@ use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery, 
 /// nothing to map this to", the operator's action is the same (look at the symbol), and the
 /// printed per-row label still tells the two apart. `no_isin` is counted separately because
 /// it is not an outcome of a resolution — those assets are never asked about.
+///
+/// `changed` is the force mode's answer to the operator's question — "did this resolution
+/// change?" — and is zero without `force`, where nothing that already had a row is asked
+/// about. It counts resolved rows whose new symbol differs from the one stored before, a row
+/// that had none included: an operator re-running `--apply --force` reads `changed 0` and knows
+/// the run was a no-op.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RepairReport {
     pub resolved: usize,
@@ -29,6 +35,7 @@ pub struct RepairReport {
     pub down: usize,
     pub rate_limited: usize,
     pub no_isin: usize,
+    pub changed: usize,
 }
 
 /// How many rows one resolve request and one commit cover.
@@ -40,16 +47,25 @@ pub struct RepairReport {
 /// whole run — and a rate-limited answer in one chunk cannot roll back a chunk that resolved.
 const CHUNK: usize = 100;
 
-/// An asset with an ISIN and no identity row — the population this command exists for.
+/// A candidate: an asset with an ISIN that this run may resolve.
+///
+/// `previous_symbol` is the symbol of the identity row this run would replace, for the
+/// resolver's own provider: `ON CONFLICT (asset_id, provider)` replaces exactly that row. It
+/// is only read under `force`, where the operator's question is whether the resolution
+/// changed; without force every candidate has no row at all.
 #[derive(sqlx::FromRow)]
 struct UnresolvedAsset {
     id: i64,
     symbol: String,
     isin: String,
     exchange: Option<String>,
+    // Set for force's query and absent from the fill-missing one, which is what `default`
+    // covers — the two candidate sets differ only by whether there was a row to compare to.
+    #[sqlx(default)]
+    previous_symbol: Option<String>,
 }
 
-/// Resolve every asset that has an ISIN and no identity row, printing what it found.
+/// Resolve every asset that has an ISIN and needs one, printing what it found.
 ///
 /// `apply` is the difference between the dry run and the write. Ambiguous rows are never
 /// written, either way: choosing one of several listings is a human decision, and a script
@@ -57,9 +73,15 @@ struct UnresolvedAsset {
 /// their rows for the same reason a resolution failure never fails a write (§7) — a repair run
 /// is re-runnable, so the cost of a provider outage is "run it again", not "lost work".
 ///
-/// An asset that already has a row is **not** re-resolved: the query filters it out. A stored
-/// identity is a resolution somebody made, and whether it should be refreshed is a different
-/// question (§O9) from whether it exists.
+/// Without `force`, an asset that already has a row is **not** re-resolved: the query filters
+/// it out. A stored identity is a resolution somebody made, and filling the missing ones is
+/// what a repair run means by default.
+///
+/// `force` is the other half of O9. "No TTL" means a resolution never expires, so a **wrong**
+/// one would otherwise be permanent; force widens the candidates to rows whose
+/// `source <> 'human'` and prints each row's previous symbol beside the new one, so the
+/// operator can see what changed before running it with `--apply`. A `source='human'` row is
+/// never touched, forced or not: a human's listing choice outranks the resolver permanently.
 ///
 /// A database failure is the only error — "nothing resolved" is a report, not a failure — and
 /// it is returned rather than counted, so the caller can exit non-zero and an operator does
@@ -68,18 +90,46 @@ pub async fn reresolve_identity(
     pool: &DbPool,
     resolver: &dyn IdentityResolver,
     apply: bool,
+    force: bool,
 ) -> anyhow::Result<RepairReport> {
     // Runtime SQL, matching `assets::upsert_identity`: the shapes here are this command's own
     // (a row it resolves, a count it reports) and not a model anything else reads.
-    let candidates: Vec<UnresolvedAsset> = sqlx::query_as(
-        "SELECT a.id, a.symbol, a.isin, a.exchange FROM assets a
-          WHERE a.isin IS NOT NULL
-            AND trim(a.isin) <> ''
-            AND NOT EXISTS (SELECT 1 FROM asset_pricing_identity i WHERE i.asset_id = a.id)
-          ORDER BY a.id",
-    )
-    .fetch_all(pool)
-    .await?;
+    let candidates: Vec<UnresolvedAsset> = if force {
+        // The fill-missing query, widened to rows the resolver wrote itself. Three clauses:
+        // no human row for the asset (the permanent veto, O9); a row for *this* resolver's
+        // provider, whose symbol is what the write replaces and therefore what the print
+        // compares against; or no row at all, which stays in force's set because a forced run
+        // is also a repair. A row from a *different* provider is left alone: it is not the one
+        // `upsert_identity` would replace, and writing beside it would leave two resolutions
+        // for one asset with nothing to choose between them.
+        sqlx::query_as(
+            "SELECT a.id, a.symbol, a.isin, a.exchange, i.provider_symbol AS previous_symbol
+               FROM assets a
+               LEFT JOIN asset_pricing_identity i
+                      ON i.asset_id = a.id AND i.provider = $1
+              WHERE a.isin IS NOT NULL
+                AND trim(a.isin) <> ''
+                AND NOT EXISTS (SELECT 1 FROM asset_pricing_identity h
+                                 WHERE h.asset_id = a.id AND h.source = 'human')
+                AND (i.asset_id IS NOT NULL
+                     OR NOT EXISTS (SELECT 1 FROM asset_pricing_identity x
+                                     WHERE x.asset_id = a.id))
+              ORDER BY a.id",
+        )
+        .bind(resolver.provider())
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT a.id, a.symbol, a.isin, a.exchange FROM assets a
+              WHERE a.isin IS NOT NULL
+                AND trim(a.isin) <> ''
+                AND NOT EXISTS (SELECT 1 FROM asset_pricing_identity i WHERE i.asset_id = a.id)
+              ORDER BY a.id",
+        )
+        .fetch_all(pool)
+        .await?
+    };
 
     // The CSV-imported population: no ISIN, so no resolver has anything to answer from and
     // §5.4's label fallback is what keeps them pricing. Printed because the operator's only
@@ -135,12 +185,20 @@ pub async fn reresolve_identity(
 
         let mut resolved = Vec::new();
         for ((asset, mic), outcome) in chunk.iter().zip(&mics).zip(outcomes) {
-            print_row(asset, &outcome);
+            print_row(asset, &outcome, force);
             match outcome {
                 ResolveOutcome::Resolved {
                     provider_symbol, ..
                 } => {
                     report.resolved += 1;
+                    // A row that resolved to the symbol already stored is written anyway — the
+                    // upsert refreshes `resolved_at`, which means "last known right" — but it
+                    // is not a change, and an operator re-running force should not be told it
+                    // was one.
+                    if force && asset.previous_symbol.as_deref() != Some(provider_symbol.as_str())
+                    {
+                        report.changed += 1;
+                    }
                     resolved.push((
                         asset.id,
                         Resolution {
@@ -179,22 +237,47 @@ pub async fn reresolve_identity(
         }
     }
 
-    report.print_summary(apply);
+    report.print_summary(apply, force);
     Ok(report)
+}
+
+/// The provider-symbol cell in force mode: the new symbol with what it replaced.
+///
+/// `(unchanged)` rather than a bare symbol on purpose — an operator re-running force asks
+/// "did this change?", and the bare answer looks the same either way. A row with nothing
+/// before it was not replaced, so there is nothing to compare against and the bare symbol is
+/// the honest output.
+fn resolved_detail(provider_symbol: &str, previous: Option<&str>) -> String {
+    match previous {
+        Some(previous) if previous == provider_symbol => format!("{provider_symbol} (unchanged)"),
+        Some(previous) => format!("{provider_symbol} (was {previous})"),
+        None => provider_symbol.to_string(),
+    }
 }
 
 /// One row of the table the command prints. This output *is* the dry run's product, so it is
 /// the command's job rather than the caller's: the report is for tests and for the exit code.
-fn print_row(asset: &UnresolvedAsset, outcome: &ResolveOutcome) {
+///
+/// Force's column is the previous symbol as well as the new one, because the operator's
+/// question there is "did this change?" — a bare symbol reads identically whether it replaced
+/// something or confirmed it.
+fn print_row(asset: &UnresolvedAsset, outcome: &ResolveOutcome, force: bool) {
     let (label, provider_symbol) = match outcome {
         ResolveOutcome::Resolved {
             provider_symbol, ..
-        } => ("resolved", provider_symbol.as_str()),
-        ResolveOutcome::Ambiguous(_) => ("ambiguous", ""),
-        ResolveOutcome::NoUniversalId => ("no-universal-id", ""),
-        ResolveOutcome::UnknownSymbol => ("unknown", ""),
-        ResolveOutcome::ProviderDown => ("provider-down", ""),
-        ResolveOutcome::RateLimited { .. } => ("rate-limited", ""),
+        } => (
+            "resolved",
+            if force {
+                resolved_detail(provider_symbol, asset.previous_symbol.as_deref())
+            } else {
+                provider_symbol.clone()
+            },
+        ),
+        ResolveOutcome::Ambiguous(_) => ("ambiguous", String::new()),
+        ResolveOutcome::NoUniversalId => ("no-universal-id", String::new()),
+        ResolveOutcome::UnknownSymbol => ("unknown", String::new()),
+        ResolveOutcome::ProviderDown => ("provider-down", String::new()),
+        ResolveOutcome::RateLimited { .. } => ("rate-limited", String::new()),
     };
     println!(
         "{:<12} {:<14} {:<8} {:<14} {}",
@@ -218,7 +301,7 @@ fn print_row(asset: &UnresolvedAsset, outcome: &ResolveOutcome) {
 }
 
 impl RepairReport {
-    fn print_summary(&self, apply: bool) {
+    fn print_summary(&self, apply: bool, force: bool) {
         println!();
         println!(
             "resolved {}  ambiguous {}  unknown {}  provider-down {}  rate-limited {}",
@@ -228,6 +311,16 @@ impl RepairReport {
             "no isin (not repairable by this command, priced by label): {}",
             self.no_isin
         );
+        // Force's whole product is the difference, so the count of what differed is the line
+        // an operator checks a second run against. The wording tracks `apply` because a dry
+        // run's "changed" is a promise, not a record.
+        if force {
+            let verb = if apply { "changed" } else { "would change" };
+            println!(
+                "{verb} {} of {} re-resolved row(s)",
+                self.changed, self.resolved
+            );
+        }
         if self.ambiguous > 0 {
             println!("ambiguous rows are left alone; choosing a listing is a human decision");
         }
