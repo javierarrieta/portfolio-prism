@@ -13,9 +13,11 @@ It now leaves both fields empty and says so, naming the count:
 > The listing picker is not built yet, so enter the symbol directly.
 
 **Editing the ISIN after a lookup clears what the previous one filled.** Look up
-`US0378331005`, then change the ISIN to a fund with several listings: Symbol and Name empty
-themselves, because the alternative was keeping `AAPL` beside `IE00BK5BQT80` and letting Save
-store the pair. The same happens for an ISIN neither provider knows.
+`US0378331005`, then change the ISIN to a fund with several listings: Symbol, Name and Asset
+Type empty themselves (Asset Type back to `STOCK`), because the alternative was keeping `AAPL`
+beside `IE00BK5BQT80` — or an ETF's type beside a hand-typed symbol — and letting Save store the
+pair. The same happens for an ISIN neither provider knows, and for a lookup that failed rather
+than answered: that case now says the lookup failed, instead of blaming the ISIN.
 
 **A single-listing ISIN behaves exactly as before.** `US0378331005` still fills Symbol, Name
 and Asset Type, in the same three fields, from the same provider data.
