@@ -1042,20 +1042,23 @@ fn dup_key(date: &str, tx_type: TxType, quantity: &str, price: &str, fee: &str) 
 /// [`apply_with_resolver`] with nothing to resolve, so every asset it creates is stored
 /// identity-less and priced by its label.
 ///
-/// Kept as its own name because the tests and the MCP tool call it in about thirty places,
-/// and none of them has a provider to ask. The MCP path is on this side deliberately: an
-/// apply already holds a row lock, a per-user advisory lock and one of five pooled
-/// connections for its whole duration, and a batch carries up to fifty assets.
+/// This is a test entry point, not a production one. The tests call it in about thirty
+/// places and none of them has a provider to ask, so keeping the three-argument shape is
+/// what keeps those call sites focused on what they are actually asserting. Every
+/// production caller — today that is `agent::tools::apply_staged` — goes through
+/// [`apply_with_resolver`], because the whole point of the seam is a resolver obtained
+/// *before* the transaction opens.
 pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied, ApplyError> {
     apply_with_resolver(pool, user_id, handle, &NoopResolver).await
 }
 
-/// A resolver that knows nothing.
+/// A resolver that knows nothing, for [`apply`]'s callers.
 ///
-/// Not `offline_identity_resolver()`: that one is `#[cfg(debug_assertions)]`, because a test
-/// double must not be reachable from a release build, and `apply` is production code. This
-/// answers `ProviderDown` for every ISIN, which is precisely "nothing was resolved" — the
-/// state a write has to survive (§7's import column).
+/// Not `offline_identity_resolver()`: that one is `#[cfg(debug_assertions)]`, because a
+/// test double must not be reachable from a release build, while this one has to exist in
+/// every build that compiles `apply`. It answers `ProviderDown` for every ISIN, which is
+/// precisely "nothing was resolved" — the state a write has to survive (§7's import
+/// column).
 struct NoopResolver;
 
 #[async_trait::async_trait]
@@ -1102,17 +1105,18 @@ impl IdentityResolver for NoopResolver {
 /// UPDATE` row lock, a per-user advisory lock and one of five pooled connections for its
 /// whole duration — N HTTP calls in there is how a long import turns into a 503 for
 /// everybody else.
+///
+/// It runs *after* the portfolio check below, so an apply that is going to be refused for
+/// access spends no provider quota. The batch's own status is only knowable inside the
+/// transaction, so a batch that is expired, unapproved or already applied still pays for its
+/// resolutions before it is refused; that residual cost is accepted rather than paid for by
+/// duplicating the status rule outside the transaction that enforces it.
 pub async fn apply_with_resolver(
     pool: &PgPool,
     user_id: i64,
     handle: &str,
     resolver: &dyn IdentityResolver,
 ) -> Result<Applied, ApplyError> {
-    // Read the stored proposal WITHOUT a transaction, purely to resolve. The in-transaction
-    // read below stays the authority for status and content; this one only decides what to
-    // ask the provider, so anything it gets wrong costs a resolution and nothing else.
-    let resolutions = pre_resolve(pool, user_id, handle, resolver).await;
-
     // The caller-supplied portfolio id goes through `access.rs` like every other id in
     // this application, before the transaction opens. It is checked a second time inside
     // the transaction (see `resolve_portfolio`), which is not duplication for its own sake:
@@ -1124,6 +1128,14 @@ pub async fn apply_with_resolver(
             .await
             .map_err(|_| ApplyError::PortfolioNotFound)?;
     }
+
+    // Only now, and still before `pool.begin()`. Read the stored proposal WITHOUT a
+    // transaction, purely to resolve: the in-transaction read below stays the authority for
+    // status and content, and this one only decides what to ask the provider. Placed after
+    // the check above so that a caller who cannot write this portfolio — or whose handle is
+    // not theirs at all — costs no provider quota; the anonymous OpenFIGI limit is five
+    // requests a minute for the whole process.
+    let resolutions = pre_resolve(pool, user_id, handle, resolver).await;
 
     let mut tx = pool.begin().await.map_err(|e| {
         eprintln!("ERROR: staged apply: could not open a transaction: {e}");

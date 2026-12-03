@@ -57,6 +57,10 @@ else
 fi
 
 # --- Rule 2: OpenFIGI client construction ----------------------------------------
+#
+# `src/main.rs` is not exempt as a *file*. It may hold exactly one construction — the one the
+# process runs on — and that number is asserted below, because a file-level exemption is a
+# door a second client walks through unnoticed.
 ALLOWED_RESOLVER="src/services/identity.rs src/main.rs"
 # `grep -v` reads one pattern, so the list above becomes an alternation here rather than
 # two flags. Written this way because the failure message prints the list as an operator
@@ -70,9 +74,50 @@ if [ "$resolver_checked" = "0" ]; then
   failed=1
 fi
 
-resolver_matches=$(grep -rn "OpenFigiResolver::new(" src tests --include='*.rs' \
-  | grep -vE "${RESOLVER_ALLOWED_PATTERN}" \
-  | grep -vE ':[0-9]+: *(//|///|//!)')
+# The one-line exemption, counted. `grep -c` answers 0 with exit 0 and "no lines" with exit
+# 1; anything above 1 is grep itself failing (a missing file, an unreadable one), which must
+# not read as "zero constructions".
+main_constructions=$(grep -c "OpenFigiResolver::new(" src/main.rs)
+main_count_status=$?
+echo "src/main.rs OpenFIGI constructions: ${main_constructions:-0}"
+if [ "$main_count_status" -gt 1 ]; then
+  echo "GATE FAILED — could not count the constructions in src/main.rs (grep exit $main_count_status)"
+  failed=1
+elif [ "${main_constructions:-0}" != "1" ]; then
+  echo "GATE FAILED — src/main.rs must build exactly one OpenFIGI client, found ${main_constructions:-0}"
+  echo
+  echo "Take an Arc<dyn IdentityResolver> instead of building a client"
+  echo "(crate::services::identity::offline_identity_resolver() in a debug build). The"
+  echo "production wiring in src/main.rs is the one exception; it is listed in"
+  echo "ALLOWED_RESOLVER above."
+  failed=1
+fi
+
+# Each stage's status is checked rather than trusted. `grep -v` with a malformed pattern
+# exits 2 and prints nothing, and "nothing" is what a clean inspection looks like — so an
+# unfiltered scan left the gate printing 0 and passing. `set -uo pipefail` alone does not
+# close this: pipefail reports the *rightmost* non-zero status, and the last `grep -v` in a
+# pipeline fed an empty list exits 1 (no match), which a `$?` test cannot tell from success.
+resolver_all=$(grep -rn "OpenFigiResolver::new(" src tests --include='*.rs')
+resolver_scan_status=$?
+if [ "$resolver_scan_status" -gt 1 ]; then
+  echo "GATE FAILED — the construction scan errored (grep exit $resolver_scan_status); refusing to report a clean inspection"
+  exit 1
+fi
+
+resolver_outside=$(printf '%s\n' "$resolver_all" | grep -vE "${RESOLVER_ALLOWED_PATTERN}")
+resolver_filter_status=$?
+if [ "$resolver_filter_status" -gt 1 ]; then
+  echo "GATE FAILED — the allowlist filter did not run (grep exit $resolver_filter_status); refusing to report a clean inspection"
+  exit 1
+fi
+
+resolver_matches=$(printf '%s\n' "$resolver_outside" | grep -vE ':[0-9]+: *(//|///|//!)')
+resolver_comment_status=$?
+if [ "$resolver_comment_status" -gt 1 ]; then
+  echo "GATE FAILED — the comment filter did not run (grep exit $resolver_comment_status); refusing to report a clean inspection"
+  exit 1
+fi
 
 if [ -z "$resolver_matches" ]; then
   echo "OpenFIGI client constructions outside ${ALLOWED_RESOLVER}: 0"

@@ -498,13 +498,32 @@ async fn a_successful_resolution_writes_the_identity_row() {
         .dispatch()
         .await;
     assert_eq!(resp.status(), Status::Ok);
+    let created: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).expect("the response is JSON");
+    let asset_id = created["id"]
+        .as_i64()
+        .expect("the create answer carries the new asset's id");
 
-    let row: (String, String, String) = sqlx::query_as(
-        "SELECT provider, provider_symbol, source FROM asset_pricing_identity")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(row, ("openfigi".into(), "VWCE.DE".into(), "isin+venue".into()));
+    // Selected **by that id**, not `fetch_one` over the whole table: a row attached to the
+    // wrong asset is the failure this test exists to rule out, and an unfiltered read would
+    // have found it and passed.
+    let row: (i64, String, String, String) = sqlx::query_as(
+        "SELECT asset_id, provider, provider_symbol, source
+           FROM asset_pricing_identity WHERE asset_id = $1",
+    )
+    .bind(asset_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the identity row belongs to the asset the response named");
+    assert_eq!(
+        row,
+        (
+            asset_id,
+            "openfigi".to_string(),
+            "VWCE.DE".to_string(),
+            "isin+venue".to_string(),
+        )
+    );
 }
 
 /// §7's import column: a resolution failure is not a write failure.
