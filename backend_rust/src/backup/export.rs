@@ -275,7 +275,7 @@ async fn assets_for(
     portfolio_id: i64,
 ) -> Result<Vec<BundleAsset>, DbFailure> {
     let rows = sqlx::query!(
-        "SELECT id, symbol, name, asset_type, sector, currency, isin \
+        "SELECT id, symbol, name, asset_type, sector, currency, isin, exchange \
          FROM assets WHERE portfolio_id = $1 ORDER BY id",
         portfolio_id
     )
@@ -303,6 +303,7 @@ async fn assets_for(
             sector: row.sector,
             currency: row.currency,
             isin: row.isin,
+            exchange: row.exchange,
             transactions: txs
                 .into_iter()
                 .map(|tx| BundleTransaction {
@@ -520,6 +521,7 @@ mod tests {
                         sector: None,
                         currency: "USD".into(),
                         isin: None,
+                        exchange: None,
                         transactions: vec![],
                     })
                     .collect(),

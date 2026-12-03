@@ -815,7 +815,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The bundle; see docs/backup-schema/v1.json for its shape */
+      /** @description The bundle; see docs/backup-schema/v2.json for its shape */
       200: {
         content: {
           "application/json": unknown;

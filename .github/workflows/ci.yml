@@ -245,11 +245,13 @@ jobs:
           # before reading configuration, the database, or the network, so this
           # needs no portfolio.db, no OIDC configuration, and no running server.
           # The artifact had only an in-tree drift guard, so a commit that skipped
-          # `cargo test` could ship a stale v1.json and CI would not notice.
+          # `cargo test` could ship a stale v2.json and CI would not notice. v1.json
+          # is a released artifact and is no longer generated: it is hash-pinned in
+          # backend_rust/src/backup/schema.rs.
           cd backend_rust
           cargo run --bin backend_rust -- --print-backup-schema > /tmp/current_backup_schema.json
-          diff /tmp/current_backup_schema.json ../docs/backup-schema/v1.json \
-            || (echo "Backup schema has changed! Regenerate docs/backup-schema/v1.json" && exit 1)
+          diff /tmp/current_backup_schema.json ../docs/backup-schema/v2.json \
+            || (echo "Backup schema has changed! Regenerate docs/backup-schema/v2.json" && exit 1)
 
   release-build:
     # Compiles the release binary with `AuthMode::Disabled` compiled out, and then

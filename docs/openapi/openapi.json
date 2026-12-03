@@ -183,7 +183,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The bundle; see docs/backup-schema/v1.json for its shape",
+            "description": "The bundle; see docs/backup-schema/v2.json for its shape",
             "content": {
               "application/json": {
                 "schema": {}

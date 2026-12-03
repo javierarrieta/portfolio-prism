@@ -19,6 +19,7 @@
 use crate::backup::export::{DbFailure, classify};
 use crate::backup::{BackupConfig, Bundle};
 use crate::db::DbPool;
+use crate::services::identity::normalise_mic;
 use serde::Serialize;
 
 /// What to do with what the caller already owns. Merge is deliberately absent:
@@ -203,11 +204,13 @@ pub async fn apply(
         return Err(ApplyError::PricesDisabled);
     }
 
-    // The spec's "restore logs the version it read". There is no second half to it
-    // yet — nothing upgrades, because `ACCEPTED_VERSIONS` holds one version — so the
-    // line names only what was read, and the upgrade half lands with the first
-    // upgrader. `eprintln!` is this codebase's logging: there is no logging macro to
-    // reach for (`access.rs`, `export.rs` and `auth/` all warn the same way).
+    // The spec's "restore logs the version it read". By the time a bundle reaches this
+    // function `parse_and_validate` has already upgraded it, so this names the shape
+    // being applied rather than the bytes that arrived: a `v1` upload prints `2`.
+    // The upgrade itself is `backup::upgrade_to_current`; nothing in this module moves
+    // a field between versions. `eprintln!` is this codebase's logging: there is no
+    // logging macro to reach for (`access.rs`, `export.rs` and `auth/` all warn the
+    // same way).
     eprintln!(
         "INFO: backup: restoring schema_version {} in {} mode ({} portfolio(s), {} price row(s))",
         bundle.schema_version,
@@ -321,9 +324,20 @@ pub async fn apply(
         inserted.portfolios += 1;
 
         for a in &p.assets {
+            // Normalised through the write path's own MIC rule, because this function
+            // does not trust its caller: `collect` refuses a non-uppercase MIC over
+            // HTTP, but `apply` is public and a hand-edited value that reached this
+            // insert must not surface as a `500` from the `assets.exchange` CHECK.
+            // A value that cannot be normalised cannot be written either, so it
+            // abandons the transaction the way an unparseable date does.
+            let exchange = match a.exchange.as_deref().map(normalise_mic) {
+                None => None,
+                Some(Ok(mic)) => mic,
+                Some(Err(_)) => return Err(ApplyError::Db(DbFailure::Other)),
+            };
             let new_asset: i64 = sqlx::query_scalar!(
-                "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+                "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin, exchange) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
                 new_portfolio,
                 &a.symbol,
                 &a.name,
@@ -337,7 +351,8 @@ pub async fn apply(
                 // one security. Validation already proved it is a valid ISIN, and
                 // `is_valid_isin` upper-cases internally, so this only normalises what is
                 // stored.
-                a.isin.as_ref().map(|isin| isin.to_uppercase())
+                a.isin.as_ref().map(|isin| isin.to_uppercase()),
+                exchange.as_deref()
             )
             .fetch_one(&mut *tx)
             .await
@@ -466,6 +481,7 @@ mod tests {
                         sector: None,
                         currency: "USD".into(),
                         isin: None,
+                        exchange: None,
                         transactions: vec![tx],
                     },
                     BundleAsset {
@@ -476,6 +492,7 @@ mod tests {
                         sector: None,
                         currency: "USD".into(),
                         isin: None,
+                        exchange: None,
                         transactions: vec![],
                     },
                 ],
