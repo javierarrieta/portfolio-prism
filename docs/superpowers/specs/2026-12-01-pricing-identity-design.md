@@ -518,10 +518,12 @@ The import column follows §5.4's fallback: **a resolution failure does not fail
 asset is created without an identity row, priced by its label, and repaired later (§13.1). That
 is what keeps a provider outage from becoming a create outage.
 
-The empty cells are a real gap, not formatting. `GET /api/assets/lookup` returns
-`AssetLookupResult { symbol, name, asset_type }` with 200/400/404 and has no field for
-candidates; the MCP tool has no picker. Deleting the pick rule at `lookup.rs:119-121` without
-deciding these changes a documented route and an agent tool as a side effect. O8.
+**These cells were a gap and are now filled** (O8, answered 2026-12-03). The table above is
+what both surfaces do: `GET /api/assets/lookup` answers an ambiguous ISIN with 200, three null
+fields and a `candidates` array, and the MCP tool returns the same body as a successful call.
+The pick rule that used to pick `exchCode == "LX"`, then the first row, then fall through to
+Yahoo is gone — that was the guess. The picker that consumes `candidates` is slice 2 (O10);
+until it exists, the user is told a listing must be chosen and types the symbol.
 
 ## 8. Artifacts, and the `.sqlx` cache
 
