@@ -1540,6 +1540,33 @@ async fn apply_normalises_a_lowercase_venue_that_skipped_validation() {
     assert_eq!(stored.0.as_deref(), Some("XETR"));
 }
 
+/// The refusing arm of the same second layer: an unknown MIC cannot be normalised, so
+/// `apply` abandons the transaction instead of letting the `assets.exchange` CHECK answer
+/// from inside the insert. The portfolio it had already written is part of what the
+/// rollback takes, which is the property this pins — the refused value is never a partial
+/// restore.
+#[tokio::test]
+async fn apply_refuses_an_unknown_venue_that_skipped_validation() {
+    let (pool, user) =
+        db_with_user("apply_refuses_an_unknown_venue_that_skipped_validation").await;
+    let mut bundle: Bundle = serde_json::from_str(&bundle_json("Venue")).unwrap();
+    bundle.portfolios[0].assets[0].exchange = Some("ZZZZ".into());
+
+    let err = backup_restore::apply(&pool, user, &bundle, Mode::Copy, false, &BackupConfig::default())
+        .await
+        .expect_err("an unknown MIC cannot be written");
+    assert!(matches!(err, ApplyError::Db(DbFailure::Other)), "{err:?}");
+
+    let (portfolios,): (i64,) = sqlx::query_as("SELECT count(*) FROM portfolios")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        portfolios, 0,
+        "the transaction that had already inserted the portfolio rolls back"
+    );
+}
+
 #[tokio::test]
 async fn a_restored_portfolio_produces_the_same_tax_result() {
     // Proves the rewiring is semantically right, not just present: the tax engine

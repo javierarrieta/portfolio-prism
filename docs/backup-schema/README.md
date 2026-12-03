@@ -158,6 +158,15 @@ and date spellings, same optional `prices[]`, same `deny_unknown_fields`, same t
 enumerations. A `v1` bundle restores unchanged and gets `exchange: null` on every
 asset; that is the whole of what the version bump means.
 
+One deliberate loosening rides with the new field: a file tagged `schema_version: 1`
+that nevertheless carries `assets[].exchange` now restores **with** that venue. Under the
+`v1` structs it was an unknown field — `additionalProperties: false` in the artifact,
+`deny_unknown_fields` in the deserialiser — and would have been refused outright.
+Nothing becomes unrestorable, because the direction is acceptance; but the tag is no
+longer a check on which fields are present, and the Policy section should not be read as
+if it were. `collect()` is the only thing that decides what validates, and it does not
+branch on the version.
+
 ## Regenerating
 
 ```bash

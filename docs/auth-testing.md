@@ -75,9 +75,12 @@ set -e AUTH_MODE
 cargo run --quiet -- --print-openapi > /tmp/oa.json
 diff /tmp/oa.json ../docs/openapi/openapi.json
 
-# Backup bundle schema must match the code (same early-exit contract)
+# Backup bundle schema must match the code (same early-exit contract). The artifact is
+# v2.json, because --print-backup-schema renders the *current* structs. v1.json is frozen
+# at the released v1 shape and pinned by SHA-256 in src/backup/schema.rs: regenerating it
+# is the one repair this gate must never suggest.
 cargo run --quiet -- --print-backup-schema > /tmp/schema.json
-diff /tmp/schema.json ../docs/backup-schema/v1.json
+diff /tmp/schema.json ../docs/backup-schema/v2.json
 ```
 
 ```fish

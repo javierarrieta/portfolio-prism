@@ -114,7 +114,7 @@ preview plan, and a copy/replace round trip against a real Postgres database —
 provisioned per test (`backend_rust/src/test_db.rs`), which is why `cargo test` needs
 `DATABASE_URL` and refuses, with a named reason, without it. CI also
 diffs the three generated artifacts (`docs/openapi/openapi.json`,
-`docs/backup-schema/v1.json`, `frontend/src/types/api.d.ts`) and runs the portability and
+`docs/backup-schema/v2.json`, `frontend/src/types/api.d.ts`) and runs the portability and
 access gates. None of that touches a browser, a real identity provider, a second database,
 or a contended one.
 
