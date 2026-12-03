@@ -15,6 +15,7 @@ pub mod services;
 pub mod engines;
 pub mod openapi;
 pub mod access;
+pub mod repair;
 pub mod report_csv;
 pub mod auth;
 pub mod backup;

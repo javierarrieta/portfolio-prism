@@ -22,6 +22,24 @@ fn print_backup_schema_requested() -> bool {
     std::env::args().any(|arg| arg == "--print-backup-schema")
 }
 
+/// Repair the assets that predate the resolver, then exit. A dry run unless `--apply` is
+/// also present.
+///
+/// Checked before configuration for the same reason the print flags are: the operator runs
+/// this on a pod that holds `DATABASE_URL` and no OIDC configuration, and a configuration
+/// refusal in front of it would make the command unusable exactly where it is needed.
+fn reresolve_identity_requested() -> bool {
+    std::env::args().any(|arg| arg == "--reresolve-identity")
+}
+
+/// Whether `--reresolve-identity` should write. Dry run is the default: the command's output
+/// is the thing an operator reads, and a repair that writes before it has shown what it would
+/// write is a repair nobody can review first. An `--apply` without `--reresolve-identity`
+/// does nothing, so this is only read inside that branch.
+fn apply_requested() -> bool {
+    std::env::args().any(|arg| arg == "--apply")
+}
+
 /// Refuse to start, naming the reason.
 ///
 /// `exit(1)` rather than `return Err`: `main`'s error type is `rocket::Error`,
@@ -30,6 +48,19 @@ fn print_backup_schema_requested() -> bool {
 fn refuse(err: anyhow::Error) -> ! {
     eprintln!("startup refused: {err}");
     std::process::exit(1);
+}
+
+/// The process's OpenFIGI client — one construction site, and the only one outside the
+/// module that owns the type.
+///
+/// Both entry points take it from here: the server, which hands it to `build_rocket`, and
+/// `--reresolve-identity`. `scripts/check_pricing_seam.sh` counts constructions in this file
+/// and refuses a second, because a client built somewhere else can drift from the one
+/// `OpenFigiResolver` parses responses with. The key is optional because the deployment does
+/// not hold one yet; without it the resolver batches ten ISINs per request instead of a
+/// hundred (§5.3) — a slower repair, not a broken one.
+fn openfigi_resolver() -> OpenFigiResolver {
+    OpenFigiResolver::new(std::env::var("OPENFIGI_API_KEY").ok())
 }
 
 #[rocket::main]
@@ -42,6 +73,38 @@ async fn main() -> Result<(), rocket::Error> {
     if print_backup_schema_requested() {
         println!("{}", backend_rust::backup::schema::document_json());
         return Ok(());
+    }
+
+    if reresolve_identity_requested() {
+        // No migrator here on purpose: `sqlx::migrate!` at startup is the app's decision, and
+        // a repair command that changes the schema is a repair command an operator runs
+        // without knowing what it did. An unmigrated database fails the queries below and
+        // exits non-zero, naming the error.
+        let Some(database_url) = std::env::var("DATABASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            refuse(anyhow::anyhow!(
+                "DATABASE_URL is required by --reresolve-identity. Postgres-only: there is \
+                 no SQLite fallback"
+            ));
+        };
+        let pool = match db::connect(&database_url).await {
+            Ok(pool) => pool,
+            Err(e) => refuse(anyhow::anyhow!("cannot connect to DATABASE_URL: {e}")),
+        };
+        // The same resolver the server builds, so a repair resolves the way a write does.
+        let resolver = openfigi_resolver();
+        match backend_rust::repair::reresolve_identity(&pool, &resolver, apply_requested()).await
+        {
+            Ok(_) => return Ok(()),
+            // A database error is the only failure: an unresolved row is a report, not a
+            // failure (§7's import column).
+            Err(e) => {
+                eprintln!("reresolve-identity failed: {e:#}");
+                std::process::exit(1);
+            }
+        }
     }
 
     let cfg = match StartupConfig::from_env() {
@@ -89,14 +152,9 @@ async fn main() -> Result<(), rocket::Error> {
 
     let currency_service = CurrencyService::new();
 
-    // One client for the process, built here and threaded into `build_rocket` — the same
-    // rule `currency_service` follows, and the gate script's rule 2 enforces: this is the
-    // only construction site outside the module that owns the type. The key is optional
-    // because the deployment does not hold one yet; without it the resolver batches ten
-    // ISINs per request instead of a hundred (§5.3).
-    let identity = std::sync::Arc::new(OpenFigiResolver::new(
-        std::env::var("OPENFIGI_API_KEY").ok(),
-    ));
+    // The one client this process runs on, threaded into `build_rocket` — the same rule
+    // `currency_service` follows, and the gate script's rule 2 enforces.
+    let identity = std::sync::Arc::new(openfigi_resolver());
 
     let origins = parse_allowed_origins(std::env::var("ALLOWED_ORIGINS").ok().as_deref());
     eprintln!("ALLOWED_ORIGINS -> CORS origins: {:?}", origins);

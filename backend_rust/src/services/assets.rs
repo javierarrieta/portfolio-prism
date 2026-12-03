@@ -176,7 +176,7 @@ pub async fn insert_with_identity(
     .map_err(|_| WriteError::Database)?;
 
     if let Some(identity) = identity {
-        insert_identity(conn, asset.id, identity).await?;
+        upsert_identity(conn, asset.id, identity).await?;
     }
 
     Ok(asset)
@@ -189,7 +189,14 @@ pub async fn insert_with_identity(
 /// provider replaces the answer instead of erroring. `resolved_at` is refreshed to today on
 /// that path — it means "when this symbol was last known to be right", which is what a later
 /// re-resolution check reads.
-async fn insert_identity(
+///
+/// `pub(crate)` because [`crate::repair::reresolve_identity`] writes through the same
+/// statement: the operator's repair command and the write path must store an identity the
+/// same way, and a second copy of this SQL is how the two would drift. It is also what makes
+/// the conflict arm above reachable at all — until the repair command existed, every caller
+/// wrote an identity for an asset it had created in the same transaction, so nothing ever
+/// wrote one twice. `repair`'s unit tests pin the update path.
+pub(crate) async fn upsert_identity(
     conn: &mut PgConnection,
     asset_id: i64,
     identity: &Resolution,
