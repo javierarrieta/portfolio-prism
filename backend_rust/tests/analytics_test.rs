@@ -357,8 +357,10 @@ async fn a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label() 
     // `get_historical_prices` and the key `price_map` was written under, while the
     // series is *read* with `asset.symbol`. Fetch the resolved instrument but leave the
     // write key on the fetched spelling and every lookup misses; the miss is
-    // `.unwrap_or(Decimal::ZERO)`, and `has_prices` still sees the symbol in the map, so
-    // the chart reads zero from the first buy onward and nothing warns.
+    // `.unwrap_or(Decimal::ZERO)`. Nothing warns: `has_prices` still sees the symbol in
+    // the map, and the current-price backfill then fills the series from today's quote —
+    // which is why the seed below moves today's close up, so a recovered series is a flat
+    // 1200 against this portfolio's 1100-then-1200 instead of an indistinguishable match.
     //
     // Two portfolios, identical except that one asset is resolved — its closes are
     // stored under the provider's spelling, `RES.DE` — and the other is priced by its
@@ -371,17 +373,20 @@ async fn a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label() 
     // row is within `PRICE_WINDOW_FRESH_DAYS` of the end. So the seed is dense and runs
     // from the window's start to today; a gap in either place reaches the provider.
     let seeded_from = (buy_day - chrono::Duration::days(365)).to_string();
-    let today = Utc::now().date_naive().to_string();
+    let today_date = Utc::now().date_naive();
+    let today = today_date.to_string();
 
     let labelled = seed_portfolio(&pool, user, "Series label", "USD").await;
     let labelled_asset = seed_asset(&pool, labelled, "PLAIN", "Priced by its label").await;
     seed_transaction_at(&pool, labelled_asset, "BUY", 10.0, 100.0, 0.0, buy_date).await;
     seed_daily_prices(&pool, "PLAIN", &seeded_from, &today, "110.0").await;
+    seed_price(&pool, "PLAIN", today_date, "120.0").await;
 
     let resolved = seed_portfolio(&pool, user, "Series resolved", "USD").await;
     let resolved_asset = seed_asset(&pool, resolved, "RES", "Priced by its provider symbol").await;
     seed_transaction_at(&pool, resolved_asset, "BUY", 10.0, 100.0, 0.0, buy_date).await;
     seed_daily_prices(&pool, "RES.DE", &seeded_from, &today, "110.0").await;
+    seed_price(&pool, "RES.DE", today_date, "120.0").await;
     // The label names a different listing, so a read keyed to the label — or a fetch of
     // both spellings — reports 10 x 100.0 here against the expected 10 x 110.0, rather
     // than merely a value that happens to be non-zero.
