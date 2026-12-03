@@ -1,4 +1,5 @@
 use backend_rust::services::currency_service::CurrencyService;
+use backend_rust::services::identity::OpenFigiResolver;
 use backend_rust::{get_cors_options, parse_allowed_origins};
 use backend_rust::auth::{finalise_auth, StartupConfig};
 use backend_rust::build_rocket;
@@ -88,6 +89,15 @@ async fn main() -> Result<(), rocket::Error> {
 
     let currency_service = CurrencyService::new();
 
+    // One client for the process, built here and threaded into `build_rocket` — the same
+    // rule `currency_service` follows, and the gate script's rule 2 enforces: this is the
+    // only construction site outside the module that owns the type. The key is optional
+    // because the deployment does not hold one yet; without it the resolver batches ten
+    // ISINs per request instead of a hundred (§5.3).
+    let identity = std::sync::Arc::new(OpenFigiResolver::new(
+        std::env::var("OPENFIGI_API_KEY").ok(),
+    ));
+
     let origins = parse_allowed_origins(std::env::var("ALLOWED_ORIGINS").ok().as_deref());
     eprintln!("ALLOWED_ORIGINS -> CORS origins: {:?}", origins);
 
@@ -111,8 +121,16 @@ async fn main() -> Result<(), rocket::Error> {
         eprintln!("WARN: AGENT_MCP_MOUNT is off; the /mcp agent surface will not be mounted");
     }
 
-    build_rocket(pool, currency_service, cors, auth, backup_cfg, agent_cfg)
-        .launch()
-        .await?;
+    build_rocket(
+        pool,
+        currency_service,
+        identity,
+        cors,
+        auth,
+        backup_cfg,
+        agent_cfg,
+    )
+    .launch()
+    .await?;
     Ok(())
 }

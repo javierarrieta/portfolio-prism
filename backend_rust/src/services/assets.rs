@@ -7,7 +7,36 @@ use crate::services::currency_service::CurrencyService;
 use crate::services::error::WriteError;
 use crate::services::identity::normalise_mic;
 
-/// Insert one asset row and return it.
+/// A resolution the caller obtained *before* it acquired the connection.
+///
+/// Resolving here rather than inside would mean an HTTP call held across a transaction, on a
+/// pool of five, behind a staged-apply lock — see `agent::staging::apply_with_resolver`.
+pub struct Resolution {
+    pub provider: String,
+    pub provider_symbol: String,
+    pub source: &'static str,
+}
+
+/// Insert one asset row and return it, resolving nothing.
+///
+/// [`insert_with_identity`] with no identity to store: the shape most callers want, and
+/// the one that keeps their signatures from having to say "and nothing was resolved".
+pub async fn insert(
+    conn: &mut PgConnection,
+    portfolio_id: i64,
+    create: &AssetCreate,
+) -> Result<Asset, WriteError> {
+    insert_with_identity(conn, portfolio_id, create, None).await
+}
+
+/// Insert one asset row, the identity row that makes it priceable, and return it.
+///
+/// `identity` is written in the same transaction as the row it belongs to. The two are one
+/// fact: an asset stored without the symbol its provider knows it under is priced by
+/// whatever label the statement carried, and a commit that separated the writes would make
+/// that state reachable without anything having failed.
+///
+/// The rules below are shared with [`insert`].
 ///
 /// The companion to [`crate::services::transactions::insert`], and the reason the
 /// two exist together: a staged batch can create an asset and the transactions
@@ -52,10 +81,11 @@ use crate::services::identity::normalise_mic;
 /// data match a constraint. `historical_prices` is keyed by the symbol string, not by
 /// `asset_id`, so rewriting an asset's symbol silently detaches its price history. Step (2)
 /// of `0006` says all this at length; the fix there was to change the lookup, not the rows.
-pub async fn insert(
+pub async fn insert_with_identity(
     conn: &mut PgConnection,
     portfolio_id: i64,
     create: &AssetCreate,
+    identity: Option<&Resolution>,
 ) -> Result<Asset, WriteError> {
     let symbol = create.symbol.to_uppercase();
 
@@ -128,7 +158,7 @@ pub async fn insert(
         create.currency.clone()
     };
 
-    sqlx::query_as!(
+    let asset = sqlx::query_as!(
         Asset,
         "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin, exchange)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *",
@@ -143,5 +173,41 @@ pub async fn insert(
     )
     .fetch_one(&mut *conn)
     .await
-    .map_err(|_| WriteError::Database)
+    .map_err(|_| WriteError::Database)?;
+
+    if let Some(identity) = identity {
+        insert_identity(conn, asset.id, identity).await?;
+    }
+
+    Ok(asset)
+}
+
+/// The identity row that makes this asset priceable, written in the caller's transaction.
+///
+/// `ON CONFLICT ... DO UPDATE` rather than a plain insert so that a re-resolve is an update:
+/// `(asset_id, provider)` is the primary key, and a second write for the same asset and
+/// provider replaces the answer instead of erroring. `resolved_at` is refreshed to today on
+/// that path — it means "when this symbol was last known to be right", which is what a later
+/// re-resolution check reads.
+async fn insert_identity(
+    conn: &mut PgConnection,
+    asset_id: i64,
+    identity: &Resolution,
+) -> Result<(), WriteError> {
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (asset_id, provider) DO UPDATE
+           SET provider_symbol = EXCLUDED.provider_symbol,
+               source = EXCLUDED.source,
+               resolved_at = now()::date",
+    )
+    .bind(asset_id)
+    .bind(&identity.provider)
+    .bind(&identity.provider_symbol)
+    .bind(identity.source)
+    .execute(&mut *conn)
+    .await
+    .map_err(|_| WriteError::Database)?;
+    Ok(())
 }

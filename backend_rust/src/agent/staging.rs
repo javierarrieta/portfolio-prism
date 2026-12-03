@@ -18,11 +18,14 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::HashMap;
 
 use crate::agent::protocol::{Proposal, ProposalAsset, Target};
 use crate::api_routes::lookup::is_valid_isin;
 use crate::db_types::{is_canonical_decimal, MAX_DECIMAL_SCALE};
 use crate::models::TxType;
+use crate::services::assets::Resolution;
+use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery};
 
 /// Rows per staged batch. A real batch is 20-40 rows; 500 is a full history for a large
 /// portfolio, and it bounds the JSONB row and the preview.
@@ -1036,6 +1039,40 @@ fn dup_key(date: &str, tx_type: TxType, quantity: &str, price: &str, fee: &str) 
     })
 }
 
+/// [`apply_with_resolver`] with nothing to resolve, so every asset it creates is stored
+/// identity-less and priced by its label.
+///
+/// Kept as its own name because the tests and the MCP tool call it in about thirty places,
+/// and none of them has a provider to ask. The MCP path is on this side deliberately: an
+/// apply already holds a row lock, a per-user advisory lock and one of five pooled
+/// connections for its whole duration, and a batch carries up to fifty assets.
+pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied, ApplyError> {
+    apply_with_resolver(pool, user_id, handle, &NoopResolver).await
+}
+
+/// A resolver that knows nothing.
+///
+/// Not `offline_identity_resolver()`: that one is `#[cfg(debug_assertions)]`, because a test
+/// double must not be reachable from a release build, and `apply` is production code. This
+/// answers `ProviderDown` for every ISIN, which is precisely "nothing was resolved" — the
+/// state a write has to survive (§7's import column).
+struct NoopResolver;
+
+#[async_trait::async_trait]
+impl IdentityResolver for NoopResolver {
+    async fn resolve_many(&self, batch: &[ResolveQuery<'_>]) -> Vec<ResolveOutcome> {
+        vec![ResolveOutcome::ProviderDown; batch.len()]
+    }
+
+    fn provider(&self) -> &'static str {
+        // Never written anywhere: `pre_resolve` only builds a `Resolution` from a
+        // `Resolved` outcome, which this resolver cannot produce. Named rather than
+        // invented so that a future bug reaching it writes a provider the schema's CHECK
+        // accepts and a human can read.
+        "openfigi"
+    }
+}
+
 /// Write an approved batch, once.
 ///
 /// Three properties this has to hold at the same time, and the ordering below is the whole
@@ -1058,7 +1095,24 @@ fn dup_key(date: &str, tx_type: TxType, quantity: &str, price: &str, fee: &str) 
 /// Re-validation happens after the flip and before the writes, inside the transaction: the
 /// target portfolio may have been deleted between stage and apply, and a symbol may have
 /// been taken by hand in the meantime.
-pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied, ApplyError> {
+///
+/// Identity is resolved by a **pre-pass** before the transaction opens, and that pass is
+/// advisory: a miss there means an asset is written identity-less, never that the apply
+/// fails. It has to happen outside the transaction because this function holds a `FOR
+/// UPDATE` row lock, a per-user advisory lock and one of five pooled connections for its
+/// whole duration — N HTTP calls in there is how a long import turns into a 503 for
+/// everybody else.
+pub async fn apply_with_resolver(
+    pool: &PgPool,
+    user_id: i64,
+    handle: &str,
+    resolver: &dyn IdentityResolver,
+) -> Result<Applied, ApplyError> {
+    // Read the stored proposal WITHOUT a transaction, purely to resolve. The in-transaction
+    // read below stays the authority for status and content; this one only decides what to
+    // ask the provider, so anything it gets wrong costs a resolution and nothing else.
+    let resolutions = pre_resolve(pool, user_id, handle, resolver).await;
+
     // The caller-supplied portfolio id goes through `access.rs` like every other id in
     // this application, before the transaction opens. It is checked a second time inside
     // the transaction (see `resolve_portfolio`), which is not duplication for its own sake:
@@ -1179,7 +1233,8 @@ pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied,
     let mut skipped: i64 = 0;
 
     for pa in &proposal.assets {
-        let asset_id = resolve_asset(&mut tx, portfolio_id, &base_currency, pa).await?;
+        let asset_id =
+            resolve_asset(&mut tx, portfolio_id, &base_currency, pa, &resolutions).await?;
         asset_ids.push(asset_id);
 
         // How many rows the database already holds per key — the coverage budget. Read once
@@ -1242,6 +1297,118 @@ pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied,
         transaction_count: written,
         skipped_duplicates: skipped,
     })
+}
+
+/// What the provider knows about the identity of each asset in one stored proposal.
+///
+/// Reads the payload without a transaction, on purpose: this runs before `apply_with_resolver`
+/// takes the row lock, the per-user advisory lock and one of five pooled connections, and the
+/// point of the whole pre-pass is that the network calls do not happen inside those. The read
+/// is therefore advisory — the in-transaction read remains the authority for status and
+/// content, and anything this pass gets wrong or misses costs a resolution and nothing else.
+///
+/// Resolved as one batch, not one call per asset: `IdentityResolver::resolve_many` chunks the
+/// request itself (ten ISINs anonymous, a hundred with a key), which is the only way a full
+/// import fits inside OpenFIGI's rate limit.
+///
+/// Returns an empty map when the payload cannot be read or parsed, the batch has no ISINs, or
+/// nothing resolved. All three are the same answer — `apply` will write every asset
+/// identity-less — and all three are non-fatal by §7's import column: a provider outage must
+/// not turn into a create outage.
+async fn pre_resolve(
+    pool: &PgPool,
+    user_id: i64,
+    handle: &str,
+    resolver: &dyn IdentityResolver,
+) -> HashMap<(String, Option<String>), Resolution> {
+    let payload: Option<Value> = match sqlx::query_scalar(
+        "SELECT payload FROM agent_staged_batch WHERE handle = $1 AND user_id = $2",
+    )
+    .bind(handle)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(payload) => payload,
+        Err(e) => {
+            // A batch this pass cannot read is one `apply` is about to answer properly, with
+            // `NotFound`, `NotApproved` or `Database` from inside the transaction. Answering
+            // here would be a second authority on the same question, and a worse-worded one.
+            eprintln!("WARN: staged apply: could not read a payload to resolve: {e}");
+            return HashMap::new();
+        }
+    };
+    let Some(payload) = payload else {
+        return HashMap::new();
+    };
+    let Ok(proposal) = serde_json::from_value::<Proposal>(payload) else {
+        return HashMap::new();
+    };
+
+    // Deduplicated by key, in document order, so a statement that names one fund twice asks
+    // about it once. `resolve_many` answers one outcome per query, in order.
+    let mut keys: Vec<(String, Option<String>)> = Vec::new();
+    for pa in &proposal.assets {
+        if let Some(key) = asset_key(pa)
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+    if keys.is_empty() {
+        return HashMap::new();
+    }
+
+    let queries: Vec<ResolveQuery<'_>> = keys
+        .iter()
+        .map(|(isin, mic)| ResolveQuery {
+            isin,
+            mic: mic.as_deref(),
+        })
+        .collect();
+    let outcomes = resolver.resolve_many(&queries).await;
+
+    keys.into_iter()
+        .zip(outcomes)
+        .filter_map(|(key, outcome)| {
+            let ResolveOutcome::Resolved { provider_symbol, .. } = outcome else {
+                // Every other row of §7's taxonomy means "no identity to store": ambiguous,
+                // unknown, no universal id, provider down, rate-limited. None of them is a
+                // reason to refuse the write.
+                return None;
+            };
+            let source = if key.1.is_some() {
+                "isin+venue"
+            } else {
+                "isin-unique"
+            };
+            Some((
+                key,
+                Resolution {
+                    provider: resolver.provider().to_string(),
+                    provider_symbol,
+                    source,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The identity of one staged asset, as both the pre-pass and `resolve_asset` spell it.
+///
+/// One function rather than the expression written twice: the two must agree, and the way a
+/// lookup silently stops matching is that one side uppercases and the other does not.
+///
+/// The venue half is always `None` today — `ProposalAsset` carries no MIC — and it is in the
+/// key rather than dropped because identity is `(isin, venue)` everywhere else in this slice.
+/// A bare-ISIN key would keep agreeing after the protocol gains a venue, which is the one
+/// moment the two spellings would diverge.
+fn asset_key(pa: &ProposalAsset) -> Option<(String, Option<String>)> {
+    let isin = pa.isin.as_deref()?.trim().to_ascii_uppercase();
+    if isin.is_empty() {
+        return None;
+    }
+    Some((isin, None))
 }
 
 /// The target named by the stored proposal, read before the transaction opens so the
@@ -1369,6 +1536,7 @@ async fn resolve_asset(
     portfolio_id: i64,
     base_currency: &str,
     pa: &crate::agent::protocol::ProposalAsset,
+    resolutions: &HashMap<(String, Option<String>), Resolution>,
 ) -> Result<i64, ApplyError> {
     let symbol = pa.symbol.to_uppercase();
     // `upper(symbol)` to match the constraint migration 0006 puts on
@@ -1389,6 +1557,10 @@ async fn resolve_asset(
         return Ok(id);
     }
 
+    // The resolution the pre-pass obtained, or nothing. A miss is not a refusal — §7's
+    // import column again: the asset lands priced by its label and §13.1 repairs it later.
+    let identity = asset_key(pa).and_then(|key| resolutions.get(&key));
+
     let create = AssetCreate {
         symbol: pa.symbol.clone(),
         name: pa.name.clone().unwrap_or_else(|| pa.symbol.clone()),
@@ -1403,7 +1575,7 @@ async fn resolve_asset(
         // asset takes the same "the statement did not say" value an empty `AssetCreate` does.
         exchange: String::new(),
     };
-    let asset = asset_service::insert(tx, portfolio_id, &create)
+    let asset = asset_service::insert_with_identity(tx, portfolio_id, &create, identity)
         .await
         .map_err(ApplyError::Refused)?;
     Ok(asset.id)

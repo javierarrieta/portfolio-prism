@@ -18,6 +18,8 @@
 mod common;
 
 use chrono::{TimeZone, Utc};
+use rocket::http::{ContentType, Status};
+use rocket::local::asynchronous::Client;
 use rust_decimal::Decimal;
 use sqlx::Acquire;
 
@@ -25,9 +27,10 @@ use backend_rust::models::TxType;
 use backend_rust::schemas::{AssetCreate, TransactionCreate};
 use backend_rust::services::assets;
 use backend_rust::services::error::WriteError;
+use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
 use backend_rust::services::transactions;
 
-use common::{db_with_user, seed_portfolio};
+use common::{build_rocket_with_identity, db_with_user, seed_portfolio};
 
 fn asset_create(symbol: &str) -> AssetCreate {
     AssetCreate {
@@ -464,4 +467,72 @@ async fn an_unknown_venue_cannot_create_a_second_asset_for_a_known_isin() {
     )
     .await;
     assert_eq!(second.unwrap_err(), WriteError::IsinExists);
+}
+
+/// The write path resolves the asset's identity, and stores what it learned.
+///
+/// `asset_pricing_identity` exists so a later read can price this asset by the symbol the
+/// provider actually knows it under, rather than by the label a statement happened to carry.
+/// The row has to be written by **the same transaction as the asset** — an asset priced by
+/// its label because the identity write was lost is exactly the state §13.1 has to repair
+/// later, and it is cheaper to never create it.
+#[tokio::test]
+async fn a_successful_resolution_writes_the_identity_row() {
+    let (pool, user) = db_with_user("identity_row_written").await;
+    let port = seed_portfolio(&pool, user, "Identity", "EUR").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            name: None,
+        },
+    )]);
+    let client = Client::tracked(build_rocket_with_identity(pool.clone(), user, resolver))
+        .await
+        .unwrap();
+
+    let resp = client
+        .post(format!("/api/portfolios/{port}/assets"))
+        .header(ContentType::JSON)
+        .body(r#"{"symbol":"VWCE","name":"Vanguard","asset_type":"ETF","currency":"EUR","isin":"IE00BK5BQT80","exchange":"XETR"}"#)
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+
+    let row: (String, String, String) = sqlx::query_as(
+        "SELECT provider, provider_symbol, source FROM asset_pricing_identity")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(row, ("openfigi".into(), "VWCE.DE".into(), "isin+venue".into()));
+}
+
+/// §7's import column: a resolution failure is not a write failure.
+///
+/// Without this, a provider outage becomes a create outage — and it would take out the whole
+/// CSV import path, because every row of it creates an asset. The asset is stored
+/// identity-less and priced by its label, which is the state §13.1 repairs later; refusing
+/// the write instead would leave the user with no way to record a holding at all.
+#[tokio::test]
+async fn a_provider_outage_still_creates_the_asset_without_an_identity_row() {
+    let (pool, user) = db_with_user("outage_still_creates").await;
+    let port = seed_portfolio(&pool, user, "Outage", "EUR").await;
+    let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
+    let client = Client::tracked(build_rocket_with_identity(pool.clone(), user, resolver))
+        .await
+        .unwrap();
+
+    let resp = client
+        .post(format!("/api/portfolios/{port}/assets"))
+        .header(ContentType::JSON)
+        .body(r#"{"symbol":"AAA","name":"A","asset_type":"STOCK","currency":"EUR","isin":"IE00BK5BQT80"}"#)
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "the asset is created; only the cache is empty");
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM asset_pricing_identity")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
 }

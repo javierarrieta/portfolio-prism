@@ -19,6 +19,7 @@ use backend_rust::auth::{AuthMode, OidcConfig, StartupConfig};
 use backend_rust::backup::BackupConfig;
 use backend_rust::db::DbPool;
 use backend_rust::services::currency_service::CurrencyService;
+use backend_rust::services::identity::{offline_identity_resolver, IdentityResolver};
 use backend_rust::{build_rocket as lib_build_rocket, ensure_bootstrap_owner, get_cors_options};
 use chrono::{DateTime, NaiveDate, Utc};
 use rocket::http::{Header, HeaderMap, Status};
@@ -103,7 +104,7 @@ pub fn oidc_config() -> StartupConfig {
 /// Build the app running as `as_user` (development mode). Tests that need the
 /// cookie path construct `AuthMode::Oidc(oidc_cfg())` themselves.
 pub fn build_rocket(pool: DbPool, as_user: i64) -> Rocket<Build> {
-    rocket_with_service(pool, offline_pricing_service(), as_user)
+    rocket_with_service(pool, offline_pricing_service(), as_user, offline_identity_resolver())
 }
 
 /// `build_rocket` with pricing pointed at a specific provider URL — normally a
@@ -112,7 +113,12 @@ pub fn build_rocket(pool: DbPool, as_user: i64) -> Rocket<Build> {
 /// provider to answer *something*.
 #[allow(dead_code)]
 pub fn build_rocket_pricing(pool: DbPool, as_user: i64, base_url: &str) -> Rocket<Build> {
-    rocket_with_service(pool, CurrencyService::with_base_url(base_url), as_user)
+    rocket_with_service(
+        pool,
+        CurrencyService::with_base_url(base_url),
+        as_user,
+        offline_identity_resolver(),
+    )
 }
 
 #[allow(dead_code)]
@@ -122,16 +128,41 @@ pub fn offline_pricing_service() -> CurrencyService {
     CurrencyService::with_base_url(mock_pricing_url())
 }
 
+/// `build_rocket` with an identity resolver a test supplies.
+///
+/// The resolver is a Rocket managed value, so it can only enter through `build_rocket` —
+/// `std::env::set_var` is not a seam, and Rocket refuses a second `.manage` of a type it
+/// already holds. Every other `build_*` here passes [`offline_identity_resolver`], which
+/// answers every ISIN with `ProviderDown`: the honest "no network here" answer, and the one
+/// that must never fail a write.
+#[allow(dead_code)]
+pub fn build_rocket_with_identity(
+    pool: DbPool,
+    as_user: i64,
+    resolver: impl IdentityResolver + 'static,
+) -> Rocket<Build> {
+    rocket_with_service(pool, offline_pricing_service(), as_user, std::sync::Arc::new(resolver))
+}
+
 #[allow(dead_code)]
 fn rocket_with_service(
     pool: DbPool,
     currency_service: CurrencyService,
     as_user: i64,
+    identity: std::sync::Arc<dyn IdentityResolver>,
 ) -> Rocket<Build> {
     let cors = get_cors_options(vec!["http://localhost:5173".to_string()]);
     #[cfg(debug_assertions)]
     let mode = AuthMode::Disabled { as_user };
-    lib_build_rocket(pool, currency_service, cors, mode, BackupConfig::default(), AgentConfig::default())
+    lib_build_rocket(
+        pool,
+        currency_service,
+        identity,
+        cors,
+        mode,
+        BackupConfig::default(),
+        AgentConfig::default(),
+    )
 }
 
 /// `build_rocket` with a specific `BackupConfig`. There is no other way to set the
@@ -148,7 +179,15 @@ pub fn build_rocket_with_backup_config(
     let cors = get_cors_options(vec!["http://localhost:5173".to_string()]);
     #[cfg(debug_assertions)]
     let mode = AuthMode::Disabled { as_user };
-    lib_build_rocket(pool, offline_pricing_service(), cors, mode, backup_cfg, AgentConfig::default())
+    lib_build_rocket(
+        pool,
+        offline_pricing_service(),
+        offline_identity_resolver(),
+        cors,
+        mode,
+        backup_cfg,
+        AgentConfig::default(),
+    )
 }
 
 /// `build_rocket` with a specific `AgentConfig`. Same reason as
@@ -166,6 +205,7 @@ pub fn build_rocket_with_agent_config(
     lib_build_rocket(
         pool,
         offline_pricing_service(),
+        offline_identity_resolver(),
         cors,
         mode,
         BackupConfig::default(),
@@ -181,6 +221,7 @@ pub fn build_rocket_oidc(pool: DbPool) -> Rocket<Build> {
     lib_build_rocket(
         pool,
         currency_service,
+        offline_identity_resolver(),
         cors,
         AuthMode::Oidc(oidc_cfg()),
         BackupConfig::default(),
@@ -197,6 +238,7 @@ pub fn build_rocket_oidc_with_cors(pool: DbPool, origins: Vec<String>) -> Rocket
     lib_build_rocket(
         pool,
         currency_service,
+        offline_identity_resolver(),
         cors,
         AuthMode::Oidc(oidc_cfg()),
         BackupConfig::default(),

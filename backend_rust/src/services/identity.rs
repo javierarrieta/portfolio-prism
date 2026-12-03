@@ -352,6 +352,9 @@ impl IdentityResolver for OpenFigiResolver {
 
 #[derive(serde::Deserialize)]
 struct FigiJob {
+    /// `null` for an ISIN the provider could not map. The per-job `error` string that comes
+    /// with it ("No identifier found.") says the same thing, so it is deliberately not
+    /// modelled: both spellings are `UnknownSymbol`.
     data: Option<Vec<FigiRecord>>,
 }
 

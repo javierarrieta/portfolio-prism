@@ -10,6 +10,7 @@ use crate::db::DbPool;
 use crate::models::{Asset, Transaction};
 use crate::schemas::{ApiError, AssetCreate, AssetDeleteConfirm, AssetOut, AssetUpdate, TransactionCreate, TransactionOut};
 use crate::services::currency_service::CurrencyService;
+use crate::services::identity::IdentityResolver;
 use crate::access::{require, require_asset, require_asset_in, require_transaction, Access};
 use crate::auth::guard::AuthedUser;
 
@@ -28,6 +29,7 @@ pub async fn create_asset(
     portfolio_id: i64,
     pool: &State<DbPool>,
     _currency_service: &State<std::sync::Arc<CurrencyService>>,
+    resolver: &State<std::sync::Arc<dyn IdentityResolver>>,
     asset: Json<AssetCreate>
 ) -> Result<Json<AssetOut>, Status> {
     // This also fixes a pre-existing hole: the insert used to accept any
@@ -35,12 +37,30 @@ pub async fn create_asset(
     // exist. A nonexistent portfolio is now 404 instead of 201-with-a-dangling-row.
     require(pool.inner(), user.id, portfolio_id, Access::Editor).await?;
 
-    let mut conn = pool
+    // Resolve BEFORE the connection is taken: the resolver is a network call, and holding a
+    // pooled connection across it would make a slow provider a slow database. The check
+    // above runs first so a request that is going to be refused spends no resolution.
+    let identity = resolve_for_create(resolver, &asset).await;
+
+    // A transaction, where this used to be `pool.acquire()` and one statement. It buys one
+    // thing: the identity row is written in it too, so an asset cannot land priced by its
+    // label because the second write was lost. A commit failure is a 500 rather than a
+    // silent success — sqlx rolls back on drop, so nothing was written if this returns.
+    let mut tx = pool
         .inner()
-        .acquire()
+        .begin()
         .await
         .map_err(|_| Status::InternalServerError)?;
-    let res = crate::services::assets::insert(&mut conn, portfolio_id, &asset).await?;
+    let res = crate::services::assets::insert_with_identity(
+        &mut tx,
+        portfolio_id,
+        &asset,
+        identity.as_ref(),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| Status::InternalServerError)?;
 
     Ok(Json(AssetOut {
         id: res.id,
@@ -53,6 +73,46 @@ pub async fn create_asset(
         isin: res.isin,
         transactions: vec![],
     }))
+}
+
+/// What the provider answered about this asset, or `None` when it could not answer.
+///
+/// `None` is not an error here: §7's import column says a resolution failure must not fail a
+/// write, because every row of a CSV import creates an asset and a provider outage would
+/// otherwise take the whole import path with it. The asset is stored identity-less and priced
+/// by its label, which is the state §13.1 repairs later.
+///
+/// Called before the transaction opens, so the network call is never holding a pooled
+/// connection or a row lock.
+async fn resolve_for_create(
+    resolver: &std::sync::Arc<dyn IdentityResolver>,
+    create: &AssetCreate,
+) -> Option<crate::services::assets::Resolution> {
+    use crate::services::identity::{normalise_mic, ResolveOutcome, ResolveQuery};
+    let isin = create.isin.trim().to_ascii_uppercase();
+    if isin.is_empty() {
+        return None;
+    }
+    // An unknown MIC is `insert`'s refusal to make (`WriteError::MicInvalid`), not this
+    // helper's: the venue is not resolvable here anyway, so `None` means "no venue stated"
+    // and the query says `isin-unique` rather than claiming a venue was used.
+    let mic = normalise_mic(&create.exchange).ok().flatten();
+    let outcome = resolver
+        .resolve_many(&[ResolveQuery {
+            isin: &isin,
+            mic: mic.as_deref(),
+        }])
+        .await;
+    match outcome.into_iter().next()? {
+        ResolveOutcome::Resolved { provider_symbol, .. } => {
+            Some(crate::services::assets::Resolution {
+                provider: resolver.provider().to_string(),
+                provider_symbol,
+                source: if mic.is_some() { "isin+venue" } else { "isin-unique" },
+            })
+        }
+        _ => None,
+    }
 }
 
 #[utoipa::path(

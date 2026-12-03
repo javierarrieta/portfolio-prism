@@ -261,6 +261,12 @@ async fn backfill_ownership(pool: &DbPool, cfg: &StartupConfig) -> anyhow::Resul
 pub fn build_rocket(
     pool: DbPool,
     currency_service: CurrencyService,
+    // Threaded in for the same reason as `backup_cfg` below: it is managed inside this
+    // function, so passing it is the only way `main` and a test can put different values
+    // behind the same type. `Arc<dyn IdentityResolver>` rather than a concrete resolver
+    // because that is what every consumer takes — the trait is the seam, and a build that
+    // could only manage `OpenFigiResolver` would make the fake unreachable from a route.
+    identity: std::sync::Arc<dyn crate::services::identity::IdentityResolver>,
     cors: Cors,
     auth: AuthMode,
     // Threaded through rather than managed here: Rocket 0.5.1's `manage` panics on a
@@ -283,6 +289,10 @@ pub fn build_rocket(
         .attach(cors)
         .attach(AuthFairing)
         .manage(pool)
+        // Beside the pool, and one instance: the resolver owns the only HTTP client that
+        // talks to OpenFIGI, and two would double the request rate against an endpoint that
+        // is rate-limited to 5/minute anonymous.
+        .manage(identity)
         // Arc, not the value. Rocket resolves managed state by exact type, so anything
         // that needs to hand a `&CurrencyService` to code outside a request — the agent
         // mount builds its tool server inside a `'static` closure, where a borrowed `&T`
