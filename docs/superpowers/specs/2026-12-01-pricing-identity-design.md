@@ -506,11 +506,11 @@ exercise against that enum, not a replacement.
 | Outcome | Meaning | Import | Dated report | REST lookup | MCP `lookup_asset` |
 | --- | --- | --- | --- | --- | --- |
 | `Resolved` | one listing | proceed | normal | 200 | result |
-| `Ambiguous(candidates)` | ISIN (+venue) left a choice | picker | — | **unspecified** | **unspecified** |
-| `NoUniversalId` | no ISIN, nothing to resolve | proceed, no identity row | label fallback (§5.4) | **unspecified** | **unspecified** |
+| `Ambiguous(candidates)` | ISIN (+venue) left a choice | picker | — | 200, `symbol` null, `candidates` | same body as the route |
+| `NoUniversalId` | no ISIN, nothing to resolve | proceed, no identity row | label fallback (§5.4) | 404 (Yahoo fallback first) | `not_found` |
 | `UnknownSymbol` | provider has never heard of it | proceed, no row | 422 via `missing.add_price()` | 404 today | `not_found` today |
-| `ProviderDown` | could not ask | proceed, no row | 503 | **unspecified** | **unspecified** |
-| `RateLimited` | asked, told to come back | caller sleeps `Retry-After`, then proceeds without | 503 + `Retry-After` | **unspecified** | **unspecified** |
+| `ProviderDown` | could not ask | proceed, no row | 503 | 404 after the Yahoo fallback | `not_found` |
+| `RateLimited` | asked, told to come back | caller sleeps `Retry-After`, then proceeds without | 503 + `Retry-After` | 404 after the Yahoo fallback | `not_found` |
 
 `UnknownSymbol` must never be reported as `ProviderDown` — the inversion #92 removed.
 
@@ -729,7 +729,7 @@ slice 2, which is why they no longer block 1a.
 
 | # | Question | Blocks |
 | --- | --- | --- |
-| O8 | What `GET /api/assets/lookup` and MCP `lookup_asset` return for `Ambiguous` and `NoUniversalId`. The route has no field for candidates; the tool has no picker. Cheapest answer on the table: delegate `resolve_isin` to the resolver and add a `candidates` array, which also removes the second OpenFIGI client. | 1b's gate, slice 2 |
+| O8 | **What `GET /api/assets/lookup` and MCP `lookup_asset` return for `Ambiguous` and `NoUniversalId`.** **ANSWERED 2026-12-03: a `candidates` array.** `symbol`, `name` and `asset_type` became nullable; `Ambiguous` answers 200 with nulls plus the listings the resolver found, on both surfaces, and no longer falls through to Yahoo — that fall-through was the guess. Every other outcome keeps the Yahoo failover, so an unlabelled Yahoo search hit still returns as `Resolved`: a residual guess, left because §2 reuses failover rather than redesigning it. | Built; the picker that consumes `candidates` is slice 2 (O10). |
 | O9 | **Resolution cache policy.** **ANSWERED 2026-12-02: no TTL.** A resolution never expires on a timer; `resolved_at` is a display date, not a freshness gate, and nothing reads it for a decision. An automated resolve never overwrites a row with `source='human'` — a human's listing choice outranks the resolver permanently. The consequence, stated rather than discovered: a **wrong** resolution is also permanent until something forces a re-resolve. That is §11's ticker-reuse risk with a named remedy: a `--force` mode on the repair command that re-resolves assets whose identity is not a human's, printing old and new before writing. Not in 1b; it is the smallest thing that makes "no TTL" livable — and it is what got built next (2026-12-03), so the remedy is no longer outstanding while the no-TTL policy itself is unchanged. | Resolved for 1b; `--force` followed and is built. |
 | O10 | §6's endpoint: no route named, no batch size, no mid-preview outage behaviour. | Slice 2 |
 | O11 | Who runs `0007`, and the `--reresolve-identity` pass, on the day. | 1a deploy |
