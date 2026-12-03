@@ -46,13 +46,25 @@ function detectCurrencyFromSymbol(symbol: string): string {
  */
 type LookupResult = components['schemas']['AssetLookupResult'];
 
-async function lookupIsin(isin: string): Promise<LookupResult | null> {
+/**
+ * What a lookup did, which is three things and not two. `not-found` is a fact about the ISIN
+ * (the route answered `404`); `failed` is a fact about the request (a dropped connection, a
+ * `5xx`, a body that does not parse) and says nothing about the ISIN. Reporting one as the
+ * other sends the user hunting for a typo that is not there.
+ */
+type LookupOutcome =
+  | { kind: 'found'; body: LookupResult }
+  | { kind: 'not-found' }
+  | { kind: 'failed' };
+
+async function lookupIsin(isin: string): Promise<LookupOutcome> {
   try {
     const res = await apiFetch(`/api/assets/lookup?isin=${isin.toUpperCase()}`);
-    if (!res.ok) return null;
-    return res.json();
+    if (res.status === 404) return { kind: 'not-found' };
+    if (!res.ok) return { kind: 'failed' };
+    return { kind: 'found', body: await res.json() };
   } catch {
-    return null;
+    return { kind: 'failed' };
   }
 }
 
@@ -160,14 +172,15 @@ export default function PortfolioDetail({
     lastLookedUpIsin.current = upper;
     setIsLookingUp(true);
     setLookupError(null);
-    const result = await lookupIsin(upper);
-    const symbol = result?.symbol ?? null;
+    const outcome = await lookupIsin(upper);
+    const body = outcome.kind === 'found' ? outcome.body : null;
+    const symbol = body?.symbol ?? null;
     // Tolerating an absent list costs one `??`: a frontend that shipped ahead of the backend
     // would otherwise throw on the very ISIN this change exists to answer.
-    const candidates = result?.candidates ?? [];
-    if (result && symbol) {
-      const name = result.name ?? '';
-      const assetType = (result.asset_type ?? 'STOCK') as AssetType;
+    const candidates = body?.candidates ?? [];
+    if (body && symbol) {
+      const name = body.name ?? '';
+      const assetType = (body.asset_type ?? 'STOCK') as AssetType;
       setAssetForm(prev => ({
         ...prev,
         symbol,
@@ -177,12 +190,13 @@ export default function PortfolioDetail({
         isin: upper,
       }));
     } else {
-      // Neither an ambiguous ISIN nor an unknown one may keep the symbol and name a previous
-      // lookup filled. Submit is enabled by those two fields, so a stale pair would save
-      // `IE00BK5BQT80` under `AAPL` — a wrong instrument, stored silently, which is the
-      // failure this change exists to remove. Only `isin` survives: typing it is what
-      // triggered the lookup.
-      setAssetForm(prev => ({ ...prev, symbol: '', name: '' }));
+      // Nothing was resolved for this ISIN, so no part of a previous lookup's listing may
+      // survive it: submit is enabled by `symbol` and `name`, and `asset_type` is echoed into
+      // tax summaries. A stale trio would save `IE00BK5BQT80` under `AAPL` as an `ETF` — a
+      // wrong instrument, silently, which is the failure this change exists to remove. What
+      // survives is `isin` (typing it triggered the lookup) and `currency` (the portfolio's,
+      // which the user may also have chosen for themselves).
+      setAssetForm(prev => ({ ...prev, symbol: '', name: '', asset_type: 'STOCK' }));
       if (candidates.length > 0) {
         // Several listings, and the API named them instead of picking one. Pre-filling any of
         // them would be a guess made here rather than by the API, so the form stays empty and
@@ -192,7 +206,12 @@ export default function PortfolioDetail({
         setLookupError(
           `This ISIN is listed ${candidates.length} times (${shown}${candidates.length > 3 ? ', …' : ''}) — a listing must be chosen. The listing picker is not built yet, so enter the symbol directly.`
         );
+      } else if (outcome.kind === 'failed') {
+        // A 5xx or a dropped connection, not a verdict on the ISIN.
+        setLookupError('Lookup failed. You can enter the symbol directly.');
       } else {
+        // `not-found`, and the one body this route cannot produce: `found` with neither a
+        // symbol nor candidates. There is nothing to prefill either way.
         setLookupError('ISIN not found. You can enter a symbol directly.');
       }
     }
