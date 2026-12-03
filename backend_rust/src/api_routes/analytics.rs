@@ -1045,12 +1045,22 @@ pub async fn build_tax_report(
             return Err(ReportError::deadline());
         }
         // `price_symbol`, not `asset.symbol`: the provider is asked for the spelling it
-        // knows the instrument under. Note that `resolve_close` reads `historical_prices`,
-        // which is still keyed by the **label** in this slice, so the row it finds is the
-        // label's row even though the fetch used the provider's symbol. That is deliberate
-        // — the price table's split into per-asset rows is a later slice with its own
-        // rollback — and it is what keeps every other reader of `historical_prices`
-        // (`stats_engine`, the FX path) unchanged here. Do not "fix" it in this slice.
+        // knows the instrument under, and in this slice that string is the key on both
+        // halves of the price path. `resolve_close` reads `historical_prices` with
+        // `WHERE symbol = $1`, and on a miss `get_historical_prices` writes what it fetched
+        // back under the same string — so the stored row and the cached row both follow the
+        // provider spelling. Two consequences, neither of them a bug:
+        //
+        //   * an asset resolved in 1a stops reading the label-keyed closes cached before
+        //     1b, so its first report after the resolution refetches from the provider and
+        //     re-caches under the provider spelling;
+        //   * one instrument therefore accumulates two spellings in `historical_prices`
+        //     until slice 3 re-keys that table on `asset_id`.
+        //
+        // Do not "fix" that here. The key change is slice 3's, and a read that fell back to
+        // the label when the provider spelling missed would be a third spelling — one that
+        // exists only to paper over the other two, and that slice 3 would have to find and
+        // remove again.
         let (mut price_date_used, mut price_source, replay) =
             match resolve_close(currency_service, pool, price_symbol, window.to).await {
                 Ok((close, date_used, source)) => {

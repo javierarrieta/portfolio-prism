@@ -1265,24 +1265,29 @@ async fn a_probe_that_meets_an_outage_is_still_a_503() {
 // The price call site asks for the resolved symbol (slice 1b, §5.4)
 // ---------------------------------------------------------------------------
 //
-// `historical_prices` is still keyed by the **label** in this slice: the split into
-// per-asset price rows is a later slice with its own rollback. So the asset's close is
-// *fetched* under the provider's spelling while the row it lands in is the label's — and
-// these two tests are what keep both halves of that honest. Until slice 2 gives an asset
-// an ISIN, an asset with no identity row is every CSV-imported asset, so the fallback is
-// the ordinary path, not an edge case.
+// `historical_prices` is still keyed by a symbol string rather than by `asset_id` in this
+// slice: re-keying it is a later slice with its own rollback. So an asset's close is both
+// looked up and cached under the provider's spelling when it has a resolution, and under
+// the label when it does not — which is why one instrument can sit in the table under two
+// spellings until slice 3. These three tests keep that honest: the resolved case pins which
+// key is read, the unresolved one is the fallback, and the undated one is the same rule on
+// the other endpoint. Until slice 2 gives an asset an ISIN, an asset with no identity row is
+// every CSV-imported asset, so the fallback is the ordinary path, not an edge case.
 
 #[tokio::test]
-async fn a_resolved_asset_prices_from_its_provider_symbol_and_stores_under_its_label() {
-    // The whole point of 1b: the close comes from the provider's spelling of the
-    // instrument, while `historical_prices` stays keyed by the label so nothing else moves.
+async fn a_resolved_asset_prices_from_its_provider_symbol_and_echoes_the_label() {
+    // The whole point of 1b: the close comes from the provider's spelling of the instrument,
+    // and the label the user typed is what the response still names.
     let (pool, user) = db_with_user("resolved_prices_by_provider_symbol").await;
     let port_id = common::seed_portfolio(&pool, user, "Resolved", "EUR").await;
     // EUR *and* the portfolio is EUR: a cross-currency asset would need a rate pair, and
     // this test is about which symbol the close is looked up under, nothing else.
     let asset = common::seed_asset_currency(&pool, port_id, "VWCE", "Vanguard", "EUR").await;
     common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
-    // The provider answers for the venue-spelled symbol only; the label has no price.
+    // Both spellings priced, deliberately and at different closes: the label at 100 and the
+    // provider symbol at 120, on the same date. One seeded row would only show that the
+    // report found *a* price; two rows that disagree are what show **which** one it read.
+    common::seed_price(&pool, "VWCE", day("2024-03-29"), "100.0").await;
     common::seed_price(&pool, "VWCE.DE", day("2024-03-29"), "120.0").await;
     sqlx::query(
         "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
@@ -1303,8 +1308,13 @@ async fn a_resolved_asset_prices_from_its_provider_symbol_and_stores_under_its_l
     assert_eq!(resp.status(), Status::Ok);
     let report: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
     // `dec_at`, not a string compare: the serialised scale is a rendering detail (1200.00),
-    // and this assertion is about which close produced the figure.
-    assert_eq!(dec_at(&report["asset_totals"][0], "/market_value"), dec("1200"), "10 x 120, from VWCE.DE");
+    // and this assertion is about which close produced the figure. 1200, not 1000: the
+    // `VWCE` row is what a label-keyed lookup would have read.
+    assert_eq!(
+        dec_at(&report["asset_totals"][0], "/market_value"),
+        dec("1200"),
+        "10 x 120, from VWCE.DE — not 10 x 100, which is what the VWCE row says"
+    );
     assert_eq!(report["asset_totals"][0]["symbol"], "VWCE", "the label is still the label");
 }
 
