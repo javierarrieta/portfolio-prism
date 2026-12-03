@@ -118,13 +118,14 @@ From root:
   the last; `cargo build --release` is the `release-build` job:
   `sqlx migrate run --no-dotenv`, `cargo sqlx prepare --check -- --all-targets`,
   `cargo test`, `bash scripts/check_access_gate.sh`, `bash scripts/check_pricing_seam.sh`,
+  `bash scripts/check_no_symbol_pricing.sh`,
   `bash scripts/check_backup_portability.sh`, `bash scripts/check_upload_path.sh`,
   `bash scripts/check_migrations.sh`,
   `bash scripts/check_sqlx_cache.sh`, `cargo clippy --all-targets`,
   `cargo build --release` — all from `backend_rust/`.
-  **Five of the eleven need `DATABASE_URL`** — migrate, prepare, `cargo test` (which creates
+  **Five of the twelve need `DATABASE_URL`** — migrate, prepare, `cargo test` (which creates
   one real database per test, `src/test_db.rs`), `check_migrations.sh` and
-  `check_sqlx_cache.sh`. `scripts/dev-db.sh` prints the URL to export. The four static
+  `check_sqlx_cache.sh`. `scripts/dev-db.sh` prints the URL to export. The five static
   gates do not read it, and neither do the two compiles: with no `DATABASE_URL` a
   `sqlx::query!` macro resolves from the committed `.sqlx/` prepare cache, which is also
   how `backend_rust/Dockerfile` builds with no database in reach.
@@ -136,8 +137,9 @@ From root:
   fail, and nobody was watching. Both now fail rather than skip when their tool is
   missing (`check_sqlx_cache.sh` refuses if `sqlx` or `cargo-sqlx` is not on PATH).
   Each gate script has its own test (`tests/access_gate_test.rs`,
-  `tests/backup_portability_test.rs`) that runs the real script against a throwaway
-  tree; a gate is only as good as the mutation that proves it can fail.
+  `tests/backup_portability_test.rs`, `tests/no_symbol_pricing_test.rs`) that runs the real
+  script against a throwaway tree; a gate is only as good as the mutation that proves it can
+  fail.
   **Scope of the compile-time checking**: `src/` is checked against the schema at compile
   time; **`tests/` is not** — roughly 124 runtime `sqlx::query`/`query_as` call sites
   across 23 files still go to the server unprepared, so a wrong column in a test query

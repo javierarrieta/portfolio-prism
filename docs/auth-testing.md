@@ -26,7 +26,7 @@ Start at the repository root. All of these are expected to pass on
 load-bearing because three of the steps read the schema the step before them created.
 
 ```fish
-# 0. A database, first. Five of the eleven backend steps below need DATABASE_URL and six do
+# 0. A database, first. Five of the twelve backend steps below need DATABASE_URL and seven do
 # not read it at all; the one that needs it most is `cargo test`, which creates one real
 # database per test (src/test_db.rs). dev-db.sh prints the URL and creates `prism`; run it
 # inside `nix-shell -p postgresql_18` when initdb is not on PATH.
@@ -45,8 +45,10 @@ cargo test
 # Static access gate: prints "handlers inspected: 21, cleared: 21, files checked: 4"
 bash scripts/check_access_gate.sh
 
-# Pricing seam and engine portability: both print what they inspected
+# Pricing seam, the resolved-symbol rule and engine portability: all three print what they
+# inspected
 bash scripts/check_pricing_seam.sh
+bash scripts/check_no_symbol_pricing.sh
 bash scripts/check_backup_portability.sh
 
 # The upload path: the proxy must not refuse a bundle the API would accept. Reads
@@ -59,8 +61,9 @@ bash scripts/check_upload_path.sh
 bash scripts/check_migrations.sh
 bash scripts/check_sqlx_cache.sh
 
-# The gate's own self-test (it is part of `cargo test`, listed here for clarity)
+# The gates' own self-tests (they are part of `cargo test`, listed here for clarity)
 cargo test --test access_gate_test
+cargo test --test no_symbol_pricing_test
 
 # Lints and the release build
 cargo clippy --all-targets        # 12 distinct warnings, all pre-existing
@@ -99,7 +102,7 @@ npm run lint        # 0 errors; one pre-existing react-hooks warning is expected
 > in-memory mode — the engine is a server, so a gate list without a database in it is a
 > gate list that cannot run. The same variable is what `sqlx migrate run`,
 > `cargo sqlx prepare --check`, `check_migrations.sh` and `check_sqlx_cache.sh` read; the
-> three static gates and the two compiles do not, because a `sqlx::query!` macro with no
+> five static gates and the two compiles do not, because a `sqlx::query!` macro with no
 > database in reach resolves from the committed `.sqlx/` cache — which is also how
 > `backend_rust/Dockerfile` builds.
 

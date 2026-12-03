@@ -165,6 +165,16 @@ jobs:
         # rule is static rather than a grep over test output.
         run: bash backend_rust/scripts/check_pricing_seam.sh
 
+      - name: No-symbol pricing gate
+        # Static rule over `src/`: no price, rate or split-sync call may be handed
+        # `asset.symbol`. The fallback legitimately reads the label, so the rule is
+        # about the argument at the call, not the field — a label can name a different
+        # instrument, and this is where a copy-paste regression would go unnoticed.
+        # The script also fails when it inspected nothing, and when fewer than two call
+        # sites resolve through `provider_symbols_for`, so it cannot pass vacuously.
+        # tests/no_symbol_pricing_test.rs runs it against trees that must fail.
+        run: bash backend_rust/scripts/check_no_symbol_pricing.sh
+
       - name: Backup module stays engine-portable
         # Static rules over `src/backup/`, in the style of the access gate above.
         # This is what the engine-selection spec leans on: it is the reason that
