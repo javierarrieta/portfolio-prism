@@ -95,7 +95,7 @@ if [ "$scan_status" -gt 1 ]; then
 fi
 
 files=$(printf '%s\n' "$file_list" | grep -c .)
-echo "files mentioning a price, rate or split call: $files"
+echo "files mentioning a price or split-sync call: $files"
 if [ "$files" -eq 0 ]; then
   echo "GATE FAILED: inspected nothing — no file under src/ mentions any call in:"
   echo "  $CALLS"

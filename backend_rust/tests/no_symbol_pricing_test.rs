@@ -172,7 +172,7 @@ fn the_real_tree_passes_the_gate() {
     assert!(text.contains("GATE PASSED"), "expected a pass, said:\n{text}");
     // The counts themselves are printed, so a scan that saw nothing is visible in CI output.
     assert!(
-        text.contains("files mentioning a price, rate or split call:"),
+        text.contains("files mentioning a price or split-sync call:"),
         "the gate did not print what it inspected:\n{text}"
     );
     // This one is pinned rather than merely reported: it is the quantity rule 3 reads, and a
