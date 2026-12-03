@@ -136,10 +136,11 @@ From root:
   `check_sqlx_cache.sh` ran in no job at all: they existed, they had proved they can
   fail, and nobody was watching. Both now fail rather than skip when their tool is
   missing (`check_sqlx_cache.sh` refuses if `sqlx` or `cargo-sqlx` is not on PATH).
-  Each gate script has its own test (`tests/access_gate_test.rs`,
-  `tests/backup_portability_test.rs`, `tests/no_symbol_pricing_test.rs`) that runs the real
-  script against a throwaway tree; a gate is only as good as the mutation that proves it can
-  fail.
+  Four of the five gate scripts have their own test (`tests/access_gate_test.rs`,
+  `tests/backup_portability_test.rs`, `tests/upload_path_test.rs`,
+  `tests/no_symbol_pricing_test.rs`) that runs the real script against a throwaway tree; a
+  gate is only as good as the mutation that proves it can fail. The fifth,
+  `check_pricing_seam.sh`, has no test of its own.
   **Scope of the compile-time checking**: `src/` is checked against the schema at compile
   time; **`tests/` is not** — roughly 124 runtime `sqlx::query`/`query_as` call sites
   across 23 files still go to the server unprepared, so a wrong column in a test query

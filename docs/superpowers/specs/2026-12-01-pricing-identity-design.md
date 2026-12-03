@@ -544,7 +544,7 @@ Order, and it is the substance:
 
 ## 9. Verification gates
 
-All eleven backend gates from `AGENTS.md` in CI's order, plus the artifact diffs. Split by slice
+All twelve backend gates from `AGENTS.md` in CI's order, plus the artifact diffs. Split by slice
 because they do not break the same way.
 
 **1a — existing expectations that change:**

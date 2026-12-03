@@ -40,6 +40,17 @@ const WRAPPED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc:
 }
 "#;
 
+/// The regression the natural refactor produces: the label hoisted into a local, the local
+/// handed to the call. Textually this is the shape the correct code already has
+/// (`stats_engine.rs` hoists `fetch_as`), so the only difference between the two is whether
+/// `provider_symbols` is on the right-hand side — which is the distinction the gate's second
+/// spelling of the rule reads.
+const HOISTED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
+    let s = &asset.symbol;
+    let _ = svc.get_price(s, None, pool).await;
+}
+"#;
+
 /// A tree with a price call and no resolution behind it: rule 1 holds vacuously, which is
 /// exactly what rule 3 exists to refuse.
 const UNRESOLVED_CALL: &str = r#"pub async fn price_asset(svc: &CurrencyService, pool: &PgPool) {
@@ -53,6 +64,21 @@ const NO_CALL: &str = r#"pub fn label(asset: &Asset) -> &str {
     &asset.symbol
 }
 "#;
+
+/// The count the gate printed for one gated name, read from its `  <name>: <n>` line. Used to
+/// assert each name was *seen*, without pinning a total that moves whenever the price layer
+/// gains a call site.
+fn count_for(text: &str, name: &str) -> usize {
+    let prefix = format!("  {name}: ");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("the gate reported no count for `{name}`:\n{text}"));
+    line[prefix.len()..]
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("unreadable count for `{name}` ({e}):\n{text}"))
+}
 
 fn run(dir: &Path) -> (i32, String) {
     let out = Command::new("bash")
@@ -141,6 +167,30 @@ fn the_real_tree_passes_the_gate() {
         text.contains("call sites going through provider_symbols_for: 4"),
         "expected the four resolution sites, said:\n{text}"
     );
+    // Every gated name has to be seen, not just the total: a pattern that stopped matching
+    // one name's call sites would leave the total healthy while that name went ungated, and
+    // the floor only catches a name that matched nothing at all. The numbers are read, not
+    // pinned — they move with the price layer, which is why this asserts `> 0`.
+    for name in [
+        "get_price",
+        "get_historical_prices",
+        "get_historical_prices_from_db",
+        "resolve_close",
+        "sync_splits_for_asset",
+    ] {
+        assert!(
+            count_for(&text, name) > 0,
+            "the scan saw no call site for `{name}`:\n{text}"
+        );
+    }
+    // The hoist rule's inspection is reported too, so a run that collected nothing is visible
+    // rather than silent. One local holds the label in this tree (`stats_engine.rs`'s
+    // display/key local, which is never handed to a gated call); the number is not pinned for
+    // the same reason as the counts above.
+    assert!(
+        text.contains("locals holding the label with no resolution on the right-hand side: "),
+        "the gate did not report the locals it collected:\n{text}"
+    );
 }
 
 #[test]
@@ -176,6 +226,29 @@ fn a_wrapped_argument_list_is_read_as_one_call() {
     assert!(
         text.contains("wrapped_violation.rs:3"),
         "a wrapped argument list was not read:\n{text}"
+    );
+}
+
+#[test]
+fn a_label_hoisted_into_a_local_fails_the_gate() {
+    let (code, text) = run_with_files(
+        "hoisted",
+        &[(
+            "src/api_routes/hoisted_violation.rs",
+            HOISTED_LABEL_CALL,
+        )],
+    );
+    assert_eq!(
+        code, 1,
+        "a call handed a local that holds the label must fail the gate:\n{text}"
+    );
+    assert!(
+        text.contains("hoisted_violation.rs:3"),
+        "the call handed the hoisted local was not named:\n{text}"
+    );
+    assert!(
+        text.contains("handed `s`, which holds the label"),
+        "the report did not say the argument was a local holding the label:\n{text}"
     );
 }
 

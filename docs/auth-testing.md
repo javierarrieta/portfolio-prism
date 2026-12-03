@@ -39,10 +39,11 @@ set -x DATABASE_URL postgres://postgres@127.0.0.1:55432/prism
 sqlx migrate run --no-dotenv
 cargo sqlx prepare --check -- --all-targets
 
-# Backend: 559 tests, 0 failed, 0 ignored
+# Backend: the whole suite; the counts are whatever this prints today
 cargo test
 
-# Static access gate: prints "handlers inspected: 21, cleared: 21, files checked: 4"
+# Static access gate: prints how many handlers, cleared how many, across how many files
+# (those numbers move with the routes; read the line rather than a number quoted here)
 bash scripts/check_access_gate.sh
 
 # Pricing seam, the resolved-symbol rule and engine portability: all three print what they

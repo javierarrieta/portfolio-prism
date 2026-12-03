@@ -13,7 +13,8 @@
 #
 # Three ways to fail, and the second and third exist because the first alone can pass
 # vacuously:
-#   1. a price, rate or split-sync call receives `asset.symbol` directly;
+#   1. a price, rate or split-sync call receives `asset.symbol` directly, or receives a local
+#      that holds it;
 #   2. the scan inspected nothing — a pattern that matches no file, or a name in the list that
 #      matches no call site, is a broken gate rather than a clean tree;
 #   3. fewer than two call sites resolve through `provider_symbols_for(`, because rule 1 would
@@ -24,17 +25,35 @@
 # has written a test for yet. This reads the arguments where the choice is made.
 #
 # Known limits, stated rather than hidden:
-#   * The label is matched by the spelling `asset.symbol`. An alias (`let a = asset;` then
-#     `a.symbol`) reaches the call unseen. The call sites today carry the resolution in a
-#     local named `fetch_as` / `price_symbol` / `split_symbol`, which is the shape this gate
-#     protects; a new alias is where a reviewer has to look.
-#   * Parentheses are counted, not lexed. A `(` or `)` inside a string literal or a comment
-#     inside an argument list can close the scan early or make the list unreadable. An
-#     unreadable argument list FAILS the gate rather than being skipped, the same way the
-#     access gate fails closed on shape instead of meaning.
-#   * An argument list that does not close within 40 lines is unreadable, and fails.
+#   * The label reaches a call by two spellings, and both are matched: `asset.symbol` in the
+#     argument list, and a local whose right-hand side *is* the label — `let s = &asset.symbol;`,
+#     `let upper = asset.symbol.to_uppercase();` — with no `provider_symbols` in that right-hand
+#     side. The second rule exists because hoisting is the natural refactor and the correct code
+#     already has that shape (`stats_engine.rs`: `let fetch_as = provider_symbols.get(&asset.id)
+#     …unwrap_or(&asset.symbol)`), so the only textual difference between correct and broken is
+#     whether the resolver is on the right-hand side. A longer expression that merely mentions
+#     the label (`let summary = TaxLotEngine::calculate_lots(&asset.symbol, …)`) is not
+#     collected: it is a display value or a replay, not a symbol a price call could be handed
+#     by mistake. Limits of the rule: names are per file and not per scope, so a local of the
+#     same name declared earlier in another function is reported too (fail-closed); a local
+#     that starts as the label and is reassigned to the resolved symbol later is reported as
+#     well — compute the resolved symbol in the `let` instead; and an alias of the asset itself
+#     (`let a = asset;` then `a.symbol`) is seen only as `asset.symbol` if it is spelled that way.
+#     A right-hand side spread across lines is read to its `;`, so a wrapped hoist is still seen.
+#   * Parentheses are counted, not lexed, so a `(` or `)` inside a string literal or a comment
+#     inside an argument list is not what the counter thinks it is. Both directions are
+#     possible and they are not symmetric: a stray `)` can end the argument list early and
+#     hide a label behind it (a false pass), while a comment inside a correct call that
+#     mentions `asset.symbol` is read as an argument (a false failure). An argument list that
+#     never balances FAILS the gate rather than being skipped, the same way the access gate
+#     fails closed on shape instead of meaning; the early-`close` direction is the one this
+#     script cannot catch without a lexer.
+#   * An argument list or a `let` statement that does not close within 40 lines is unreadable,
+#     and an unreadable argument list fails; an unreadable `let` is skipped rather than guessed
+#     at.
 #   * Comments are not stripped, so a commented-out call is flagged. Deliberate: a commented
-#     price call names the same decision and is one edit away from being live.
+#     price call names the same decision and is one edit away from being live. A commented-out
+#     `let` is skipped, because it would otherwise inject a name into the hoisted set.
 #   * A rename of a gated method fails rule 2 until the list below is updated. That is on
 #     purpose: a rename that this list did not follow would take the method's call sites out
 #     of the gate silently, and the one-line fix is here rather than in the code.
@@ -93,18 +112,26 @@ mapfile -t FILES < <(printf '%s\n' "$file_list" | grep .)
 call_sites=0
 violations=0
 hits=""
+hoisted_count=0
+hoisted_list=""
 declare -A sites_per_name=()
 
-while IFS=$'\t' read -r state where name; do
+while IFS=$'\t' read -r state where name local_name; do
   [ -n "${state:-}" ] || continue
   case "$state" in
-    OK|VIOLATION)
+    OK|VIOLATION|LEAKED)
       call_sites=$((call_sites + 1))
       sites_per_name["$name"]=$(( ${sites_per_name["$name"]:-0} + 1 ))
       if [ "$state" = "VIOLATION" ]; then
         violations=$((violations + 1))
         hits="${hits}${where}  ${name}( — handed the label"$'\n'
+      elif [ "$state" = "LEAKED" ]; then
+        violations=$((violations + 1))
+        hits="${hits}${where}  ${name}( — handed \`${local_name}\`, which holds the label"$'\n'
       fi ;;
+    HOISTED)
+      hoisted_count=$((hoisted_count + 1))
+      hoisted_list="${hoisted_list}  ${where}  ${name}"$'\n' ;;
     UNREADABLE)
       echo "  UNREADABLE $where  ${name}( — argument list did not close within 40 lines"
       fail=1 ;;
@@ -112,8 +139,55 @@ while IFS=$'\t' read -r state where name; do
 done < <(for f in "${FILES[@]}"; do
   awk -v calls="$CALLS" '
     BEGIN { n = split(calls, names, "|") }
+
+    # Is `tok` a whole identifier in `text`? `fetch_as` must not match `fetch_asset`.
+    function mentions_token(text, tok,   start, p, before, after) {
+      start = 1
+      while (start <= length(text)) {
+        p = index(substr(text, start), tok)
+        if (p == 0) return 0
+        p = start + p - 1
+        before = (p > 1) ? substr(text, p - 1, 1) : ""
+        after = substr(text, p + length(tok), 1)
+        if (before !~ /[A-Za-z0-9_]/ && after !~ /[A-Za-z0-9_]/) return 1
+        start = p + 1
+      }
+      return 0
+    }
+
     { L[NR] = $0 }
     END {
+      # Pass 1 — locals that hold the label, with no resolution on the right-hand side.
+      # `provider_symbols` in the RHS is the only textual difference between the legitimate
+      # fallback and a hoisted label, and hoisting is the shape the correct code already has.
+      for (i = 1; i <= NR; i++) {
+        if (L[i] ~ /^[ \t]*\/\//) continue
+        if (!match(L[i], /let[ \t]+(mut[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*=/)) continue
+        if (RSTART > 1 && substr(L[i], RSTART - 1, 1) ~ /[A-Za-z0-9_]/) continue
+        seg = substr(L[i], RSTART, RLENGTH)
+        sub(/[ \t]*=$/, "", seg)
+        nf = split(seg, parts, /[ \t]+/)
+        id = parts[nf]
+        rhs = substr(L[i], RSTART + RLENGTH)
+        k = i; done = (index(rhs, ";") > 0)
+        while (!done && k < NR && k < i + 20) {
+          k++; rhs = rhs " " L[k]; done = (index(rhs, ";") > 0)
+        }
+        # No `;` inside the window: the statement was not read, so no name is guessed at.
+        if (!done) continue
+        rhs = substr(rhs, 1, index(rhs, ";"))
+        # The local has to *be* the label — `let s = &asset.symbol;`, `let upper =
+        # asset.symbol.to_uppercase();`. A longer expression that merely mentions the label
+        # (`let summary = TaxLotEngine::calculate_lots(&asset.symbol, …)`) is a display or a
+        # replay, not a symbol a price call could be handed by mistake, and collecting it
+        # would flood the set with every statement that shows the label.
+        if (rhs ~ /^[ \t&*]*asset[.]symbol/ && rhs !~ /provider_symbols/) {
+          hoisted[id] = i
+          printf "HOISTED\t%s:%d\t%s\n", FILENAME, i, id
+        }
+      }
+
+      # Pass 2 — the calls.
       li = 1; col = 1
       while (li <= NR) {
         line = L[li]
@@ -158,10 +232,22 @@ done < <(for f in "${FILES[@]}"; do
           li = li + 1; col = 1
           continue
         }
+        leak = ""
         if (argtext ~ /asset[.]symbol/) {
-          printf "VIOLATION\t%s:%d\t%s\n", FILENAME, li, name
+          leak = "direct"
         } else {
-          printf "OK\t%s:%d\t%s\n", FILENAME, li, name
+          # A local declared *before* this call that holds the label and never touched the
+          # resolver. Declared later, it belongs to another scope and is not this argument.
+          for (id in hoisted) {
+            if (hoisted[id] < li && mentions_token(argtext, id)) { leak = id; break }
+          }
+        }
+        if (leak == "direct") {
+          printf "VIOLATION\t%s:%d\t%s\t\n", FILENAME, li, name
+        } else if (leak != "") {
+          printf "LEAKED\t%s:%d\t%s\t%s\n", FILENAME, li, name, leak
+        } else {
+          printf "OK\t%s:%d\t%s\t\n", FILENAME, li, name
         }
         # Resume after the matching `)`, which may be on a later line.
         li = j; col = c + 1
@@ -171,13 +257,20 @@ done < <(for f in "${FILES[@]}"; do
 done)
 
 echo "call sites inspected: $call_sites"
+echo "locals holding the label with no resolution on the right-hand side: $hoisted_count"
+if [ "$hoisted_count" -gt 0 ]; then
+  printf '%s' "$hoisted_list"
+fi
 if [ "$call_sites" -eq 0 ]; then
   echo "GATE FAILED: inspected nothing — no call site in src/ matched, so rule 1 held vacuously"
   exit 1
 fi
 
 # One name in the list that matches no call site is that name ungated, and the file-level
-# floor above cannot see it: the other names keep the count up.
+# floor above cannot see it: the other names keep the count up. The counts include
+# `#[cfg(test)]` call sites inside `src/` — `get_price` is two production sites and two in
+# `currency_service.rs`'s own tests — so this floor says the name still names something, not
+# that a production path still calls it.
 IFS='|' read -ra CALL_LIST <<< "$CALLS"
 unseen=""
 for call in "${CALL_LIST[@]}"; do
