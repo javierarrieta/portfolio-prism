@@ -13,8 +13,8 @@
 #
 # Three ways to fail, and the second and third exist because the first alone can pass
 # vacuously:
-#   1. a price, rate or split-sync call receives `asset.symbol` directly, or receives a local
-#      that holds it;
+#   1. a price or split-sync call receives `asset.symbol` directly, or receives a local that
+#      holds it;
 #   2. the scan inspected nothing — a pattern that matches no file, or a name in the list that
 #      matches no call site, is a broken gate rather than a clean tree;
 #   3. fewer than two call sites resolve through `provider_symbols_for(`, because rule 1 would
@@ -68,9 +68,11 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-# The calls that fetch market data: the `CurrencyService` methods the price, rate and
-# split-sync paths use, plus the local helper that buffers two of them for the dated report,
-# so a label wrapped inside that helper is caught at the helper's own call site.
+# The calls that fetch market data: the `CurrencyService` methods the price and split-sync
+# paths use, plus the local helper that buffers two of them for the dated report, so a label
+# wrapped inside that helper is caught at the helper's own call site. `get_rate` is deliberately
+# absent: it takes a currency pair, FX is out of scope for this slice (spec §5.4) because a pair
+# of currency codes has no ISIN and so no resolved spelling to be handed.
 CALLS='get_price|get_historical_prices|get_historical_prices_from_db|resolve_close|sync_splits_for_asset'
 
 # Where the resolver lives. Its own module defines it; the rule is about its consumers.

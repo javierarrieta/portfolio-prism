@@ -591,6 +591,8 @@ Expected: empty. 1b writes no identity and adds no migration; if either appears,
 
 1b changes what existing assets are **fetched by**. The first report after it may refetch price history under provider keys for every resolved asset — a full-book refetch against a per-IP limit the spec measures at 25/minute (§5.3). That is a deploy-event property, and it is the reason 1b ships separately from 1a with its own rollback: reverting restores label-keyed fetches, which still work because nothing was deleted.
 
+The failure half belongs in the same note. A resolved asset's first post-deploy report abandons its label-keyed `historical_prices` cache and refetches under the provider spelling, so if the provider is unavailable at that moment the report returns **503** (`ProviderUnavailable` → `CloseFailure::Provider` → `ReportError::provider`) even though a label-keyed close was cached and would have answered before 1b. **422** is the other case and must not be used to describe an outage: the provider answered and the resolved spelling has no close — a stale or delisted resolution → `NoData` → `missing.add_price()` → 422 `no_data`. §10 states both.
+
 ---
 
 ## Self-Review

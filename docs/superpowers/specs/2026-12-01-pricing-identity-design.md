@@ -614,6 +614,17 @@ refetch against a per-IP limit §5.3 measures at 25/minute. That is a deploy-eve
 a cache detail, and it is why 1b ships separately with its own rollback: reverting 1b restores
 label-keyed reads, which still work because nothing was deleted.
 
+**That refetch has a failure half, and it is the one way 1b can fail a report that used to
+succeed.** A resolved asset's first post-deploy report abandons its label-keyed
+`historical_prices` rows and refetches under the provider spelling; if the provider is
+unavailable at that moment the report returns **503** (`ProviderUnavailable` →
+`CloseFailure::Provider` → `ReportError::provider`) even though a label-keyed close was cached
+and would have answered before 1b. A **422** is the other case and is not the same event: the
+provider answered and the resolved spelling has no close at or before the date — a stale or
+delisted resolution — which is a `NoData` miss and becomes `missing.add_price()`, 422
+`no_data`. The 503 is retryable and a retry reads the warm cache; the 422 is not, because the
+resolution has to be replaced and neither slice provides a way to do that (§12).
+
 Rollout by drop-and-reimport stays available and is now optional. Who runs the migration is O11.
 `pg_dump` before applying regardless. If `OPENFIGI_API_KEY` is wanted, it is a Secret in
 `k8s-titan`, not a code change.
