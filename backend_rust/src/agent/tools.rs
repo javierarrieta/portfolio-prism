@@ -772,10 +772,16 @@ impl AgentServer {
         if !lookup::is_valid_isin(&args.isin) {
             return Ok(refused("bad_isin", "an ISIN is 12 characters: 2 letters, then 10 alphanumerics"));
         }
-        match lookup::resolve_isin(&args.isin.to_uppercase(), self.identity.as_ref()).await {
-            Some(r) => Ok(ok(json!({
-                "symbol": r.symbol, "name": r.name, "asset_type": r.asset_type,
-            }))),
+        // Two arms, three cases: `into_body` is where the body is built, so `Resolved` and
+        // `Ambiguous` both arrive as a body (a single listing, or the list to choose from)
+        // and only `NotFound` is a refusal. An ISIN with several listings is a successful
+        // lookup that reports the choice, not a `not_found`; the same function answers the
+        // route, so a `200` there and a refusal here cannot happen.
+        match lookup::resolve_isin(&args.isin.to_uppercase(), self.identity.as_ref())
+            .await
+            .into_body()
+        {
+            Some(body) => Ok(ok(json!(body))),
             None => Ok(refused("not_found", "no record for that ISIN at either provider")),
         }
     }

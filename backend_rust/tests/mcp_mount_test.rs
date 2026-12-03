@@ -13,7 +13,7 @@
 
 use backend_rust::agent::staging;
 use backend_rust::auth::pat;
-use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
+use backend_rust::services::identity::{Candidate, FakeResolver, ResolveOutcome};
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::asynchronous::Client;
 use serde_json::{json, Value};
@@ -699,6 +699,61 @@ async fn lookup_asset_refuses_a_malformed_isin_without_reaching_the_network() {
         let (_, resp) = rpc(&client, call(2, "lookup_asset", json!({"isin": bad})), Some(&secret)).await;
         assert_eq!(payload(&resp)["error"], json!("bad_isin"), "{bad:?} should be refused");
     }
+}
+
+#[tokio::test]
+async fn lookup_asset_answers_an_ambiguous_isin_with_its_candidates() {
+    // O8 on the agent's surface. The route answers `200` with the candidates; the tool has to
+    // answer the same thing as a *successful* call. `refused("not_found")` here would tell an
+    // agent the ISIN does not exist, and an agent that cannot see the choice will pick a
+    // symbol by itself — which is the guess `lookup_asset` exists to avoid.
+    let (pool, user) = db_with_user("mcp_lookup_ambiguous").await;
+    let client = Client::tracked(build_rocket_with_identity(
+        pool.clone(),
+        user,
+        FakeResolver::new(vec![(
+            vec!["IE00BK5BQT80"],
+            ResolveOutcome::Ambiguous(vec![
+                Candidate {
+                    provider_symbol: "VWCE.DE".into(),
+                    exch_code: "GY".into(),
+                    name: "Vanguard FTSE All-World".into(),
+                },
+                Candidate {
+                    provider_symbol: "VWCE.F".into(),
+                    exch_code: "GF".into(),
+                    name: "Vanguard FTSE All-World".into(),
+                },
+            ]),
+        )]),
+    ))
+    .await
+    .expect("valid rocket");
+    let secret = token(&pool, user, &["read"]).await;
+    rpc(&client, initialize(1), Some(&secret)).await;
+
+    let (_, resp) = rpc(
+        &client,
+        call(2, "lookup_asset", json!({"isin": "IE00BK5BQT80"})),
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(
+        resp["result"]["isError"],
+        json!(false),
+        "several listings is an answer, not a refused call: {resp}"
+    );
+    let body = payload(&resp);
+    assert_eq!(body["symbol"], json!(null), "nothing may be picked for the caller");
+    assert_eq!(body["name"], json!(null));
+    assert_eq!(body["asset_type"], json!(null));
+    let listed: Vec<&str> = body["candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no candidates in {body}"))
+        .iter()
+        .map(|c| c["provider_symbol"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec!["VWCE.DE", "VWCE.F"], "every listing, in the resolver's order");
 }
 
 // --- the transport itself -----------------------------------------------------------

@@ -36,7 +36,27 @@ function detectCurrencyFromSymbol(symbol: string): string {
   return 'USD';
 }
 
-async function lookupIsin(isin: string): Promise<{ symbol: string; name: string; asset_type: string } | null> {
+interface LookupCandidate {
+  provider_symbol: string;
+  exch_code: string;
+  name: string;
+}
+
+/**
+ * `GET /api/assets/lookup` answers two different things, and the difference is the point:
+ * exactly one listing (the three fields are set, `candidates` is empty) or several
+ * (`symbol`, `name` and `asset_type` are null and `candidates` lists them). The route used to
+ * answer a guessed symbol for a multi-listing ISIN; it now says how many there are and leaves
+ * the choice to the caller.
+ */
+interface LookupResult {
+  symbol: string | null;
+  name: string | null;
+  asset_type: string | null;
+  candidates: LookupCandidate[];
+}
+
+async function lookupIsin(isin: string): Promise<LookupResult | null> {
   try {
     const res = await apiFetch(`/api/assets/lookup?isin=${isin.toUpperCase()}`);
     if (!res.ok) return null;
@@ -151,15 +171,30 @@ export default function PortfolioDetail({
     setIsLookingUp(true);
     setLookupError(null);
     const result = await lookupIsin(upper);
-    if (result) {
+    const symbol = result?.symbol ?? null;
+    // Tolerating an absent list costs one `??`: a frontend that shipped ahead of the backend
+    // would otherwise throw on the very ISIN this change exists to answer.
+    const candidates = result?.candidates ?? [];
+    if (result && symbol) {
+      const name = result.name ?? '';
+      const assetType = (result.asset_type ?? 'STOCK') as AssetType;
       setAssetForm(prev => ({
         ...prev,
-        symbol: result.symbol,
-        name: result.name,
-        asset_type: result.asset_type as AssetType,
+        symbol,
+        name,
+        asset_type: assetType,
         currency: portfolio.currency,
         isin: upper,
       }));
+    } else if (candidates.length > 0) {
+      // Several listings, and the API named them instead of picking one. Pre-filling any of
+      // them would be a guess made here rather than by the API, so the form stays empty and
+      // the message says why. The picker that lets one be chosen is slice 2; until it ships,
+      // the symbol has to be typed in.
+      const shown = candidates.slice(0, 3).map(c => c.provider_symbol).join(', ');
+      setLookupError(
+        `This ISIN is listed ${candidates.length} times (${shown}${candidates.length > 3 ? ', …' : ''}) — a listing must be chosen. The listing picker is not built yet, so enter the symbol directly.`
+      );
     } else {
       setLookupError('ISIN not found. You can enter a symbol directly.');
     }

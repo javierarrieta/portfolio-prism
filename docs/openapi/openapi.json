@@ -101,7 +101,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Asset metadata resolved from ISIN",
+            "description": "Asset metadata resolved from the ISIN. When the ISIN maps to several listings, `symbol`, `name` and `asset_type` are null and `candidates` lists them for the caller to choose from",
             "content": {
               "application/json": {
                 "schema": {
@@ -117,7 +117,7 @@
             "description": "Not authenticated"
           },
           "404": {
-            "description": "ISIN not found"
+            "description": "ISIN not found at either provider"
           }
         }
       }
@@ -1478,19 +1478,28 @@
       "AssetLookupResult": {
         "type": "object",
         "required": [
-          "symbol",
-          "name",
-          "asset_type"
+          "candidates"
         ],
         "properties": {
           "asset_type": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LookupCandidate"
+            },
+            "description": "Empty when there is exactly one listing."
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "symbol": {
-            "type": "string"
+            "type": "string",
+            "description": "Null when the ISIN maps to more than one listing: the caller picks from `candidates`.",
+            "nullable": true
           }
         }
       },
@@ -1770,6 +1779,26 @@
           },
           "retryable": {
             "type": "boolean"
+          }
+        }
+      },
+      "LookupCandidate": {
+        "type": "object",
+        "description": "One listing an ISIN maps to, in the provider's own spelling.\n\nThis is what the resolver found, carried to the caller rather than reduced to one row.\n`provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's\nexchange code, so a caller that shows the list shows two listings apart even when their\nnames are identical — which for a fund quoted in six venues they are.",
+        "required": [
+          "provider_symbol",
+          "exch_code",
+          "name"
+        ],
+        "properties": {
+          "exch_code": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_symbol": {
+            "type": "string"
           }
         }
       },

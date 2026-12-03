@@ -1,15 +1,72 @@
 use rocket::{State, serde::json::Json, http::Status};
 use std::sync::Arc;
 use crate::auth::guard::AuthedUser;
-use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery};
-use serde::Serialize;
+use crate::services::identity::{Candidate, IdentityResolver, ResolveOutcome, ResolveQuery};
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-#[derive(Serialize, ToSchema)]
-pub struct AssetLookupResult {
-    pub symbol: String,
+/// One listing an ISIN maps to, in the provider's own spelling.
+///
+/// This is what the resolver found, carried to the caller rather than reduced to one row.
+/// `provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's
+/// exchange code, so a caller that shows the list shows two listings apart even when their
+/// names are identical — which for a fund quoted in six venues they are.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq, Eq)]
+pub struct LookupCandidate {
+    pub provider_symbol: String,
+    pub exch_code: String,
     pub name: String,
-    pub asset_type: String,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq, Eq)]
+pub struct AssetLookupResult {
+    /// Null when the ISIN maps to more than one listing: the caller picks from `candidates`.
+    pub symbol: Option<String>,
+    pub name: Option<String>,
+    pub asset_type: Option<String>,
+    /// Empty when there is exactly one listing.
+    pub candidates: Vec<LookupCandidate>,
+}
+
+/// What a lookup answers, before it is a status code.
+///
+/// It used to be `Option<AssetLookupResult>`, and that type could not say the one thing this
+/// route most needs to say: an ISIN with 179 listings was indistinguishable from an ISIN the
+/// providers had never heard of, so the route fell through to Yahoo's first search result and
+/// answered as though it had resolved something. `Ambiguous` is an answer; `NotFound` is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IsinLookup {
+    /// Exactly one listing. `candidates` is empty.
+    Resolved(AssetLookupResult),
+    /// Several listings, and which one is right is the caller's decision. Nothing is picked
+    /// here — that is the whole point of the variant.
+    Ambiguous(Vec<LookupCandidate>),
+    /// Neither provider knows the ISIN.
+    NotFound,
+}
+
+impl IsinLookup {
+    /// The `200` body, or `None` where the answer is a `404`.
+    ///
+    /// One function for both surfaces — `GET /api/assets/lookup` and the agent's
+    /// `lookup_asset` tool — because the *body* is what a caller reads and two copies of it
+    /// are two places the two surfaces can drift apart. The route sends this as JSON; the
+    /// tool sends `json!(this)`.
+    pub fn into_body(self) -> Option<AssetLookupResult> {
+        match self {
+            IsinLookup::Resolved(result) => Some(result),
+            // The three nulls are the message: there is no answer to a question that has not
+            // been decided yet, and a caller that pre-filled a symbol here would be showing
+            // an instrument nobody chose.
+            IsinLookup::Ambiguous(candidates) => Some(AssetLookupResult {
+                symbol: None,
+                name: None,
+                asset_type: None,
+                candidates,
+            }),
+            IsinLookup::NotFound => None,
+        }
+    }
 }
 
 #[utoipa::path(
@@ -19,9 +76,9 @@ pub struct AssetLookupResult {
         ("isin" = String, Query, description = "ISIN to look up (12 alphanumeric characters)")
     ),
     responses(
-        (status = 200, description = "Asset metadata resolved from ISIN", body = AssetLookupResult),
+        (status = 200, description = "Asset metadata resolved from the ISIN. When the ISIN maps to several listings, `symbol`, `name` and `asset_type` are null and `candidates` lists them for the caller to choose from", body = AssetLookupResult),
         (status = 400, description = "Invalid ISIN format"),
-        (status = 404, description = "ISIN not found")
+        (status = 404, description = "ISIN not found at either provider")
     )
 )]
 #[get("/assets/lookup?<isin>")]
@@ -37,7 +94,12 @@ pub async fn lookup_isin(
         return Err(Status::BadRequest);
     }
 
-    match resolve_isin(&isin.to_uppercase(), resolver.inner().as_ref()).await {
+    // `Ambiguous` is a `200`: the request was answered, and the answer is the list. Only
+    // `NotFound` is a `404`, which is what `into_body` reports by answering `None`.
+    match resolve_isin(&isin.to_uppercase(), resolver.inner().as_ref())
+        .await
+        .into_body()
+    {
         Some(result) => Ok(Json(result)),
         None => Err(Status::NotFound),
     }
@@ -57,10 +119,7 @@ pub async fn lookup_isin(
 /// the no-guess rule, so a route answer and an import answer cannot be produced by two
 /// differently-drifting parsers. Yahoo is still called directly: the resolver is OpenFIGI
 /// only, and dropping the second provider is a behaviour change this slice does not make.
-pub async fn resolve_isin(
-    isin_upper: &str,
-    resolver: &dyn IdentityResolver,
-) -> Option<AssetLookupResult> {
+pub async fn resolve_isin(isin_upper: &str, resolver: &dyn IdentityResolver) -> IsinLookup {
     let outcome = resolver
         .resolve_many(&[ResolveQuery {
             isin: isin_upper,
@@ -70,61 +129,82 @@ pub async fn resolve_isin(
         .into_iter()
         .next();
 
-    if let Some(result) = result_from_outcome(isin_upper, outcome) {
-        return Some(result);
+    if let Some(answer) = answer_from_outcome(isin_upper, outcome) {
+        return answer;
     }
 
-    // Every non-`Resolved` outcome — `Ambiguous`, `NoUniversalId`, `UnknownSymbol`,
-    // `ProviderDown`, `RateLimited` — falls through to Yahoo, which is what this function
-    // did when OpenFIGI was called from here. The resolver is OpenFIGI only, so there is
-    // nothing to hand a 429's `Retry-After` to.
+    // Nothing the resolver could report: `NoUniversalId`, `UnknownSymbol`, `ProviderDown`,
+    // `RateLimited`, or an empty batch. Every one of those falls through to Yahoo, which is
+    // what this function did when OpenFIGI was called from here. The resolver is OpenFIGI
+    // only, so there is nothing to hand a 429's `Retry-After` to.
+    //
+    // `Ambiguous` is deliberately **not** in that list. Yahoo's answer to "which of these 179
+    // listings did you mean" is its first search result, which is a guess this route cannot
+    // label as one. Several listings are reported as several instead.
     if let Some(result) = yahoo_lookup(isin_upper).await {
-        return Some(result);
+        return IsinLookup::Resolved(result);
     }
 
     eprintln!(
         "WARN: ISIN lookup failed for {} (both OpenFIGI and Yahoo)",
         isin_upper
     );
-    None
+    IsinLookup::NotFound
 }
 
-/// One resolver outcome in the route's shape, or `None` where the route has no shape for it.
+/// One resolver outcome in the route's shape, or `None` where the resolver has nothing to
+/// report and the second provider should be asked.
 ///
 /// Pure, and separate from the chain above for the reason `status_outcomes` is pure in the
 /// resolver: the outcome mapping is where O8 is decided, and a test that had to go through
 /// `resolve_isin` to reach it would also reach Yahoo — a unit test must not touch a live
 /// provider to find out what a 404 means.
-fn result_from_outcome(
-    isin_upper: &str,
-    outcome: Option<ResolveOutcome>,
-) -> Option<AssetLookupResult> {
+fn answer_from_outcome(isin_upper: &str, outcome: Option<ResolveOutcome>) -> Option<IsinLookup> {
     match outcome? {
         ResolveOutcome::Resolved {
             provider_symbol,
             ticker,
             name,
             security_type,
-        } => Some(AssetLookupResult {
+        } => Some(IsinLookup::Resolved(AssetLookupResult {
             // The label, not the provider spelling. `symbol` is what pre-fills the
             // create-asset form and becomes `assets.symbol`, which D1 calls the human
             // label; the venue-suffixed spelling belongs to
             // `asset_pricing_identity.provider_symbol`, which the write path derives from
             // the same outcome. Answering `VWCE.DE` here would store a provider spelling as
             // a user's label, and the old route answered `VWCE`.
-            symbol: ticker.unwrap_or(provider_symbol),
+            symbol: Some(ticker.unwrap_or(provider_symbol)),
             // The resolver carries the provider's name, so the route keeps answering with
             // it. The ISIN is the fallback only for a record the provider left nameless —
             // never the normal answer, which would print `IE00BK5BQT80` in place of
             // "Vanguard FTSE All-World".
-            name: name.unwrap_or_else(|| isin_upper.to_string()),
-            asset_type: asset_type_from_security_type(security_type.as_deref()).to_string(),
-        }),
-        // O8 is open: `Ambiguous` and `NoUniversalId` have no field in `AssetLookupResult`
-        // to carry a list of listings or a reason, so they keep today's 404 (`None` here,
-        // Yahoo below, then `NotFound`). The question O8 leaves open is what the *body*
-        // says for a choice; it is not which client asks, and that client is now shared.
-        _ => None,
+            name: Some(name.unwrap_or_else(|| isin_upper.to_string())),
+            asset_type: Some(
+                asset_type_from_security_type(security_type.as_deref()).to_string()
+            ),
+            candidates: Vec::new(),
+        })),
+        // Several listings: report them, pick nothing. The caller chooses, and until it has
+        // chosen there is no symbol to answer with.
+        ResolveOutcome::Ambiguous(candidates) => Some(IsinLookup::Ambiguous(
+            candidates.into_iter().map(candidate_out).collect(),
+        )),
+        // No record for the ISIN, a record with no ISIN, a provider that could not answer,
+        // and a 429 all mean "nothing to report from this provider". The Yahoo fallback is
+        // the next provider to ask (§2), unchanged.
+        ResolveOutcome::NoUniversalId
+        | ResolveOutcome::UnknownSymbol
+        | ResolveOutcome::ProviderDown
+        | ResolveOutcome::RateLimited { .. } => None,
+    }
+}
+
+/// The resolver's candidate in the route's shape, field for field.
+fn candidate_out(candidate: Candidate) -> LookupCandidate {
+    LookupCandidate {
+        provider_symbol: candidate.provider_symbol,
+        exch_code: candidate.exch_code,
+        name: candidate.name,
     }
 }
 
@@ -193,9 +273,13 @@ async fn yahoo_lookup(isin: &str) -> Option<AssetLookupResult> {
     };
 
     Some(AssetLookupResult {
-        symbol: symbol.to_string(),
-        name: name.to_string(),
-        asset_type: asset_type.to_string(),
+        symbol: Some(symbol.to_string()),
+        name: Some(name.to_string()),
+        asset_type: Some(asset_type.to_string()),
+        // Yahoo handed back one quote for the ISIN. Whether that quote is the listing the
+        // user wanted is not something this answer can claim, which is why it only exists on
+        // the path where OpenFIGI had nothing to say at all.
+        candidates: Vec::new(),
     })
 }
 
@@ -284,9 +368,11 @@ mod tests {
     use crate::services::identity::Candidate;
 
     /// What the resolver answers for one ISIN, without the Yahoo fallback that a full
-    /// `resolve_isin` call would invoke. The tests below use this wherever the outcome is
-    /// not `Resolved`, because the fallback is a live HTTP call to `query1.finance.yahoo.com`
-    /// and a unit test must not reach a provider to learn what a 404 means.
+    /// `resolve_isin` call would invoke. The tests that assert on the resolver's fields rather
+    /// than on the route's answer use this, because the fallback is a live HTTP call to
+    /// `query1.finance.yahoo.com`, and a unit test must not reach a provider to learn what a
+    /// 404 means. `answer_from_outcome` is the other seam: it takes this and produces the
+    /// route's shape with no network at all, which is where the outcome mapping is tested.
     #[cfg(debug_assertions)]
     async fn resolver_outcome(r: &FakeResolver, isin: &'static str) -> Option<ResolveOutcome> {
         r.resolve_many(&[ResolveQuery { isin, mic: None }])
@@ -296,36 +382,129 @@ mod tests {
     }
 
     #[cfg(debug_assertions)]
-    #[tokio::test]
-    async fn the_route_and_the_resolver_agree_on_an_ambiguous_isin() {
-        // O8 is unanswered, so the route keeps today's 404 — but it must reach that answer
-        // through the resolver, not through its own client with its own pick rule.
-        let r = FakeResolver::new(vec![(
+    fn ambiguous_vwce() -> FakeResolver {
+        FakeResolver::new(vec![(
             vec!["IE00BK5BQT80"],
-            ResolveOutcome::Ambiguous(vec![Candidate { provider_symbol: "VWCE.DE".into(), exch_code: "GY".into(), name: "Vanguard".into() }]),
-        )]);
-        let outcome = resolver_outcome(&r, "IE00BK5BQT80").await;
-        assert!(result_from_outcome("IE00BK5BQT80", outcome).is_none());
+            ResolveOutcome::Ambiguous(vec![
+                Candidate {
+                    provider_symbol: "VWCE.DE".into(),
+                    exch_code: "GY".into(),
+                    name: "Vanguard FTSE All-World".into(),
+                },
+                Candidate {
+                    provider_symbol: "VWCE.F".into(),
+                    exch_code: "GF".into(),
+                    name: "Vanguard FTSE All-World".into(),
+                },
+            ]),
+        )])
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn an_ambiguous_isin_answers_its_candidates_instead_of_a_guessed_symbol() {
+        // O8. Before this, every non-`Resolved` outcome fell through to Yahoo, so an ISIN
+        // with several listings answered with Yahoo's first search result — a guess, and one
+        // the caller could not see was a guess. A fall-through here would answer `Resolved`
+        // (after a live HTTP call), which is what this asserts against.
+        let answer = resolve_isin("IE00BK5BQT80", &ambiguous_vwce()).await;
+        let IsinLookup::Ambiguous(candidates) = answer else {
+            panic!("several listings must be answered as several, got {answer:?}");
+        };
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].provider_symbol, "VWCE.DE");
+        assert_eq!(candidates[0].exch_code, "GY");
+        assert_eq!(candidates[0].name, "Vanguard FTSE All-World");
+        assert_eq!(candidates[1].provider_symbol, "VWCE.F", "every listing, not the first");
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn an_ambiguous_isins_route_body_has_no_symbol_and_all_the_candidates() {
+        // The wire shape, which is the half a caller acts on: three nulls and a list. A route
+        // that answered a symbol here would be guessing, and a caller that could not tell an
+        // ambiguous answer from a single one would pre-fill the wrong instrument.
+        let body = resolve_isin("IE00BK5BQT80", &ambiguous_vwce())
+            .await
+            .into_body()
+            .expect("several listings is a 200, not a 404");
+        assert!(body.symbol.is_none(), "nothing may be picked for the caller");
+        assert!(body.name.is_none());
+        assert!(body.asset_type.is_none());
+        assert_eq!(
+            serde_json::to_value(&body).expect("the body serialises"),
+            serde_json::json!({
+                "symbol": null,
+                "name": null,
+                "asset_type": null,
+                "candidates": [
+                    {
+                        "provider_symbol": "VWCE.DE",
+                        "exch_code": "GY",
+                        "name": "Vanguard FTSE All-World",
+                    },
+                    {
+                        "provider_symbol": "VWCE.F",
+                        "exch_code": "GF",
+                        "name": "Vanguard FTSE All-World",
+                    },
+                ],
+            })
+        );
     }
 
     #[test]
-    fn every_outcome_that_is_not_one_listing_is_not_a_route_result() {
-        // §7's taxonomy, whole: the two the route has no shape for (`Ambiguous`,
-        // `NoUniversalId`) and the three that mean nothing was resolved. All five keep the
-        // 404 that O8 leaves in place, and all five still fall through to Yahoo.
+    fn three_outcomes_answer_three_statuses() {
+        // The status decision, in one place: 200 for a single listing, 200 for several (the
+        // request was answered), and 404 only when neither provider knows the ISIN.
+        let resolved = IsinLookup::Resolved(AssetLookupResult {
+            symbol: Some("VWCE".into()),
+            name: Some("Vanguard FTSE All-World".into()),
+            asset_type: Some("ETF".into()),
+            candidates: Vec::new(),
+        });
+        let body = resolved.into_body().expect("one listing is a 200");
+        assert_eq!(body.symbol.as_deref(), Some("VWCE"));
+        assert_eq!(body.asset_type.as_deref(), Some("ETF"));
+        assert!(body.candidates.is_empty(), "nothing to choose from when there is one listing");
+
+        let ambiguous = IsinLookup::Ambiguous(vec![LookupCandidate {
+            provider_symbol: "VWCE.DE".into(),
+            exch_code: "GY".into(),
+            name: "Vanguard FTSE All-World".into(),
+        }]);
+        assert!(ambiguous.into_body().is_some(), "several listings is still an answer");
+
+        assert!(IsinLookup::NotFound.into_body().is_none(), "404 is the only answer with no body");
+    }
+
+    #[test]
+    fn every_outcome_with_nothing_to_report_falls_through_to_the_second_provider() {
+        // §7's taxonomy, whole. `NoUniversalId` and the three failures have nothing for the
+        // route to say, so Yahoo is asked — §2's failover, unchanged. `Ambiguous` is the one
+        // that used to be in this list and is not any more.
         for outcome in [
-            ResolveOutcome::Ambiguous(Vec::new()),
             ResolveOutcome::NoUniversalId,
             ResolveOutcome::UnknownSymbol,
             ResolveOutcome::ProviderDown,
             ResolveOutcome::RateLimited { retry_after: None },
         ] {
             assert!(
-                result_from_outcome("IE00BK5BQT80", Some(outcome.clone())).is_none(),
-                "{outcome:?} is not a route result"
+                answer_from_outcome("IE00BK5BQT80", Some(outcome.clone())).is_none(),
+                "{outcome:?} leaves nothing to report"
             );
         }
-        assert!(result_from_outcome("IE00BK5BQT80", None).is_none(), "an empty batch is no answer either");
+        assert!(
+            answer_from_outcome("IE00BK5BQT80", None).is_none(),
+            "an empty batch is no answer either"
+        );
+        assert!(
+            matches!(
+                answer_from_outcome("IE00BK5BQT80", Some(ResolveOutcome::Ambiguous(Vec::new()))),
+                Some(IsinLookup::Ambiguous(_))
+            ),
+            "an ambiguous outcome is reported, not delegated"
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -340,10 +519,11 @@ mod tests {
                 security_type: Some("Common Stock".into()),
             },
         )]);
-        let out = resolve_isin("US0378331005", &r).await.expect("resolved");
-        assert_eq!(out.symbol, "AAPL");
-        assert_eq!(out.name, "Apple Inc", "the provider's name, not the ISIN");
-        assert_eq!(out.asset_type, "STOCK");
+        let out = resolve_isin("US0378331005", &r).await.into_body().expect("resolved");
+        assert_eq!(out.symbol.as_deref(), Some("AAPL"));
+        assert_eq!(out.name.as_deref(), Some("Apple Inc"), "the provider's name, not the ISIN");
+        assert_eq!(out.asset_type.as_deref(), Some("STOCK"));
+        assert!(out.candidates.is_empty(), "one listing has nothing to choose from");
     }
 
     #[cfg(debug_assertions)]
@@ -362,8 +542,8 @@ mod tests {
                 security_type: Some("ETF".into()),
             },
         )]);
-        let out = resolve_isin("IE00BK5BQT80", &r).await.expect("resolved");
-        assert_eq!(out.symbol, "VWCE", "the label, not the provider's spelling");
+        let out = resolve_isin("IE00BK5BQT80", &r).await.into_body().expect("resolved");
+        assert_eq!(out.symbol.as_deref(), Some("VWCE"), "the label, not the provider's spelling");
 
         // The other half of D1, from the same scripted outcome: the write path stores the
         // suffixed spelling in `asset_pricing_identity.provider_symbol`, and it reads the
@@ -391,8 +571,8 @@ mod tests {
                 security_type: None,
             },
         )]);
-        let out = resolve_isin("US0378331005", &r).await.expect("resolved");
-        assert_eq!(out.symbol, "VWCE.DE");
+        let out = resolve_isin("US0378331005", &r).await.into_body().expect("resolved");
+        assert_eq!(out.symbol.as_deref(), Some("VWCE.DE"));
     }
 
     #[cfg(debug_assertions)]
@@ -410,8 +590,8 @@ mod tests {
                 security_type: Some("ETF".into()),
             },
         )]);
-        let out = resolve_isin("IE00BK5BQT80", &r).await.expect("resolved");
-        assert_eq!(out.asset_type, "ETF");
+        let out = resolve_isin("IE00BK5BQT80", &r).await.into_body().expect("resolved");
+        assert_eq!(out.asset_type.as_deref(), Some("ETF"));
     }
 
     #[cfg(debug_assertions)]
@@ -426,9 +606,13 @@ mod tests {
                 security_type: None,
             },
         )]);
-        let out = resolve_isin("US0378331005", &r).await.expect("resolved");
-        assert_eq!(out.name, "US0378331005");
-        assert_eq!(out.asset_type, "STOCK", "no type is the default the route always used");
+        let out = resolve_isin("US0378331005", &r).await.into_body().expect("resolved");
+        assert_eq!(out.name.as_deref(), Some("US0378331005"));
+        assert_eq!(
+            out.asset_type.as_deref(),
+            Some("STOCK"),
+            "no type is the default the route always used"
+        );
     }
 
     /// Every arm of the mapping, pinned: these are the four `asset_type` values the app
