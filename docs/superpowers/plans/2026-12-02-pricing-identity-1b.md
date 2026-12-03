@@ -235,14 +235,21 @@ In `tests/tax_report_test.rs`, one test that would fail if the call sites kept t
 
 ```rust
 #[tokio::test]
-async fn a_resolved_asset_prices_from_its_provider_symbol_and_stores_under_its_label() {
+async fn a_resolved_asset_prices_from_its_provider_symbol_and_echoes_the_label() {
     // The whole point of 1b: the close comes from the provider's spelling of the instrument,
-    // while historical_prices stays keyed by the label so nothing else moves.
+    // while the label stays what the response names. Note what the key choice costs: the row
+    // this reads and the row it caches are BOTH keyed by the provider spelling, so a resolved
+    // asset stops reading the label-keyed closes cached before 1b (first report refetches),
+    // and one instrument accumulates two spellings until slice 3 re-keys on asset_id.
     let (pool, user) = db_with_user("resolved_prices_by_provider_symbol").await;
     let port_id = common::seed_portfolio(&pool, user, "Resolved", "EUR").await;
     let asset = common::seed_asset(&pool, port_id, "VWCE", "Vanguard").await;
     common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
     // The provider answers for the venue-spelled symbol only; the label has no price.
+    // Seed BOTH spellings at different prices: with only the provider row seeded, a
+    // wrong-key read is indistinguishable from an unpriceable asset (422 vs 1000). The
+    // assertion below then names which key was read, not merely that something was.
+    common::seed_price(&pool, "VWCE", day("2024-03-29"), "100.0").await;
     common::seed_price(&pool, "VWCE.DE", day("2024-03-29"), "120.0").await;
     sqlx::query("INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
                  VALUES ($1,'openfigi','VWCE.DE','isin+venue')")
@@ -317,7 +324,7 @@ and pass `price_symbol` where `&asset.symbol` is passed today, at `:985` (the `r
     let price_symbol = provider_symbols.get(&asset.id).map(String::as_str).unwrap_or(&asset.symbol);
 ```
 
-**`resolve_close` itself does not change.** It already takes a `&str` symbol and reads `historical_prices` by it — which stays keyed by the label in this slice, so the close it returns is the label's row. That is deliberate: the split is slice 3, and until then the *fetch* uses the provider symbol while the *cache* is still label-keyed. Note this in the code, because it looks like a bug and is not.
+**`resolve_close` itself does not change.** It already takes a `&str` symbol and reads `historical_prices` with `WHERE symbol = $1`, so it reads the row keyed by **whatever it was given** — the provider spelling — and on a miss `get_historical_prices` caches the fetched rows under that same string. Note the consequence in the code, because it is easy to get backwards: an asset resolved in 1a stops reading the label-keyed closes cached before 1b (its first report refetches), and one instrument accumulates two spellings until slice 3 re-keys the table on `asset_id`. Do not fix it here — a two-key read would be a third spelling to remove later.
 
 - [ ] **Step 4: Run both tests, then the whole route suite**
 
