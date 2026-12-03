@@ -485,6 +485,7 @@ async fn a_successful_resolution_writes_the_identity_row() {
         ResolveOutcome::Resolved {
             provider_symbol: "VWCE.DE".into(),
             name: None,
+            security_type: None,
         },
     )]);
     let client = Client::tracked(build_rocket_with_identity(pool.clone(), user, resolver))

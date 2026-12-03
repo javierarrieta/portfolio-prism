@@ -1,6 +1,8 @@
-use rocket::{serde::json::Json, http::Status};
+use rocket::{State, serde::json::Json, http::Status};
+use std::sync::Arc;
 use crate::auth::guard::AuthedUser;
-use serde::{Deserialize, Serialize};
+use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery};
+use serde::Serialize;
 use utoipa::ToSchema;
 
 #[derive(Serialize, ToSchema)]
@@ -8,26 +10,6 @@ pub struct AssetLookupResult {
     pub symbol: String,
     pub name: String,
     pub asset_type: String,
-}
-
-// --- OpenFIGI types ---
-
-#[derive(Deserialize)]
-struct OpenFigiResponse(Vec<OpenFigiJobResult>);
-
-#[derive(Deserialize)]
-struct OpenFigiJobResult {
-    data: Option<Vec<OpenFigiRecord>>,
-}
-
-#[derive(Deserialize)]
-struct OpenFigiRecord {
-    ticker: Option<String>,
-    name: Option<String>,
-    #[serde(rename = "exchCode")]
-    exch_code: Option<String>,
-    #[serde(rename = "securityType")]
-    security_type: Option<String>,
 }
 
 #[utoipa::path(
@@ -49,12 +31,13 @@ pub async fn lookup_isin(
     // grade. Rate limiting it is a separate issue, not this change.
     _user: AuthedUser,
     isin: String,
+    resolver: &State<Arc<dyn IdentityResolver>>,
 ) -> Result<Json<AssetLookupResult>, Status> {
     if !is_valid_isin(&isin) {
         return Err(Status::BadRequest);
     }
 
-    match resolve_isin(&isin.to_uppercase()).await {
+    match resolve_isin(&isin.to_uppercase(), resolver.inner().as_ref()).await {
         Some(result) => Ok(Json(result)),
         None => Err(Status::NotFound),
     }
@@ -67,77 +50,91 @@ pub async fn lookup_isin(
 /// disagree. A tool that quietly preferred a different provider would answer an agent
 /// differently from the UI, which is the kind of difference nobody notices until a
 /// normalized symbol fails to match an existing asset.
-pub async fn resolve_isin(isin_upper: &str) -> Option<AssetLookupResult> {
-    // 1. Try OpenFIGI first
-    if let Some(result) = openfigi_lookup(isin_upper).await {
+///
+/// As of 1a it also means one client per provider: this module used to run its own OpenFIGI
+/// POST (one job per request, any non-2xx → `None`, and an `exchCode == "LX"` pick among
+/// several listings). That client is gone. The resolver owns the batching, the 429 rule and
+/// the no-guess rule, so a route answer and an import answer cannot be produced by two
+/// differently-drifting parsers. Yahoo is still called directly: the resolver is OpenFIGI
+/// only, and dropping the second provider is a behaviour change this slice does not make.
+pub async fn resolve_isin(
+    isin_upper: &str,
+    resolver: &dyn IdentityResolver,
+) -> Option<AssetLookupResult> {
+    let outcome = resolver
+        .resolve_many(&[ResolveQuery {
+            isin: isin_upper,
+            mic: None,
+        }])
+        .await
+        .into_iter()
+        .next();
+
+    if let Some(result) = result_from_outcome(isin_upper, outcome) {
         return Some(result);
     }
 
-    // 2. Fallback to Yahoo Finance
+    // Every non-`Resolved` outcome — `Ambiguous`, `NoUniversalId`, `UnknownSymbol`,
+    // `ProviderDown`, `RateLimited` — falls through to Yahoo, which is what this function
+    // did when OpenFIGI was called from here. The resolver is OpenFIGI only, so there is
+    // nothing to hand a 429's `Retry-After` to.
     if let Some(result) = yahoo_lookup(isin_upper).await {
         return Some(result);
     }
 
-    eprintln!("WARN: ISIN lookup failed for {} (both OpenFIGI and Yahoo)", isin_upper);
+    eprintln!(
+        "WARN: ISIN lookup failed for {} (both OpenFIGI and Yahoo)",
+        isin_upper
+    );
     None
 }
 
-async fn openfigi_lookup(isin: &str) -> Option<AssetLookupResult> {
-    let client = reqwest::Client::new();
-    let body = serde_json::json!([{"idType": "ID_ISIN", "idValue": isin}]);
-
-    let response = client
-        .post("https://api.openfigi.com/v3/mapping")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| {
-            eprintln!("WARN: OpenFIGI network error for {}: {}", isin, e);
-            e
-        })
-        .ok()?;
-
-    let status = response.status();
-    if !status.is_success() {
-        eprintln!("WARN: OpenFIGI returned {} for {}", status, isin);
-        return None;
+/// One resolver outcome in the route's shape, or `None` where the route has no shape for it.
+///
+/// Pure, and separate from the chain above for the reason `status_outcomes` is pure in the
+/// resolver: the outcome mapping is where O8 is decided, and a test that had to go through
+/// `resolve_isin` to reach it would also reach Yahoo — a unit test must not touch a live
+/// provider to find out what a 404 means.
+fn result_from_outcome(
+    isin_upper: &str,
+    outcome: Option<ResolveOutcome>,
+) -> Option<AssetLookupResult> {
+    match outcome? {
+        ResolveOutcome::Resolved {
+            provider_symbol,
+            name,
+            security_type,
+        } => Some(AssetLookupResult {
+            symbol: provider_symbol,
+            // The resolver carries the provider's name, so the route keeps answering with
+            // it. The ISIN is the fallback only for a record the provider left nameless —
+            // never the normal answer, which would print `IE00BK5BQT80` in place of
+            // "Vanguard FTSE All-World".
+            name: name.unwrap_or_else(|| isin_upper.to_string()),
+            asset_type: asset_type_from_security_type(security_type.as_deref()).to_string(),
+        }),
+        // O8 is open: `Ambiguous` and `NoUniversalId` have no field in `AssetLookupResult`
+        // to carry a list of listings or a reason, so they keep today's 404 (`None` here,
+        // Yahoo below, then `NotFound`). The question O8 leaves open is what the *body*
+        // says for a choice; it is not which client asks, and that client is now shared.
+        _ => None,
     }
+}
 
-    let parsed: OpenFigiResponse = response.json().await.map_err(|e| {
-        eprintln!("WARN: OpenFIGI parse error for {}: {}", isin, e);
-        e
-    })
-    .ok()?;
-
-    let first_job = parsed.0.first()?;
-    let records = first_job.data.as_ref()?;
-
-    // Prefer the Luxembourg exchange for LU ISINs, otherwise take the first result
-    let record = records
-        .iter()
-        .find(|r| r.exch_code.as_deref() == Some("LX"))
-        .or_else(|| records.first())?;
-
-    let ticker = record.ticker.as_deref()?;
-    let name = record.name.as_deref().unwrap_or(ticker);
-    let security_type = record.security_type.as_deref().unwrap_or("");
-
-    let asset_type = match security_type {
+/// OpenFIGI's raw `securityType` as this app's `asset_type` vocabulary
+/// (`backup::KNOWN_ASSET_TYPES`). The provider's spelling is data; what it means for a
+/// portfolio is this route's decision, which is why the mapping lives here and not in the
+/// resolver. An unrecognised or absent type is `STOCK`, which is what the route answered
+/// for those records before it delegated.
+fn asset_type_from_security_type(security_type: Option<&str>) -> &'static str {
+    match security_type.unwrap_or("") {
         "Open-End Fund" | "Mutual Fund" => "MUTUAL_FUND",
         "ETF" | "Exchange Traded Fund" => "ETF",
         "Common Stock" | "Equity" | "Preferred Stock" => "STOCK",
         "Crypto" | "Cryptocurrency" => "CRYPTO",
         "Index" => "ETF",
         _ => "STOCK",
-    };
-
-    Some(AssetLookupResult {
-        symbol: ticker.to_string(),
-        name: name.to_string(),
-        asset_type: asset_type.to_string(),
-    })
+    }
 }
 
 async fn yahoo_lookup(isin: &str) -> Option<AssetLookupResult> {
@@ -270,6 +267,125 @@ fn isin_check_digit(body: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::identity::{Candidate, FakeResolver};
+
+    /// What the resolver answers for one ISIN, without the Yahoo fallback that a full
+    /// `resolve_isin` call would invoke. The tests below use this wherever the outcome is
+    /// not `Resolved`, because the fallback is a live HTTP call to `query1.finance.yahoo.com`
+    /// and a unit test must not reach a provider to learn what a 404 means.
+    async fn resolver_outcome(r: &FakeResolver, isin: &'static str) -> Option<ResolveOutcome> {
+        r.resolve_many(&[ResolveQuery { isin, mic: None }])
+            .await
+            .into_iter()
+            .next()
+    }
+
+    #[tokio::test]
+    async fn the_route_and_the_resolver_agree_on_an_ambiguous_isin() {
+        // O8 is unanswered, so the route keeps today's 404 — but it must reach that answer
+        // through the resolver, not through its own client with its own pick rule.
+        let r = FakeResolver::new(vec![(
+            vec!["IE00BK5BQT80"],
+            ResolveOutcome::Ambiguous(vec![Candidate { provider_symbol: "VWCE.DE".into(), exch_code: "GY".into(), name: "Vanguard".into() }]),
+        )]);
+        let outcome = resolver_outcome(&r, "IE00BK5BQT80").await;
+        assert!(result_from_outcome("IE00BK5BQT80", outcome).is_none());
+    }
+
+    #[test]
+    fn every_outcome_that_is_not_one_listing_is_not_a_route_result() {
+        // §7's taxonomy, whole: the two the route has no shape for (`Ambiguous`,
+        // `NoUniversalId`) and the three that mean nothing was resolved. All five keep the
+        // 404 that O8 leaves in place, and all five still fall through to Yahoo.
+        for outcome in [
+            ResolveOutcome::Ambiguous(Vec::new()),
+            ResolveOutcome::NoUniversalId,
+            ResolveOutcome::UnknownSymbol,
+            ResolveOutcome::ProviderDown,
+            ResolveOutcome::RateLimited { retry_after: None },
+        ] {
+            assert!(
+                result_from_outcome("IE00BK5BQT80", Some(outcome.clone())).is_none(),
+                "{outcome:?} is not a route result"
+            );
+        }
+        assert!(result_from_outcome("IE00BK5BQT80", None).is_none(), "an empty batch is no answer either");
+    }
+
+    #[tokio::test]
+    async fn a_resolved_isin_keeps_the_route_shape() {
+        let r = FakeResolver::new(vec![(
+            vec!["US0378331005"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "AAPL".into(),
+                name: Some("Apple Inc".into()),
+                security_type: Some("Common Stock".into()),
+            },
+        )]);
+        let out = resolve_isin("US0378331005", &r).await.expect("resolved");
+        assert_eq!(out.symbol, "AAPL");
+        assert_eq!(out.name, "Apple Inc", "the provider's name, not the ISIN");
+        assert_eq!(out.asset_type, "STOCK");
+    }
+
+    #[tokio::test]
+    async fn a_fund_keeps_its_asset_type_through_the_resolver() {
+        // The mapping moved out of the deleted client without changing: a resolved ETF or
+        // fund must not arrive as `STOCK`, because this is what pre-fills the create-asset
+        // form.
+        let r = FakeResolver::new(vec![(
+            vec!["IE00BK5BQT80"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "VWCE.DE".into(),
+                name: Some("Vanguard FTSE All-World".into()),
+                security_type: Some("ETF".into()),
+            },
+        )]);
+        let out = resolve_isin("IE00BK5BQT80", &r).await.expect("resolved");
+        assert_eq!(out.asset_type, "ETF");
+    }
+
+    #[tokio::test]
+    async fn a_record_with_no_name_is_named_by_its_isin() {
+        let r = FakeResolver::new(vec![(
+            vec!["US0378331005"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "AAPL".into(),
+                name: None,
+                security_type: None,
+            },
+        )]);
+        let out = resolve_isin("US0378331005", &r).await.expect("resolved");
+        assert_eq!(out.name, "US0378331005");
+        assert_eq!(out.asset_type, "STOCK", "no type is the default the route always used");
+    }
+
+    /// Every arm of the mapping, pinned: these are the four `asset_type` values the app
+    /// knows (`backup::KNOWN_ASSET_TYPES`), reached from the provider's spellings.
+    #[test]
+    fn the_security_type_vocabulary_maps_to_the_apps_asset_types() {
+        for (security_type, asset_type) in [
+            ("Open-End Fund", "MUTUAL_FUND"),
+            ("Mutual Fund", "MUTUAL_FUND"),
+            ("ETF", "ETF"),
+            ("Exchange Traded Fund", "ETF"),
+            ("Index", "ETF"),
+            ("Common Stock", "STOCK"),
+            ("Equity", "STOCK"),
+            ("Preferred Stock", "STOCK"),
+            ("Crypto", "CRYPTO"),
+            ("Cryptocurrency", "CRYPTO"),
+            ("", "STOCK"),
+            ("Something New", "STOCK"),
+        ] {
+            assert_eq!(
+                asset_type_from_security_type(Some(security_type)),
+                asset_type,
+                "{security_type:?}"
+            );
+        }
+        assert_eq!(asset_type_from_security_type(None), "STOCK");
+    }
 
     /// Live instruments, each verified against its own check digit. These are the proof that
     /// the tightening does not reject real ISINs: every one of these digits is reproduced

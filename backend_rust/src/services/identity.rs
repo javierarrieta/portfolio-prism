@@ -148,6 +148,12 @@ pub enum ResolveOutcome {
         /// The provider's display name. `GET /api/assets/lookup` answers with it today and
         /// must keep doing so — it must not start answering with the ISIN instead.
         name: Option<String>,
+        /// The provider's own security type (`"ETF"`, `"Common Stock"`, …), verbatim.
+        /// Carried as data and not translated: this app's `asset_type` vocabulary is a route
+        /// payload concern, so the mapping stays where the route is. Dropping it here would
+        /// leave `GET /api/assets/lookup` answering `STOCK` for every instrument, because
+        /// the route has no other source for it.
+        security_type: Option<String>,
     },
     Ambiguous(Vec<Candidate>),
     NoUniversalId,
@@ -364,6 +370,8 @@ struct FigiRecord {
     name: Option<String>,
     #[serde(rename = "exchCode")]
     exch_code: Option<String>,
+    #[serde(rename = "securityType")]
+    security_type: Option<String>,
 }
 
 /// A whole chunk's outcome from a response that is not 2xx; `None` means "parse the body".
@@ -432,6 +440,7 @@ fn outcome_for(records: &[FigiRecord], mic: Option<&str>) -> ResolveOutcome {
         return ResolveOutcome::Resolved {
             provider_symbol,
             name: selected[0].name.clone(),
+            security_type: selected[0].security_type.clone(),
         };
     }
 
@@ -495,6 +504,7 @@ mod tests {
             ticker: Some(ticker.into()),
             name: Some(name.into()),
             exch_code: Some(exch_code.into()),
+            security_type: None,
         }
     }
 
@@ -511,10 +521,10 @@ mod tests {
     async fn a_single_listing_resolves_without_a_venue() {
         let r = FakeResolver::new(vec![(
             vec!["US0378331005"],
-            ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), name: None },
+            ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), name: None, security_type: None },
         )]);
         let out = r.resolve_many(&[query("US0378331005", None)]).await;
-        assert_eq!(out, vec![ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), name: None }]);
+        assert_eq!(out, vec![ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), name: None, security_type: None }]);
     }
 
     #[cfg(debug_assertions)]
@@ -536,7 +546,7 @@ mod tests {
     #[tokio::test]
     async fn one_outcome_per_query_in_order() {
         let r = FakeResolver::new(vec![
-            (vec!["A"], ResolveOutcome::Resolved { provider_symbol: "A.X".into(), name: None }),
+            (vec!["A"], ResolveOutcome::Resolved { provider_symbol: "A.X".into(), name: None, security_type: None }),
             (vec!["B"], ResolveOutcome::UnknownSymbol),
         ]);
         let out = r.resolve_many(&[query("A", None), query("B", None)]).await;
@@ -551,7 +561,7 @@ mod tests {
         // scripted must not depend on the string.
         let r = FakeResolver::new(vec![(
             vec!["A"],
-            ResolveOutcome::Resolved { provider_symbol: "A.X".into(), name: None },
+            ResolveOutcome::Resolved { provider_symbol: "A.X".into(), name: None, security_type: None },
         )]);
         let out = r.resolve_many(&[query("ZZ0000000000", None)]).await;
         assert!(matches!(out[0], ResolveOutcome::UnknownSymbol));
@@ -616,6 +626,7 @@ mod tests {
             ResolveOutcome::Resolved {
                 provider_symbol: "VWCE.DE".into(),
                 name: Some("Vanguard FTSE All-World".into()),
+                security_type: None,
             },
         );
     }
@@ -645,6 +656,24 @@ mod tests {
             ResolveOutcome::Resolved {
                 provider_symbol: "VWCE.DE".into(),
                 name: Some("Vanguard FTSE All-World".into()),
+                security_type: None,
+            },
+        );
+    }
+
+    #[test]
+    fn the_records_own_security_type_is_carried_to_the_caller() {
+        // `GET /api/assets/lookup` answers with an `asset_type`; the resolver parses the
+        // provider's spelling here so that mapping has something to map. A `Resolved` that
+        // dropped it would leave every lookup answering `STOCK`.
+        let mut listing = record("VWCE", "GY", "Vanguard FTSE All-World");
+        listing.security_type = Some("ETF".into());
+        assert_eq!(
+            outcome_for(&[listing], None),
+            ResolveOutcome::Resolved {
+                provider_symbol: "VWCE.DE".into(),
+                name: Some("Vanguard FTSE All-World".into()),
+                security_type: Some("ETF".into()),
             },
         );
     }
@@ -679,7 +708,7 @@ mod tests {
 
     #[test]
     fn a_record_with_no_ticker_is_not_an_answer() {
-        let records = vec![FigiRecord { ticker: None, name: Some("Nameless".into()), exch_code: Some("GY".into()) }];
+        let records = vec![FigiRecord { ticker: None, name: Some("Nameless".into()), exch_code: Some("GY".into()), security_type: None }];
         assert_eq!(outcome_for(&records, Some("XETR")), ResolveOutcome::UnknownSymbol);
     }
 

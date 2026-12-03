@@ -891,6 +891,7 @@ async fn a_staged_apply_records_the_identity_it_resolved() {
         ResolveOutcome::Resolved {
             provider_symbol: "IWDA.AS".into(),
             name: None,
+            security_type: None,
         },
     )]);
 

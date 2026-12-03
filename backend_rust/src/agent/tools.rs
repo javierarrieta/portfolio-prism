@@ -772,7 +772,7 @@ impl AgentServer {
         if !lookup::is_valid_isin(&args.isin) {
             return Ok(refused("bad_isin", "an ISIN is 12 characters: 2 letters, then 10 alphanumerics"));
         }
-        match lookup::resolve_isin(&args.isin.to_uppercase()).await {
+        match lookup::resolve_isin(&args.isin.to_uppercase(), self.identity.as_ref()).await {
             Some(r) => Ok(ok(json!({
                 "symbol": r.symbol, "name": r.name, "asset_type": r.asset_type,
             }))),

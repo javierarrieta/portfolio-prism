@@ -916,6 +916,7 @@ async fn a_staged_import_through_the_tool_records_the_identity_it_resolved() {
             ResolveOutcome::Resolved {
                 provider_symbol: "IWDA.AS".into(),
                 name: None,
+                security_type: None,
             },
         )]),
     ))
