@@ -52,8 +52,10 @@
 #     and an unreadable argument list fails; an unreadable `let` is skipped rather than guessed
 #     at.
 #   * Comments are not stripped, so a commented-out call is flagged. Deliberate: a commented
-#     price call names the same decision and is one edit away from being live. A commented-out
-#     `let` is skipped, because it would otherwise inject a name into the hoisted set.
+#     price call names the same decision and is one edit away from being live. In the hoist
+#     scan, only a `let` whose line starts with `//` is skipped. A `/* … */` block is read as
+#     code, and so is a trailing `// let t = &asset.symbol;` on a line with no `let` before it,
+#     so either can inject a name.
 #   * A rename of a gated method fails rule 2 until the list below is updated. That is on
 #     purpose: a rename that this list did not follow would take the method's call sites out
 #     of the gate silently, and the one-line fix is here rather than in the code.
@@ -162,15 +164,21 @@ done < <(for f in "${FILES[@]}"; do
       # fallback and a hoisted label, and hoisting is the shape the correct code already has.
       for (i = 1; i <= NR; i++) {
         if (L[i] ~ /^[ \t]*\/\//) continue
-        if (!match(L[i], /let[ \t]+(mut[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*=/)) continue
+        if (!match(L[i], /let[ \t]+(mut[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*(:[^=;]*)?=/)) continue
         if (RSTART > 1 && substr(L[i], RSTART - 1, 1) ~ /[A-Za-z0-9_]/) continue
         seg = substr(L[i], RSTART, RLENGTH)
         sub(/[ \t]*=$/, "", seg)
-        nf = split(seg, parts, /[ \t]+/)
-        id = parts[nf]
+        # `let s: &str = …` is the same local as `let s = …`, so the type annotation is
+        # stripped before the name is read rather than treated as part of it.
+        sub(/^let[ \t]+/, "", seg)
+        sub(/^mut[ \t]+/, "", seg)
+        sub(/[ \t]*:.*$/, "", seg)
+        sub(/[ \t]+$/, "", seg)
+        id = seg
+        if (id == "") continue
         rhs = substr(L[i], RSTART + RLENGTH)
         k = i; done = (index(rhs, ";") > 0)
-        while (!done && k < NR && k < i + 20) {
+        while (!done && k < NR && k < i + 40) {
           k++; rhs = rhs " " L[k]; done = (index(rhs, ";") > 0)
         }
         # No `;` inside the window: the statement was not read, so no name is guessed at.
@@ -236,10 +244,11 @@ done < <(for f in "${FILES[@]}"; do
         if (argtext ~ /asset[.]symbol/) {
           leak = "direct"
         } else {
-          # A local declared *before* this call that holds the label and never touched the
+          # A local declared before or on this line that holds the label and never touched the
           # resolver. Declared later, it belongs to another scope and is not this argument.
+          # `<=` so a `let s = &asset.symbol; svc.get_price(s, …)` line is caught too.
           for (id in hoisted) {
-            if (hoisted[id] < li && mentions_token(argtext, id)) { leak = id; break }
+            if (hoisted[id] <= li && mentions_token(argtext, id)) { leak = id; break }
           }
         }
         if (leak == "direct") {

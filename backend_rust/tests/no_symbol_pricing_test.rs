@@ -51,6 +51,22 @@ const HOISTED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc:
 }
 "#;
 
+/// The same hoist with a type annotation. The annotation is a single token, and a rule that
+/// required `=` immediately after the name walked past it.
+const TYPED_HOISTED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
+    let s: &str = &asset.symbol;
+    let _ = svc.get_price(s, None, pool).await;
+}
+"#;
+
+/// The declaration and the call on one line. `rustfmt` will not leave this shape, but a hand
+/// edit will, and a rule that requires the declaration to be on an *earlier* line passes it.
+const SAME_LINE_HOISTED_LABEL_CALL: &str =
+    r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
+    let s = &asset.symbol; let _ = svc.get_price(s, None, pool).await;
+}
+"#;
+
 /// A tree with a price call and no resolution behind it: rule 1 holds vacuously, which is
 /// exactly what rule 3 exists to refuse.
 const UNRESOLVED_CALL: &str = r#"pub async fn price_asset(svc: &CurrencyService, pool: &PgPool) {
@@ -245,6 +261,52 @@ fn a_label_hoisted_into_a_local_fails_the_gate() {
     assert!(
         text.contains("hoisted_violation.rs:3"),
         "the call handed the hoisted local was not named:\n{text}"
+    );
+    assert!(
+        text.contains("handed `s`, which holds the label"),
+        "the report did not say the argument was a local holding the label:\n{text}"
+    );
+}
+
+#[test]
+fn a_type_annotated_hoist_is_still_the_label() {
+    let (code, text) = run_with_files(
+        "typed-hoist",
+        &[(
+            "src/api_routes/typed_hoist_violation.rs",
+            TYPED_HOISTED_LABEL_CALL,
+        )],
+    );
+    assert_eq!(
+        code, 1,
+        "a typed hoist of the label must fail the gate:\n{text}"
+    );
+    assert!(
+        text.contains("typed_hoist_violation.rs:3"),
+        "the call handed the typed hoist was not named:\n{text}"
+    );
+    assert!(
+        text.contains("handed `s`, which holds the label"),
+        "the report did not say the argument was a local holding the label:\n{text}"
+    );
+}
+
+#[test]
+fn a_hoist_on_the_same_line_as_the_call_is_still_the_label() {
+    let (code, text) = run_with_files(
+        "same-line-hoist",
+        &[(
+            "src/api_routes/same_line_hoist_violation.rs",
+            SAME_LINE_HOISTED_LABEL_CALL,
+        )],
+    );
+    assert_eq!(
+        code, 1,
+        "a hoist on the call's own line must fail the gate:\n{text}"
+    );
+    assert!(
+        text.contains("same_line_hoist_violation.rs:2"),
+        "the same-line hoist was not reported:\n{text}"
     );
     assert!(
         text.contains("handed `s`, which holds the label"),
