@@ -1,8 +1,25 @@
 # One symbol cannot be four things
 
-Status: **proposed, not started.** Recorded 2026-11-30, from a Degiro import on titan that
+> **Superseded 2026-12-01:** the diagnosis here is superseded by
+> `docs/superpowers/specs/2026-12-01-closed-position-pricing-design.md`.
+
+Status: **superseded by a spec.** Recorded 2026-11-30, from a Degiro import on titan that
 stored the Xetra ticker `GTQ1` and made the tax report answer
 `pricing provider unavailable: status 404 Not Found`.
+
+The design is `docs/superpowers/specs/2026-12-01-pricing-identity-design.md`. It keeps this
+document's diagnosis and its step 1 (shipped as #92), and changes two of its three steps:
+
+- **Step 3 is rejected as written.** `assets.pricing_symbol` puts a provider's naming
+  scheme into the identity table. The spec resolves the provider symbol at runtime from
+  `isin` + an ISO 10383 venue and caches it in a derived table, so no provider string is
+  stored on `assets`.
+- **Step 2 is confirmed and is bigger than described.** `historical_prices` holds FX pair
+  rows as well as asset closes, so re-keying on `asset_id` forces the two apart.
+
+Two things this document did not predict, both measured: one ISIN maps to 303 listings for
+`US0378331005`, so ISIN alone cannot pick the listing traded; and `GTQ1.DE` is *also* not
+a Yahoo symbol, so no suffix rule would have produced a price.
 
 ## The four jobs one string is doing
 

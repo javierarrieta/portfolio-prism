@@ -170,6 +170,7 @@ export interface components {
     Asset: {
       asset_type: string;
       currency: string;
+      exchange?: string | null;
       /** Format: int64 */
       id: number;
       isin?: string | null;
@@ -182,6 +183,8 @@ export interface components {
     AssetCreate: {
       asset_type: string;
       currency: string;
+      /** @description ISO 10383 MIC, stored uppercase. Empty means "the statement did not say". */
+      exchange?: string;
       isin?: string;
       name: string;
       sector?: string | null;
@@ -200,9 +203,12 @@ export interface components {
       transaction_ids: number[];
     };
     AssetLookupResult: {
-      asset_type: string;
-      name: string;
-      symbol: string;
+      asset_type?: string | null;
+      /** @description Empty when there is exactly one listing. */
+      candidates: components["schemas"]["LookupCandidate"][];
+      name?: string | null;
+      /** @description Null when the ISIN maps to more than one listing: the caller picks from `candidates`. */
+      symbol?: string | null;
     };
     AssetOut: {
       asset_type: string;
@@ -307,6 +313,19 @@ export interface components {
       missing_rates: components["schemas"]["MissingRate"][];
       missing_rates_total: number;
       retryable: boolean;
+    };
+    /**
+     * @description One listing an ISIN maps to, in the provider's own spelling.
+     *
+     * This is what the resolver found, carried to the caller rather than reduced to one row.
+     * `provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's
+     * exchange code, so a caller that shows the list shows two listings apart even when their
+     * names are identical — which for a fund quoted in six venues they are.
+     */
+    LookupCandidate: {
+      exch_code: string;
+      name: string;
+      provider_symbol: string;
     };
     /**
      * @description One row per buy lot consumed by one sell. `buy_price` and `unit_cost` are
@@ -768,7 +787,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Asset metadata resolved from ISIN */
+      /** @description Asset metadata resolved from the ISIN. When the ISIN maps to several listings, `symbol`, `name` and `asset_type` are null and `candidates` lists them for the caller to choose from */
       200: {
         content: {
           "application/json": components["schemas"]["AssetLookupResult"];
@@ -782,7 +801,7 @@ export interface operations {
       401: {
         content: never;
       };
-      /** @description ISIN not found */
+      /** @description ISIN not found at either provider */
       404: {
         content: never;
       };
@@ -812,7 +831,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The bundle; see docs/backup-schema/v1.json for its shape */
+      /** @description The bundle; see docs/backup-schema/v2.json for its shape */
       200: {
         content: {
           "application/json": unknown;

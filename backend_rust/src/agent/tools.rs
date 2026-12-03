@@ -53,6 +53,7 @@ use crate::auth::pat::Scope;
 use crate::engines::stats_engine::StatsEngine;
 use crate::engines::tax_engine::TaxLotEngine;
 use crate::services::currency_service::CurrencyService;
+use crate::services::identity::IdentityResolver;
 use std::sync::Arc;
 
 /// One row of `list_transactions`, in the order the SELECT lists its columns.
@@ -78,6 +79,11 @@ pub struct AgentServer {
     /// Shared with every request, because the pricing cache and the rate limiter live in
     /// it. A second instance would double the request rate against a rate-limited provider.
     pricing: Arc<CurrencyService>,
+    /// The same resolver the `/api` write path takes, so a staged import records the
+    /// identity it resolved rather than falling back to a label. Reaching `apply_staged`
+    /// without one is what left `staging::apply_with_resolver` with no production caller —
+    /// the feature was dark on this write path while the tests proved only the direct call.
+    identity: Arc<dyn IdentityResolver>,
     /// How long a batch this call stages stays approvable. Operator-set via
     /// `AGENT_BATCH_TTL_MINUTES` (`agent::AgentConfig`), not a constant, so the window a
     /// human has to approve can be matched to how long a human takes.
@@ -139,12 +145,14 @@ impl AgentServer {
         pool: PgPool,
         user: AuthedUser,
         pricing: Arc<CurrencyService>,
+        identity: Arc<dyn IdentityResolver>,
         ttl_minutes: i64,
     ) -> Self {
         Self {
             pool,
             user,
             pricing,
+            identity,
             ttl_minutes,
         }
     }
@@ -306,7 +314,16 @@ impl AgentServer {
             return Ok(refusal);
 
         }
-        match staging::apply(&self.pool, self.user.id, &args.handle).await {
+        // `apply_with_resolver`, not `apply`: this is a production write path, and the
+        // no-op resolver `apply` carries would store every staged asset identity-less.
+        match staging::apply_with_resolver(
+            &self.pool,
+            self.user.id,
+            &args.handle,
+            self.identity.as_ref(),
+        )
+        .await
+        {
             Ok(a) => Ok(ok(json!({
                 "status": "applied",
                 "portfolio_id": a.portfolio_id,
@@ -755,10 +772,16 @@ impl AgentServer {
         if !lookup::is_valid_isin(&args.isin) {
             return Ok(refused("bad_isin", "an ISIN is 12 characters: 2 letters, then 10 alphanumerics"));
         }
-        match lookup::resolve_isin(&args.isin.to_uppercase()).await {
-            Some(r) => Ok(ok(json!({
-                "symbol": r.symbol, "name": r.name, "asset_type": r.asset_type,
-            }))),
+        // Two arms, three cases: `into_body` is where the body is built, so `Resolved` and
+        // `Ambiguous` both arrive as a body (a single listing, or the list to choose from)
+        // and only `NotFound` is a refusal. An ISIN with several listings is a successful
+        // lookup that reports the choice, not a `not_found`; the same function answers the
+        // route, so a `200` there and a refusal here cannot happen.
+        match lookup::resolve_isin(&args.isin.to_uppercase(), self.identity.as_ref())
+            .await
+            .into_body()
+        {
+            Some(body) => Ok(ok(json!(body))),
             None => Ok(refused("not_found", "no record for that ISIN at either provider")),
         }
     }

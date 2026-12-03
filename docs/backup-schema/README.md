@@ -3,20 +3,25 @@
 `GET /api/backup/export` produces a JSON bundle; `POST /api/backup/restore`
 consumes one. This directory is the record of what each version of that format
 means, and it holds the **structural** definition of each version: field names,
-types, nullability, `required`, and the two `enum` sets named below. The `vN.json`
-files are generated from the Rust structs in `backend_rust/src/backup/mod.rs` by
+types, nullability, `required`, and the two `enum` sets named below. The
+`vN.json` file for the **current** version is generated from the Rust structs in
+`backend_rust/src/backup/mod.rs` by
 `cargo run --bin backend_rust -- --print-backup-schema`, and CI diffs the result,
-so a committed file that disagrees with the *structs* fails the build.
+so the committed file that disagrees with the *structs* fails the build. A
+**released** version stops being generated: its file is pinned by SHA-256 in
+`backend_rust/src/backup/schema.rs`, because regenerating it from today's structs
+would rewrite history rather than describe it.
 
 ## What validates, and what does not
 
 **The normative validator is `collect()` in `backend_rust/src/backup/mod.rs`.** It
 is hand-written, it runs on every `preview` and every `restore`, and it is the only
 thing that decides whether a bundle is accepted. Nothing at runtime reads a `vN.json`
-file: there is no JSON-Schema validator in the dependency path, and the only
-`include_str!` of `v1.json` in the repository is the drift-guard test in
-`backend_rust/src/backup/schema.rs` that compares the committed bytes with what this
-build prints. A `vN.json` therefore cannot disagree with the *shape* of the structs
+file: there is no JSON-Schema validator in the dependency path, and the runtime
+never reads a `vN.json` — the only `include_str!` of `v2.json` is the drift-guard
+test in `backend_rust/src/backup/schema.rs` that compares the committed bytes with
+what this build prints, and the only `include_bytes!` of `v1.json` is the SHA-256
+pin beside it. A `vN.json` therefore cannot disagree with the *shape* of the structs
 and cannot disagree with the two *enumerations* — and is otherwise free to disagree
 with the rules, which is why the rules are listed here rather than only there.
 
@@ -49,6 +54,11 @@ it lives:
   depends on how a timestamp is bucketed.
 - **An ISIN, when present, must be a valid ISIN** — twelve characters, mod-10 check
   digit (`api_routes::lookup::is_valid_isin`).
+- **An `exchange`, when present, must be an uppercase ISO 10383 MIC this build knows**
+  (`services::identity::validate_mic`) — the same vocabulary the create-asset route
+  uses, and the same spelling `assets.exchange`'s `CHECK (exchange = upper(exchange))`
+  stores. A lowercase or unknown value is refused by path, so a hand-edited bundle is a
+  `422` instead of a `500` from the constraint.
 - **Row and byte ceilings** — `MAX_BUNDLE_ROWS` (portfolios + assets + transactions
   + prices) and `MAX_BUNDLE_BYTES`, enforced on export, on preview and on restore.
   No JSON-Schema keyword describes a count of rows across nested arrays.
@@ -73,7 +83,8 @@ the two ever part company. Everything else above is prose in this file and code 
   `vN` for as long as `ACCEPTED_VERSIONS` lists it, because `schema_version` is the
   only claim a backup that is already written makes about its own shape.
 - **Anything that changes what validates needs `vN+1.json` and a `vN -> vN+1`
-  upgrader** in `backend_rust/src/backup/restore.rs`. The test is whether a bundle
+  upgrader** in `backend_rust/src/backup/mod.rs` (`upgrade_to_current`, dispatched by
+  `parse_and_validate`). The test is whether a bundle
   that was valid under `vN` would validate differently under the edited rule — and
   the rule may live in `collect()` rather than in the artifact: a field added to or
   removed from the format, a field renamed, a changed type or `required` set, a
@@ -83,11 +94,12 @@ the two ever part company. Everything else above is prose in this file and code 
 - Two things sit outside that rule, and neither loosens it. A JSON Schema
   `description` is an annotation, so correcting prose in a committed artifact changes
   no validation outcome — which is why the drift guard in
-  `backend_rust/src/backup/schema.rs` compares the file rather than freezing it. And
-  while a version is unreleased, living only on the branch that introduces it, its
-  artifact is still a working document and editing it is ordinary development. In
-  both cases the invariant that matters is the drift guard's: the committed file is
-  byte-identical to what this build prints.
+  `backend_rust/src/backup/schema.rs` compares the file for the current version rather
+  than freezing it. And while a version is unreleased, living only on the branch that
+  introduces it, its artifact is still a working document and editing it is ordinary
+  development. In both cases the invariant that matters is: **byte-identical for the
+  current version, hash-pinned for released ones** — the generated file must equal what
+  this build prints, and a released file must never change at all.
 - The build declares the versions it accepts in
   `backend_rust::backup::ACCEPTED_VERSIONS`. A bundle whose `schema_version` is
   outside that set is refused with a `422` naming the accepted versions, and
@@ -97,14 +109,17 @@ the two ever part company. Everything else above is prose in this file and code 
   way for its owner to recover it, so the set only ever grows: a new format
   appends `vN+1` and ships the upgrader, and `vN` keeps being accepted. The
   `vN.json` file stays in this directory forever either way; it is history.
-  `accepted_versions_are_exactly_v1` in `backend_rust/src/backup/mod.rs` is the
+  `accepted_versions_are_exactly_v1_and_v2` in `backend_rust/src/backup/mod.rs` is the
   tripwire that fails if a released version is removed.
 
 ## Versions
 
 ### v1 — `v1.json`
 
-Introduced 2026-11-13 with the backup feature. Accepted by every build since.
+Introduced 2026-11-13 with the backup feature. Accepted by every build since. Frozen
+when `v2` shipped: `v1.json` is no longer generated, and
+`the_frozen_v1_schema_is_unchanged` in `backend_rust/src/backup/schema.rs` pins its
+bytes by SHA-256.
 
 - Nested structure: `portfolios[]` → `assets[]` → `transactions[]`. Only
   `portfolios` has an `owner_id` in the database, so nesting is what makes
@@ -127,9 +142,39 @@ Introduced 2026-11-13 with the backup feature. Accepted by every build since.
   `BUY`, `SELL`, `SPLIT`. Every other rule is in *What validates, and what does not*
   above.
 
+### v2 — `v2.json`
+
+Introduced with the asset-identity work. `v2` adds exactly one field to `v1`:
+
+- `assets[].exchange` — an ISO 10383 MIC (the venue a security trades on),
+  uppercase, or `null`. It is `Option<String>`, so it is **not** in `required` and a
+  `v1` bundle stays valid: the `v1 -> v2` upgrader moves nothing, because a `v1` file
+  had no venue to carry, and `null` is exactly what "the venue is not known" means in
+  `v2`. The upgrade is dispatched from `parse_and_validate` anyway, so the first real
+  upgrade has a seam to land in.
+
+Everything else about `v2` is `v1`: same nesting, same `ref` labels, same decimal
+and date spellings, same optional `prices[]`, same `deny_unknown_fields`, same two
+enumerations. A `v1` bundle restores unchanged and gets `exchange: null` on every
+asset; that is the whole of what the version bump means.
+
+One deliberate loosening rides with the new field: a file tagged `schema_version: 1`
+that nevertheless carries `assets[].exchange` now restores **with** that venue. Under the
+`v1` structs it was an unknown field — `additionalProperties: false` in the artifact,
+`deny_unknown_fields` in the deserialiser — and would have been refused outright.
+Nothing becomes unrestorable, because the direction is acceptance; but the tag is no
+longer a check on which fields are present, and the Policy section should not be read as
+if it were. `collect()` is the only thing that decides what validates, and it does not
+branch on the version.
+
 ## Regenerating
 
 ```bash
 cd backend_rust
-cargo run --bin backend_rust -- --print-backup-schema > ../docs/backup-schema/v1.json
+cargo run --bin backend_rust -- --print-backup-schema > ../docs/backup-schema/v2.json
 ```
+
+That command prints the **current** version. It must not be pointed at `v1.json`:
+that file is a released artifact, pinned by SHA-256 in
+`backend_rust/src/backup/schema.rs`, and a regeneration from today's structs would
+replace history with a `v2` shape under a `v1` name.

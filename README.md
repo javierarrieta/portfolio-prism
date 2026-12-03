@@ -45,7 +45,8 @@ Full-stack portfolio management application with tax lot tracking (FIFO/LIFO/Hyb
 | `POST` | `/api/backup/restore` | Restore a bundle; `?mode=copy\|replace` (required), `?apply_prices=1` (needs the flag below) |
 
 The four backup routes are authenticated like every other `/api` route. Their bundle format is
-`docs/backup-schema/v1.json` and the manual walkthrough is `docs/walkthrough.md`.
+`docs/backup-schema/v2.json` (`v1.json` beside it is the frozen predecessor, still accepted)
+and the manual walkthrough is `docs/walkthrough.md`.
 
 ---
 

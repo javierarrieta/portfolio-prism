@@ -1,4 +1,4 @@
-//! The six foreign keys, and what each one forbids.
+//! The seven foreign keys, and what each one forbids.
 //!
 //! The claim this file replaces — "SQLite never set `PRAGMA foreign_keys`, so every
 //! `FOREIGN KEY` in `init_db` was decorative" — is false, and the correction is
@@ -26,14 +26,16 @@
 //! behaviour to distrust. Each test names the constraint it expects, so a refusal
 //! from some *other* constraint cannot satisfy it.
 //!
-//! None of the six declares `ON DELETE CASCADE`, and
-//! [`the_schema_has_exactly_the_six_foreign_keys_and_none_of_them_cascades`] pins that too, because three
-//! places in the app are written against it: `delete_asset`
+//! Six of the seven declare no referential action, and
+//! [`the_schema_has_exactly_seven_foreign_keys_and_one_of_them_cascades`] pins that
+//! too, because three places in the app are written against it: `delete_asset`
 //! (`src/api_routes/transactions.rs`) deletes the `split_sync` row before the asset
 //! and inside one transaction, `delete_portfolio` answers 409 instead of cascading,
 //! and `src/backup/restore.rs` deletes four tables in reverse dependency order. A
-//! cascade added later would not break those three — it would silently widen what
-//! they delete, which is worse.
+//! cascade added to any of those six would not break them — it would silently widen
+//! what they delete, which is worse. The seventh (`asset_pricing_identity`, added by
+//! `0007`) does cascade, and is the one place where that is the point rather than a
+//! hazard: it holds a derived cache, not a record.
 //!
 //! Not covered here, because it is covered elsewhere and duplicating it would only
 //! put the same property in two files: `DELETE /api/portfolios/<id>` while assets
@@ -90,14 +92,15 @@ fn assert_fk_violation(err: sqlx::Error, constraint: &str, table: &str) {
 /// The whole foreign-key inventory, in one assertion.
 ///
 /// The four tests below each pin one constraint by refusing to write a row through
-/// it; this pins the *set*, so a seventh constraint appearing, one of these six going
+/// it; this pins the *set*, so an eighth constraint appearing, one of these seven going
 /// missing, or a referential action being added to any of them is a failure here
 /// rather than a change in what some unrelated delete is allowed to do.
 ///
 /// `confdeltype` is Postgres' referential-action code: `a` is NO ACTION, which is
-/// what all six use, and `c` would be CASCADE.
+/// what six of the seven use, and `c` is CASCADE, which is the derived identity cache
+/// and nothing else.
 #[tokio::test]
-async fn the_schema_has_exactly_the_six_foreign_keys_and_none_of_them_cascades() {
+async fn the_schema_has_exactly_seven_foreign_keys_and_one_of_them_cascades() {
     let (pool, _) = db_with_user("fk_inventory").await;
 
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -112,7 +115,8 @@ async fn the_schema_has_exactly_the_six_foreign_keys_and_none_of_them_cascades()
     .expect("pg_constraint is readable");
 
     let expected: Vec<(String, String, String, String)> = [
-        // The two newest, and the two a reader would least expect to be here. Listed in
+        // The two newest before `0007`, and the two a reader would least expect to be here.
+        // Listed in
         // constraint-name order because the query sorts by name and the comparison below is
         // positional. A token and a
         // staged batch each point at a user, and neither cascades: `users` rows are
@@ -129,6 +133,17 @@ async fn the_schema_has_exactly_the_six_foreign_keys_and_none_of_them_cascades()
             "FOREIGN KEY (user_id) REFERENCES users(id)",
             "users",
             "a",
+        ),
+        // A derived, regenerable cache. Deleting an asset must take its resolution with it:
+        // a row pointing at a deleted asset is not a record of anything, and the alternative
+        // (NO ACTION) would make an asset delete fail until the cache was cleared by hand.
+        // This is the one cascade in the schema, and the reason the other six are not is in
+        // the comments above.
+        (
+            "asset_pricing_identity_asset_id_fkey",
+            "FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE",
+            "assets",
+            "c",
         ),
         (
             "assets_portfolio_id_fkey",

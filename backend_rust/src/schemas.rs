@@ -60,6 +60,9 @@ pub struct AssetCreate {
     pub currency: String,
     #[serde(default)]
     pub isin: String,
+    /// ISO 10383 MIC, stored uppercase. Empty means "the statement did not say".
+    #[serde(default)]
+    pub exchange: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -783,6 +786,7 @@ mod tests {
             sector: Some("Auto".to_string()),
             currency: "USD".to_string(),
             isin: "US88160R1014".to_string(),
+            exchange: String::new(),
         };
         let json = serde_json::to_string(&a).unwrap();
         let deserialized: AssetCreate = serde_json::from_str(&json).unwrap();

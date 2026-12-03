@@ -180,11 +180,24 @@ pub(crate) async fn undated_summary(
         .await
         .map_err(|e| ReportError::internal(e.to_string()))?;
 
+        // §5.4's fallback: the provider's spelling of the instrument when one is resolved,
+        // the label otherwise. Absence of a resolution is a cache miss, not a failure — it is
+        // the ordinary state of every CSV-imported asset until slice 2 gives one an ISIN.
+        // One element, because this loop already reads this asset's transactions and its
+        // price one asset at a time; the batched read is where the loop is otherwise query-free
+        // (`build_tax_report`, `sync_portfolio_splits`).
+        let provider_symbols =
+            crate::services::identity::provider_symbols_for(pool, &[asset.id]).await;
+        let price_symbol = provider_symbols
+            .get(&asset.id)
+            .map(String::as_str)
+            .unwrap_or(&asset.symbol);
+
         // A pricing failure is still exactly what it was on this path: a zero, and a 200
         // response. This endpoint is undated, so the type change must not move a number
         // here; a dated report is where an `Err` becomes an error instead.
         let current_price = match currency_service
-            .get_price(&asset.symbol, asset.isin.as_deref(), pool)
+            .get_price(price_symbol, asset.isin.as_deref(), pool)
             .await
         {
             Ok(price) => price,
@@ -262,12 +275,23 @@ pub async fn sync_portfolio_splits(
     let pool = pool.inner();
     let assets = load_assets(pool, id).await?;
 
+    // The provider spelling when one is resolved, the label otherwise (§5.4). One read for
+    // the whole portfolio, before the loop: a per-asset read here would be an N+1 over a
+    // portfolio the caller can have arbitrarily many assets in.
+    let ids: Vec<i64> = assets.iter().map(|a| a.id).collect();
+    let provider_symbols = crate::services::identity::provider_symbols_for(pool, &ids).await;
+
     let mut out = SyncSplitsOut {
         assets_checked: assets.len(),
         ..Default::default()
     };
     for asset in &assets {
-        match currency_service.sync_splits_for_asset(asset, pool).await {
+        // Absence is a cache miss, not a failure: fall back to the label.
+        let split_symbol = provider_symbols
+            .get(&asset.id)
+            .map(String::as_str)
+            .unwrap_or(&asset.symbol);
+        match currency_service.sync_splits_for_asset(split_symbol, asset.id, pool).await {
             Ok(n) => out.splits_inserted += n,
             Err(e) => out.failures.push(SyncSplitFailure {
                 asset_id: asset.id,
@@ -962,12 +986,23 @@ pub async fn build_tax_report(
         .min();
     let requested_from = window.from.or(first_in_scope);
 
+    // One read for the whole portfolio, before the loop: this route runs on every portfolio
+    // open, and a per-asset read here would be an N+1 on the hottest path in the app.
+    let ids: Vec<i64> = loaded.iter().map(|(a, _)| a.id).collect();
+    let provider_symbols = crate::services::identity::provider_symbols_for(pool, &ids).await;
+
     let mut missing = MissingItems::new();
     let mut asset_totals = Vec::new();
     let mut rows = Vec::new();
     let mut totals = ReportTotals::zero();
 
     for (asset, txs) in &loaded {
+        // §5.4's fallback: a resolved symbol when there is one, the label otherwise. Absence
+        // of a resolution is a cache miss, not a failure.
+        let price_symbol = provider_symbols
+            .get(&asset.id)
+            .map(String::as_str)
+            .unwrap_or(&asset.symbol);
         // Same case-insensitive identity rule as above and as in the engine.
         let fx_applied = !asset.currency.eq_ignore_ascii_case(&portfolio.base_currency);
         // A split dated after the window end changed nothing inside the window, and the
@@ -1009,8 +1044,25 @@ pub async fn build_tax_report(
         if expired() {
             return Err(ReportError::deadline());
         }
+        // `price_symbol`, not `asset.symbol`: the provider is asked for the spelling it
+        // knows the instrument under, and in this slice that string is the key on both
+        // halves of the price path. `resolve_close` reads `historical_prices` with
+        // `WHERE symbol = $1`, and on a miss `get_historical_prices` writes what it fetched
+        // back under the same string — so the stored row and the cached row both follow the
+        // provider spelling. Two consequences, neither of them a bug:
+        //
+        //   * an asset resolved in 1a stops reading the label-keyed closes cached before
+        //     1b, so its first report after the resolution refetches from the provider and
+        //     re-caches under the provider spelling;
+        //   * one instrument therefore accumulates two spellings in `historical_prices`
+        //     until slice 3 re-keys that table on `asset_id`.
+        //
+        // Do not "fix" that here. The key change is slice 3's, and a read that fell back to
+        // the label when the provider spelling missed would be a third spelling — one that
+        // exists only to paper over the other two, and that slice 3 would have to find and
+        // remove again.
         let (mut price_date_used, mut price_source, replay) =
-            match resolve_close(currency_service, pool, &asset.symbol, window.to).await {
+            match resolve_close(currency_service, pool, price_symbol, window.to).await {
                 Ok((close, date_used, source)) => {
                     let replay = match TaxLotEngine::replay_at(
                         txs, window.to, window.to, close, &asset.currency,

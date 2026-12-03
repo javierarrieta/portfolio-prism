@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc, NaiveDate};
 use reqwest::Client;
 use serde::Deserialize;
 use anyhow::{Result, anyhow};
-use crate::models::{Asset, HistoricalPrice};
+use crate::models::HistoricalPrice;
 use crate::db::DbPool;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
@@ -957,9 +957,14 @@ impl CurrencyService {
     /// still covers the asset's own history — see the throttle comment below. Splits
     /// dated before the asset's first transaction are skipped. Returns the number
     /// inserted.
+    ///
+    /// Takes the symbol to ask the provider for, not an `&Asset`: the chart to fetch is
+    /// the provider's spelling (§5.4), and `assets.symbol` is only the label. What the
+    /// splits get applied to, and what the throttle is keyed on, is still `asset_id`.
     pub async fn sync_splits_for_asset(
         &self,
-        asset: &Asset,
+        symbol: &str,
+        asset_id: i64,
         pool: &DbPool,
     ) -> Result<usize> {
         let today = Utc::now().date_naive();
@@ -976,7 +981,7 @@ impl CurrencyService {
         let earliest: Option<NaiveDate> = sqlx::query_scalar!(
             "SELECT MIN(((date AT TIME ZONE 'UTC')::date)) \
              FROM transactions WHERE asset_id = $1",
-            asset.id
+            asset_id
         )
         .fetch_one(pool)
         .await?;
@@ -997,7 +1002,7 @@ impl CurrencyService {
         // stored text and be parsed back; now it is only ever formatted, never parsed.
         let throttle = sqlx::query!(
             "SELECT last_synced_at, covered_from FROM split_sync WHERE asset_id = $1",
-            asset.id
+            asset_id
         )
         .fetch_optional(pool)
         .await?;
@@ -1024,13 +1029,13 @@ impl CurrencyService {
         let end_ts = Utc::now().timestamp();
         let url = format!(
             "{}/v8/finance/chart/{}?period1=0&period2={}&interval=1d&events=splits",
-            self.base_url, asset.symbol, end_ts
+            self.base_url, symbol, end_ts
         );
 
         let response = match self.fetch_with_retry(&url).await {
             Ok(resp) => resp,
             Err(e) => {
-                eprintln!("WARN: Failed to fetch splits for {}: {}", asset.symbol, e);
+                eprintln!("WARN: Failed to fetch splits for {}: {}", symbol, e);
                 return Ok(0);
             }
         };
@@ -1041,7 +1046,7 @@ impl CurrencyService {
             eprintln!(
                 "WARN: Yahoo Finance returned status {} for splits of {}. Body: {}",
                 status,
-                asset.symbol,
+                symbol,
                 body_preview(&body)
             );
             return Ok(0);
@@ -1050,7 +1055,7 @@ impl CurrencyService {
         let yahoo_resp: YahooChartResponse = match response.json().await {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("WARN: Failed to parse splits response for {}: {}", asset.symbol, e);
+                eprintln!("WARN: Failed to parse splits response for {}: {}", symbol, e);
                 return Ok(0);
             }
         };
@@ -1074,7 +1079,7 @@ impl CurrencyService {
         }
         events.sort_by_key(|(d, _, _)| *d);
 
-        let inserted = apply_split_events(asset.id, earliest_date, &events, pool).await?;
+        let inserted = apply_split_events(asset_id, earliest_date, &events, pool).await?;
 
         // `INSERT OR REPLACE` was the wrong tool even on SQLite: it deletes and
         // re-inserts, so a column the statement does not name is silently reset. The
@@ -1084,7 +1089,7 @@ impl CurrencyService {
             "INSERT INTO split_sync (asset_id, last_synced_at, covered_from) VALUES ($1, $2, $3) \
              ON CONFLICT (asset_id) DO UPDATE SET last_synced_at = EXCLUDED.last_synced_at, \
                                                   covered_from   = EXCLUDED.covered_from",
-            asset.id,
+            asset_id,
             today,
             earliest_date
         )
@@ -1597,10 +1602,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_splits_skips_fetch_within_throttle_window() {
-        let (pool, asset) = split_fixture().await;
+        let (pool, asset_id) = split_fixture().await;
 
         // A recent sync record must short-circuit before any network call, so the
-        // symbol here can be bogus — the function should not try to resolve it.
+        // symbol passed below can be one the provider has never heard of — it must never
+        // reach the network at all.
         // `covered_from` is left NULL because this asset has no transactions: "synced
         // while there was nothing to cover" is the one state that needs no coverage
         // date. Give it a transaction and the same row no longer suppresses a sync.
@@ -1612,32 +1618,24 @@ mod tests {
         sqlx::query!(
             "INSERT INTO split_sync (asset_id, last_synced_at) VALUES ($1, $2) \
              ON CONFLICT (asset_id) DO UPDATE SET last_synced_at = EXCLUDED.last_synced_at",
-            asset,
+            asset_id,
             today
         )
             .execute(&pool)
             .await
             .unwrap();
 
-        let asset = Asset {
-            id: asset,
-            portfolio_id: 1,
-            symbol: "THROTTLETEST".to_string(),
-            name: "Throttle".to_string(),
-            asset_type: "STOCK".to_string(),
-            sector: None,
-            currency: "USD".to_string(),
-            isin: None,
-        };
-
         let svc = crate::offline_pricing_service();
-        let inserted = svc.sync_splits_for_asset(&asset, &pool).await.unwrap();
+        let inserted = svc
+            .sync_splits_for_asset("THROTTLETEST", asset_id, &pool)
+            .await
+            .unwrap();
         assert_eq!(inserted, 0);
 
         // No split transaction was created for the asset.
         let count: i64 = sqlx::query_scalar!(
             r#"SELECT COUNT(*) AS "count!" FROM transactions WHERE asset_id = $1"#,
-            asset.id
+            asset_id
         )
         .fetch_one(&pool)
         .await

@@ -23,6 +23,7 @@ use common::{
     placeholder_id,
     pool_options,
     seed_asset,
+    seed_asset_currency,
     seed_daily_prices,
     seed_portfolio,
     seed_transaction,
@@ -40,7 +41,9 @@ use backend_rust::api_routes::backup::{BackupError, lock_response};
 use backend_rust::db::DbPool;
 use backend_rust::backup::export::{self as backup_export, DbFailure};
 use backend_rust::backup::restore::{self as backup_restore, ApplyError, Mode};
-use backend_rust::backup::{BackupConfig, MAX_BUNDLE_BYTES, MAX_BUNDLE_ROWS, parse_and_validate};
+use backend_rust::backup::{
+    BackupConfig, Bundle, MAX_BUNDLE_BYTES, MAX_BUNDLE_ROWS, parse_and_validate,
+};
 
 /// The session header the existing tests use to run as the caller they seeded.
 async fn client(pool: DbPool, user: i64) -> Client {
@@ -71,7 +74,7 @@ async fn capabilities_reports_the_limits_the_ui_must_respect() {
     let res = c.get("/api/backup/capabilities").header(session()).dispatch().await;
     assert_eq!(res.status(), Status::Ok);
     let body: Value = res.into_json().await.unwrap();
-    assert_eq!(body["schema_versions"], json!([1]));
+    assert_eq!(body["schema_versions"], json!([1, 2]));
     assert_eq!(body["allow_price_restore"], json!(false), "off by default");
     assert_eq!(body["max_bytes"], json!(8 * 1024 * 1024));
     assert_eq!(body["max_rows"], json!(50_000));
@@ -800,7 +803,7 @@ async fn no_preview_writes_anything_whether_it_succeeds_or_refuses() {
     let c = client(pool.clone(), user).await;
 
     let mut newer = bundle_value("Restored");
-    newer["schema_version"] = json!(2);
+    newer["schema_version"] = json!(3);
     let mut invalid = bundle_value("Restored");
     invalid["portfolios"][0]["assets"][0]["transactions"][0]["price"] = json!("not-a-number");
 
@@ -910,7 +913,7 @@ async fn a_bundle_from_a_newer_build_is_refused_by_preview() {
     let (pool, user) = db_with_user("a_bundle_from_a_newer_build_is_refused_by_preview").await;
     let c = client(pool, user).await;
     let mut b = bundle_value("x");
-    b["schema_version"] = json!(2);
+    b["schema_version"] = json!(3);
     let res = c
         .post("/api/backup/preview?mode=copy")
         .header(session())
@@ -920,7 +923,7 @@ async fn a_bundle_from_a_newer_build_is_refused_by_preview() {
         .await;
     assert_eq!(res.status(), Status::UnprocessableEntity);
     let body: Value = res.into_json().await.unwrap();
-    assert_eq!(body["accepted"], json!([1]));
+    assert_eq!(body["accepted"], json!([1, 2]));
 }
 
 #[tokio::test]
@@ -1057,7 +1060,7 @@ async fn preview_reports_the_price_section_and_warns_about_a_replace() {
         .await;
     assert_eq!(res.status(), Status::Ok);
     let body: Value = res.into_json().await.unwrap();
-    assert_eq!(body["schema_version"], 1);
+    assert_eq!(body["schema_version"], 2);
     assert_eq!(body["prices"], 1);
     let warnings = body["warnings"].as_array().unwrap();
     assert!(
@@ -1456,6 +1459,112 @@ async fn a_round_trip_carries_the_asset_types_the_app_actually_produces() {
     .map(|(t,)| t)
     .collect();
     assert_eq!(stored, vec!["CRYPTO", "MUTUAL_FUND"]);
+}
+
+/// A venue is part of an asset's identity, and the bundle is this app's documented
+/// recovery path — so a restore that drops `assets.exchange` silently un-identifies
+/// every holding it recovers. The loss was silent by construction: `BundleAsset` sets
+/// `additionalProperties: false` and had no `exchange` property, so nothing refused the
+/// omission and nothing carried the value.
+#[tokio::test]
+async fn a_venue_round_trips_through_export_and_restore() {
+    let (source, user) = db_with_user("a_venue_round_trips_through_export_and_restore").await;
+    let pid = seed_portfolio(&source, user, "Venue", "EUR").await;
+    let aid = seed_asset_currency(&source, pid, "VWCE", "Vanguard", "EUR").await;
+    sqlx::query("UPDATE assets SET isin = 'IE00BK5BQT80', exchange = 'XETR' WHERE id = $1")
+        .bind(aid)
+        .execute(&source)
+        .await
+        .unwrap();
+
+    let exported: String = {
+        let c = Client::tracked(build_rocket(source.clone(), user)).await.unwrap();
+        let path = format!("/api/backup/export?portfolio_ids={pid}");
+        c.get(&path).header(session()).dispatch().await.into_string().await.unwrap()
+    };
+    let json: Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(json["schema_version"], 2, "the writer emits v2: {exported}");
+    assert_eq!(json["portfolios"][0]["assets"][0]["exchange"], "XETR", "{exported}");
+
+    let (target, target_user) = db_with_user("target_a_venue_round_trips").await;
+    let c = Client::tracked(build_rocket(target.clone(), target_user)).await.unwrap();
+    let res = c.post("/api/backup/restore?mode=copy").header(session())
+        .header(rocket::http::ContentType::JSON).body(exported).dispatch().await;
+    let status = res.status();
+    let text = res.into_string().await.unwrap();
+    assert_eq!(status, Status::Ok, "a bundle the app exported must restore: {text}");
+
+    let stored: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT exchange, isin FROM assets WHERE symbol = 'VWCE'")
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(stored.0.as_deref(), Some("XETR"), "the venue must survive a bundle");
+    assert_eq!(stored.1.as_deref(), Some("IE00BK5BQT80"));
+}
+
+/// A `v1` bundle keeps restoring, and it keeps meaning "no venue": the upgrader runs
+/// and moves nothing, because `exchange` is nullable. `v1` is a released format, so
+/// every backup already downloaded must stay restorable.
+#[test]
+fn a_v1_bundle_still_parses_and_keeps_its_venues_null() {
+    let v1 = r#"{"format":"portfolio-prism-backup","schema_version":1,
+                 "created_at":"2026-01-01T00:00:00Z",
+                 "portfolios":[{"ref":"p1","name":"P","currency":"EUR","base_currency":"EUR",
+                   "assets":[{"ref":"a1","symbol":"AAA","name":"A",
+                     "asset_type":"STOCK","currency":"EUR","transactions":[]}]}],
+                 "prices":[]}"#;
+    let parsed = parse_and_validate(v1.as_bytes()).expect("a v1 bundle must still restore");
+    assert_eq!(parsed.schema_version, 2, "the upgrader runs and reports the current version");
+    assert_eq!(parsed.portfolios[0].assets[0].exchange, None);
+}
+
+/// `apply` does not trust its caller: `parse_and_validate` refuses a non-uppercase MIC,
+/// but a caller that reaches `apply` directly must not get a `500` from the
+/// `assets.exchange` CHECK. The write path's own rule (`normalise_mic`) is applied here
+/// too, exactly as the ISIN is upper-cased on the same insert.
+#[tokio::test]
+async fn apply_normalises_a_lowercase_venue_that_skipped_validation() {
+    let (pool, user) = db_with_user("apply_normalises_a_lowercase_venue_that_skipped_validation").await;
+    let mut bundle: Bundle = serde_json::from_str(&bundle_json("Venue")).unwrap();
+    bundle.portfolios[0].assets[0].exchange = Some("xetr".into());
+
+    backup_restore::apply(&pool, user, &bundle, Mode::Copy, false, &BackupConfig::default())
+        .await
+        .expect("a lowercase venue is normalised, not refused, on the way in");
+
+    let stored: (Option<String>,) = sqlx::query_as("SELECT exchange FROM assets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.0.as_deref(), Some("XETR"));
+}
+
+/// The refusing arm of the same second layer: an unknown MIC cannot be normalised, so
+/// `apply` abandons the transaction instead of letting the `assets.exchange` CHECK answer
+/// from inside the insert. The portfolio it had already written is part of what the
+/// rollback takes, which is the property this pins — the refused value is never a partial
+/// restore.
+#[tokio::test]
+async fn apply_refuses_an_unknown_venue_that_skipped_validation() {
+    let (pool, user) =
+        db_with_user("apply_refuses_an_unknown_venue_that_skipped_validation").await;
+    let mut bundle: Bundle = serde_json::from_str(&bundle_json("Venue")).unwrap();
+    bundle.portfolios[0].assets[0].exchange = Some("ZZZZ".into());
+
+    let err = backup_restore::apply(&pool, user, &bundle, Mode::Copy, false, &BackupConfig::default())
+        .await
+        .expect_err("an unknown MIC cannot be written");
+    assert!(matches!(err, ApplyError::Db(DbFailure::Other)), "{err:?}");
+
+    let (portfolios,): (i64,) = sqlx::query_as("SELECT count(*) FROM portfolios")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        portfolios, 0,
+        "the transaction that had already inserted the portfolio rolls back"
+    );
 }
 
 #[tokio::test]

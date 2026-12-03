@@ -1,8 +1,14 @@
 //! Generation of the committed JSON Schema artifact.
 //!
-//! `docs/backup-schema/v1.json` is produced by this code, not written by hand, so
-//! the artifact and the structs cannot drift. CI regenerates it and diffs it, the
-//! same way it does `docs/openapi/openapi.json`.
+//! `docs/backup-schema/v2.json` is produced by this code, not written by hand, so the
+//! artifact and the structs cannot drift. CI regenerates it and diffs it, the same way
+//! it does `docs/openapi/openapi.json`.
+//!
+//! `docs/backup-schema/v1.json` is **not** produced by this code any more. It is a
+//! released artifact, so it is frozen: [`the_frozen_v1_schema_is_unchanged`] pins its
+//! bytes by SHA-256. Regenerating it from the current structs would not update a
+//! document — it would rewrite history, because `v1` means the shape `v1` bundles
+//! actually have, not the shape this build happens to print.
 
 use crate::backup::Bundle;
 use schemars::generate::SchemaSettings;
@@ -26,17 +32,36 @@ pub fn document_json() -> String {
 mod tests {
     use super::*;
 
+    /// `v1.json` is history. It is no longer generated: `document_json()` renders the
+    /// *current* structs, and after `v2` that is a different shape. The pin is a hash,
+    /// taken at the commit where the byte-equality test was still green — so the freeze
+    /// happened at a verified point rather than a hopeful one. Do not regenerate this
+    /// file.
     #[test]
-    fn the_committed_schema_is_byte_identical_to_this_builds_output() {
-        // `--print-backup-schema` uses `println!`, so the committed file carries a
-        // trailing newline the serialiser does not produce. This is the drift
-        // guard the CI diff in Task 10 will depend on.
+    fn the_frozen_v1_schema_is_unchanged() {
+        const SHA256_V1: &str = "72157b32c907cd6147b24d15fa0668d588908462a379eebfd20b7182ee7702cb";
+        let digest = ring::digest::digest(
+            &ring::digest::SHA256,
+            include_bytes!("../../../docs/backup-schema/v1.json").as_slice(),
+        );
+        let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            include_str!("../../../docs/backup-schema/v1.json"),
+            hex, SHA256_V1,
+            "docs/backup-schema/v1.json is a released artifact: do not edit it"
+        );
+    }
+
+    #[test]
+    fn the_current_schema_is_byte_identical_to_this_builds_output() {
+        // `--print-backup-schema` uses `println!`, so the committed file carries a
+        // trailing newline the serialiser does not produce. This is the drift guard the
+        // CI diff in `.github/workflows/ci.yml` depends on.
+        assert_eq!(
+            include_str!("../../../docs/backup-schema/v2.json"),
             format!("{}\n", document_json()),
-            "docs/backup-schema/v1.json has drifted from the `Bundle` structs; regenerate it \
-             with `cargo run --bin backend_rust -- --print-backup-schema > \
-             ../docs/backup-schema/v1.json`"
+            "docs/backup-schema/v2.json has drifted; regenerate it with \
+             `cargo run --bin backend_rust -- --print-backup-schema > \
+             ../docs/backup-schema/v2.json`"
         );
     }
 
@@ -74,10 +99,10 @@ mod tests {
         assert_eq!(
             doc["required"],
             serde_json::json!(["format", "schema_version", "created_at", "portfolios"]),
-            "the root `required` set is part of v1's contract"
+            "the root `required` set is part of the current version's contract"
         );
         for def in ["BundlePortfolio", "BundleAsset", "BundleTransaction", "BundlePrice"] {
-            assert!(doc["$defs"].get(def).is_some(), "v1.json must define {def}");
+            assert!(doc["$defs"].get(def).is_some(), "the current artifact must define {def}");
         }
     }
 }

@@ -62,6 +62,7 @@ async fn a_mocked_close_prices_the_portfolio_so_the_success_path_is_hermetic_too
         sector: None,
         currency: "USD".to_string(),
         isin: None,
+        exchange: None,
     };
     let buy = Transaction {
         id: 1,
@@ -105,6 +106,7 @@ async fn test_multicurrency_asset_with_conversion() {
         sector: None,
         currency: "CHF".to_string(),
         isin: None,
+        exchange: None,
     };
     let tx = Transaction {
         id: 1,
@@ -143,6 +145,7 @@ async fn test_fallback_to_current_price_when_no_historical_data() {
         sector: None,
         currency: "USD".to_string(),
         isin: None,
+        exchange: None,
     };
     let tx = Transaction {
         id: 1,
@@ -204,6 +207,7 @@ async fn a_provider_outage_prices_from_the_stored_window_instead_of_zero() {
         sector: None,
         currency: "USD".to_string(),
         isin: None,
+        exchange: None,
     };
     let buy = Transaction {
         id: 1,

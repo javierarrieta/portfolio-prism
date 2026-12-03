@@ -2,7 +2,7 @@
 # The migration is the schema. This checks a Postgres database against it, and it pins
 # four things, because each one has a different way of going wrong silently:
 #
-#   1. every column's type and NOT NULL-ness (all 55 columns of the eight tables, 42 of
+#   1. every column's type and NOT NULL-ness (all 63 columns of the nine tables, 47 of
 #      them NOT NULL, not a sample — sqlx-postgres type-checks at run time, so a wrong
 #      column type is a request failing in production rather than a compile error, and a
 #      column made nullable is a `None` the Rust structs have no field for),
@@ -262,6 +262,23 @@ want_split_dedupe_index() {
   echo "ok   transactions.uq_split_asset_date = unique, partial on SPLIT, keyed on (asset_id, UTC day)"
 }
 
+# `assets.exchange` is stored uppercase, and this CHECK is the cheap half of the MIC rule —
+# the other half is the table lookup in `services::assets::insert`. Pinned by exact
+# definition for the reason `want_asset_symbol_index` states: a `\d` listing cannot tell a
+# case-folding CHECK from a membership CHECK.
+want_assets_exchange_check() {
+  local d
+  d=$(q "select coalesce(pg_get_constraintdef(oid), '') from pg_constraint
+          where conrelid = 'public.assets'::regclass and conname = 'assets_exchange_check'") \
+    || { echo "FAIL could not read assets_exchange_check from $DATABASE_URL"; exit 1; }
+  [ -n "$d" ] \
+    || { echo "FAIL assets has no exchange CHECK in $DATABASE_URL: migration 0007 has not been applied here"; exit 1; }
+  case "$d" in
+    *"upper(exchange)"*) echo "ok   assets.assets_exchange_check folds to upper(exchange)" ;;
+    *) echo "FAIL assets_exchange_check is '$d', expected the upper(exchange) form"; exit 1 ;;
+  esac
+}
+
 # The asset-identity index, pinned to its exact definition.
 #
 # Asset identity inside a portfolio is the rule the whole import path is written against,
@@ -337,6 +354,7 @@ want assets asset_type   text
 want assets sector       text
 want assets currency     text
 want assets isin         text
+want assets exchange     text
 want_notnull assets id
 want_notnull assets portfolio_id
 want_notnull assets symbol
@@ -435,6 +453,26 @@ want_notnull api_token label
 want_notnull api_token scopes
 want_notnull api_token created_at
 
+# --- asset_pricing_identity ----------------------------------------------------------
+# The resolution cache `0007` adds: which provider symbol an asset's identity resolved to.
+# `currency` is nullable because a resolver may know the symbol and not the currency, which
+# is a different state from "no resolution" (no row at all); the NOT NULLs are the columns
+# a row is meaningless without.
+want asset_pricing_identity asset_id        bigint
+want asset_pricing_identity provider        text
+want asset_pricing_identity provider_symbol text
+want asset_pricing_identity source          text
+want asset_pricing_identity currency        text
+want asset_pricing_identity resolved_at     date
+want_notnull asset_pricing_identity asset_id
+want_notnull asset_pricing_identity provider
+want_notnull asset_pricing_identity provider_symbol
+want_notnull asset_pricing_identity source
+want_notnull asset_pricing_identity resolved_at
+# One resolution per asset per provider is the shape every write path assumes: a second row
+# for the same pair would leave the reader picking one by row order.
+want_pk asset_pricing_identity "PRIMARY KEY (asset_id, provider)"
+
 # --- keys, identity, and the ledger -------------------------------------------------
 want_identity api_token    id
 want_identity agent_staged_batch id
@@ -462,6 +500,7 @@ want_unique api_token api_token_secret_hash_key "(secret_hash)"
 
 want_split_dedupe_index
 want_asset_symbol_index
+want_assets_exchange_check
 want_type_check
 want_status_check
 want_migration_ledger

@@ -23,7 +23,7 @@ pub const FORMAT_TAG: &str = "portfolio-prism-backup";
 /// literal, and `export::tests::the_written_schema_version_is_the_newest_accepted`
 /// fails if it is ever bumped on its own: a bundle this build writes must be a bundle
 /// this build can read back.
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// The schema versions this build accepts, oldest first.
 ///
@@ -31,13 +31,13 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 1;
 /// format change adds `v2.json`, adds the `v1 -> v2` upgrader, and *appends* `2` here.
 /// Replacing `1` with `2` would make every backup a user already downloaded
 /// unrestorable, and the newest-accepted check would still pass because it only looks
-/// at the newest — `accepted_versions_are_exactly_v1` is what fails if an old version
-/// disappears.
+/// at the newest — `accepted_versions_are_exactly_v1_and_v2` is what fails if an old
+/// version disappears.
 ///
-/// Written out rather than derived from `CURRENT_SCHEMA_VERSION`: `&[1,
-/// CURRENT_SCHEMA_VERSION]` is `[1, 1]` today, and a derived list is precisely how a
-/// bump would silently drop its predecessor.
-pub const ACCEPTED_VERSIONS: &[i64] = &[1];
+/// Written out rather than derived from `CURRENT_SCHEMA_VERSION`: a derived list has
+/// exactly one member, and a bump would silently drop its predecessor — which is the
+/// failure this list exists to prevent.
+pub const ACCEPTED_VERSIONS: &[i64] = &[1, 2];
 
 /// Application-level ceiling on an uploaded bundle, enforced **per route**: a
 /// handler opens its own stream with `data.open(MAX_BUNDLE_BYTES.bytes())` rather
@@ -160,6 +160,9 @@ pub struct BundleAsset {
     pub sector: Option<String>,
     pub currency: String,
     pub isin: Option<String>,
+    /// ISO 10383 MIC, uppercase. `v2` added it: a venue that does not survive a bundle is
+    /// not an identity, and a bundle is this app's documented recovery path.
+    pub exchange: Option<String>,
     pub transactions: Vec<BundleTransaction>,
 }
 
@@ -334,15 +337,27 @@ pub fn parse_and_validate(raw: &[u8]) -> Result<Bundle, BundleError> {
         ));
     }
 
-    let bundle: Bundle = serde_json::from_slice(raw)
+    // Read as a `Value` first, because the version has to be known before the current
+    // structs claim the input: a `v1` bundle is a `v1` bundle, and upgrading it is a
+    // step `upgrade_to_current` performs, not a side effect of an `Option` field
+    // deserialising to `None`.
+    let value: serde_json::Value = serde_json::from_slice(raw)
         .map_err(|e| BundleError::Unparseable(e.to_string()))?;
 
-    if bundle.format != FORMAT_TAG {
+    if value.get("format").and_then(|f| f.as_str()) != Some(FORMAT_TAG) {
         return Err(BundleError::NotABundle);
     }
-    if !ACCEPTED_VERSIONS.contains(&bundle.schema_version) {
-        return Err(BundleError::UnsupportedVersion { found: bundle.schema_version });
+    let Some(version) = value.get("schema_version").and_then(|v| v.as_i64()) else {
+        return Err(BundleError::Unparseable(
+            "`schema_version` is missing or is not an integer".to_string(),
+        ));
+    };
+    if !ACCEPTED_VERSIONS.contains(&version) {
+        return Err(BundleError::UnsupportedVersion { found: version });
     }
+
+    let bundle: Bundle = serde_json::from_value(upgrade_to_current(value, version))
+        .map_err(|e| BundleError::Unparseable(e.to_string()))?;
 
     let (errors, more) = collect(&bundle);
     if errors.is_empty() {
@@ -350,6 +365,19 @@ pub fn parse_and_validate(raw: &[u8]) -> Result<Bundle, BundleError> {
     } else {
         Err(BundleError::Invalid(errors, more))
     }
+}
+
+/// The upgrade seam. A `v1` bundle deserialises into the current structs unchanged,
+/// because `exchange` is nullable — but the dispatch must exist and be called, or the
+/// first real upgrade has nowhere to go (`restore.rs`'s `apply` says exactly this).
+/// It also rewrites `schema_version`, so what the restore reports and logs is the
+/// shape it is applying rather than the one the file arrived in.
+fn upgrade_to_current(mut value: serde_json::Value, from: i64) -> serde_json::Value {
+    if from < 2 {
+        // v1 -> v2: nothing to move. The venue did not exist, so it stays null.
+        value["schema_version"] = serde_json::json!(2);
+    }
+    value
 }
 
 /// Append one error, unless the report is already at its cap — in which case set
@@ -457,6 +485,21 @@ fn collect(bundle: &Bundle) -> (Vec<ValidationError>, bool) {
             }
             if a.currency.len() != 3 {
                 push(format!("{ap}.currency"), format!("{:?} is not a 3-letter currency code", a.currency));
+            }
+            // The venue is an ISO 10383 MIC, and `assets.exchange`'s CHECK stores only
+            // the uppercase spelling (`exchange IS NULL OR exchange = upper(exchange)`).
+            // Refusing a lowercase or unknown value here is what keeps a hand-edited
+            // bundle from reaching that CHECK as a `500`: a bad upload is a `422` with a
+            // path. The column is `TEXT` with no membership check, so the MIC table
+            // (`services::identity`) is the only venue vocabulary there is.
+            if let Some(mic) = &a.exchange
+                && (mic != &mic.to_ascii_uppercase()
+                    || !crate::services::identity::validate_mic(mic))
+            {
+                push(
+                    format!("{ap}.exchange"),
+                    format!("{mic:?} is not an uppercase ISO 10383 MIC"),
+                );
             }
             // A let-chain rather than two nested `if`s: clippy's
             // `collapsible_if` rejects the nested form on this toolchain.
@@ -673,8 +716,8 @@ mod tests {
     }
 
     #[test]
-    fn accepted_versions_are_exactly_v1() {
-        assert_eq!(ACCEPTED_VERSIONS, &[1]);
+    fn accepted_versions_are_exactly_v1_and_v2() {
+        assert_eq!(ACCEPTED_VERSIONS, &[1, 2]);
         assert_eq!(FORMAT_TAG, "portfolio-prism-backup");
     }
 
@@ -695,6 +738,7 @@ mod tests {
                     sector: None,
                     currency: "USD".into(),
                     isin: None,
+                    exchange: None,
                     transactions: vec![BundleTransaction {
                         r#type: "BUY".into(),
                         quantity: "1".into(),
@@ -711,6 +755,7 @@ mod tests {
                     sector: None,
                     currency: "USD".into(),
                     isin: None,
+                    exchange: None,
                     transactions: vec![],
                 },
             ],
@@ -833,6 +878,7 @@ mod tests {
             sector: None,
             currency: "USD".into(),
             isin: None,
+            exchange: None,
             transactions: txs,
         }
     }
@@ -955,6 +1001,30 @@ mod tests {
         // bug this constant now fixes.
         assert_eq!(KNOWN_ASSET_TYPES, ["STOCK", "CRYPTO", "ETF", "MUTUAL_FUND"]);
         assert_eq!(KNOWN_TRANSACTION_TYPES, ["BUY", "SELL", "SPLIT"]);
+    }
+
+    /// The venue has a vocabulary and a spelling, and `assets.exchange` enforces the
+    /// spelling with a `CHECK`. `collect` refuses both mistakes by path so an upload is
+    /// a `422` rather than a `500` from the constraint, and names the value it refused.
+    #[test]
+    fn a_venue_must_be_an_uppercase_known_mic() {
+        let with_mic = |mic: Option<&str>| {
+            let mut a = asset("a1", vec![]);
+            a.exchange = mic.map(str::to_string);
+            validate(&bundle(vec![port("p1", vec![a])]))
+        };
+
+        assert_eq!(with_mic(None), Vec::<ValidationError>::new(), "no venue is legal");
+        assert_eq!(with_mic(Some("XETR")), Vec::<ValidationError>::new());
+        for bad in ["xetr", "Xetr", "ZZZZ", ""] {
+            let errs = with_mic(Some(bad));
+            assert_eq!(errs.len(), 1, "{bad:?} -> {errs:?}");
+            assert_eq!(errs[0].path, "portfolios[0].assets[0].exchange");
+            assert!(
+                errs[0].reason.contains(&format!("{bad:?}")),
+                "the refused value is named: {errs:?}"
+            );
+        }
     }
 
     /// A SPLIT is a ratio, and the ordinary write path refuses one whose quantity or
@@ -1101,10 +1171,10 @@ mod tests {
     fn a_newer_schema_version_is_refused_naming_the_accepted_set() {
         // Review Focus #2.
         let mut b = bundle(vec![port("p1", vec![])]);
-        b.schema_version = 2;
+        b.schema_version = 3;
         let raw = serde_json::to_vec(&b).unwrap();
         match parse_and_validate(&raw) {
-            Err(BundleError::UnsupportedVersion { found: 2 }) => {}
+            Err(BundleError::UnsupportedVersion { found: 3 }) => {}
             other => panic!("expected UnsupportedVersion, got {other:?}"),
         }
     }
