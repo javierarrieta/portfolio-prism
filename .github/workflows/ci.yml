@@ -166,10 +166,12 @@ jobs:
         run: bash backend_rust/scripts/check_pricing_seam.sh
 
       - name: No-symbol pricing gate
-        # Static rule over `src/`: no price, rate or split-sync call may be handed
+        # Static rule over `src/`: no price or split-sync call may be handed
         # `asset.symbol`. The fallback legitimately reads the label, so the rule is
         # about the argument at the call, not the field — a label can name a different
         # instrument, and this is where a copy-paste regression would go unnoticed.
+        # `get_rate` is deliberately not gated: an FX pair is two currency codes and has
+        # no ISIN, so there is no resolved spelling to hand it (spec 5.4).
         # The script also fails when it inspected nothing, and when fewer than two call
         # sites resolve through `provider_symbols_for`, so it cannot pass vacuously.
         # tests/no_symbol_pricing_test.rs runs it against trees that must fail.

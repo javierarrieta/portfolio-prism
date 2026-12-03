@@ -469,7 +469,7 @@ stops fetching the label's chart."
 
 ```bash
 #!/usr/bin/env bash
-# Fails when a price, rate or split-sync call is handed `asset.symbol` directly.
+# Fails when a price or split-sync call is handed `asset.symbol` directly.
 #
 # The rule 1b establishes is not "never mention asset.symbol" — the fallback legitimately
 # reads it. It is "never hand it to a call that fetches market data": the resolved symbol comes
