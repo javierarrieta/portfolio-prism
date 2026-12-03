@@ -3,6 +3,11 @@
 - **Date:** 2026-12-01, rewritten 2026-12-02 after review round 2.
 - **Status:** Draft. Three decisions were taken on 2026-12-02 to close round 2's design holes;
   §14 lists what still blocks implementation.
+  **Slice 1a shipped 2026-12-02** (14 commits, `e09db93..b5f91df` on `feat/pricing-identity-1a`,
+  merged to `docs/pricing-identity-spec`): the column, the identity table, the resolver and its
+  adapter, the write-path wiring, the bundle `v2` and the repair command, with all eleven gates
+  green. Two statements below were corrected after it shipped — §5.1's route behaviour and
+  §5.3's `Retry-After` — because the code diverged from what this document predicted.
 - **Scope:** two PRs, **1a** (record identity) and **1b** (consume it), plus a later import
   UI. §13 is the landing order and is the authority on what belongs in which.
 - **Not a bug fix.** The defect that motivated this work shipped separately (PR #101) and
@@ -354,6 +359,15 @@ call the resolver with a one-element batch and map the outcome onto the route's 
 200/400/404. What the route does with `Ambiguous` is O8 (§14); until that is answered it keeps
 its current 404, and the *client* is shared regardless.
 
+**As shipped in 1a (2026-12-02), and it differs from this section's first draft.** The route
+delegates to the resolver and then keeps its **Yahoo fallback for every non-`Resolved` outcome**,
+`Ambiguous` included. A multi-listing ISIN therefore still answers 200 with Yahoo's first-search
+result rather than a 404 — which is also what the route did before (it picked `exchCode == "LX"`,
+then the first row, then fell through to Yahoo), so nothing got worse, but it is still a guess,
+just Yahoo's rather than OpenFIGI's. The `LX` pick is what 1a removed. O8 is consequently narrower
+than it looked: it is about the route's **response shape** (a `candidates` array, so a picker can
+show what the resolver actually found) and about the MCP tool — not about which client asks.
+
 `fx_symbol`'s `EURUSD=X` (`currency_service.rs:40`) does not move: it is existing behaviour, and
 the pair's provider form stays in `historical_prices` until the split.
 
@@ -403,7 +417,13 @@ the same egress. Three rules:
 - **a 429 must not fall through.** `lookup.rs:102-106` maps any non-2xx — 429 included — to
   `None`, and `resolve_isin` then tries a Yahoo search per ISIN, so a rate-limited reimport
   becomes 30 failed batches plus up to 300 searches each reported "not found". `RateLimited`
-  needs its own outcome with a backoff honouring `Retry-After`.
+  needs its own outcome, which 1a ships, carrying `Retry-After` when the provider sends it.
+  **What 1a does not do: act on it.** `resolve_many` iterates chunks with no sleep, so a
+  rate-limited repair over N assets issues N rapid requests, collects N `RateLimited` outcomes
+  and reports them — fail-safe, because nothing is written and a re-run is idempotent, but not
+  the backoff this paragraph asks for. The caller owns that: the repair command and the staging
+  pre-pass should sleep for `Retry-After` between chunks. Recorded as a gap rather than left as
+  an implied guarantee.
 
 Batching bounds the *repair script* and the staging pre-pass. It does not bound the per-save
 path: a single asset create resolves one ISIN. Slice 1a therefore does **not** fix reimport
@@ -490,7 +510,7 @@ exercise against that enum, not a replacement.
 | `NoUniversalId` | no ISIN, nothing to resolve | proceed, no identity row | label fallback (§5.4) | **unspecified** | **unspecified** |
 | `UnknownSymbol` | provider has never heard of it | proceed, no row | 422 via `missing.add_price()` | 404 today | `not_found` today |
 | `ProviderDown` | could not ask | proceed, no row | 503 | **unspecified** | **unspecified** |
-| `RateLimited` | asked, told to come back | backoff, then proceed without | 503 + `Retry-After` | **unspecified** | **unspecified** |
+| `RateLimited` | asked, told to come back | caller sleeps `Retry-After`, then proceeds without | 503 + `Retry-After` | **unspecified** | **unspecified** |
 
 `UnknownSymbol` must never be reported as `ProviderDown` — the inversion #92 removed.
 
@@ -640,11 +660,13 @@ runbook with its own outage window.
 
 **Four slices. The schema-risky one is last, and identity is recorded before it is consumed.**
 
-**Slice 1a — record identity.** `assets.exchange`, the ISIN index, `asset_pricing_identity`
-(§4), `IdentityResolver` + the `openfigi` adapter + `OPENFIGI_API_KEY`, `lookup.rs` delegating
-to it, the MIC table, `insert_with_identity` with resolution in the callers' pre-pass, the
-bundle `v2` (D10), the repair script, and the 1a tests (§9). **No read-path change**: nothing
-that prices today prices differently, so a revert costs nothing but an unused column and table.
+**Slice 1a — record identity. SHIPPED 2026-12-02** (`e09db93..b5f91df`). `assets.exchange`,
+the ISIN index, `asset_pricing_identity` (§4), `IdentityResolver` + the `openfigi` adapter +
+`OPENFIGI_API_KEY`, `lookup.rs` delegating to it, the MIC table, `insert_with_identity` with
+resolution in the callers' pre-pass, the bundle `v2` (D10), the repair command, and the 1a
+tests (§9). **No read-path change**: nothing that prices today prices differently, so a revert
+costs nothing but an unused column and table. What it bought is that the instrument is recorded
+correctly and survives a restore — not a change any user can see.
 
 **Slice 1b — consume identity.** `sync_splits_for_asset`'s signature, the `stats_engine`
 translation map, §5.4's call sites, the §5.4 fallback rule, `check_no_symbol_pricing.sh` and its
