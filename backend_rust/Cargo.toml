@@ -31,4 +31,8 @@ rmcp = { version = "3.11.0", features = ["server-side-http", "transport-streamab
 http = "1"
 http-body-util = "0.1.5"
 bytes = "1.12.2"
+# Already in the tree via `rmcp`, so this adds a declaration, not a crate — the same
+# reasoning as `ring` below. An `async fn` in a trait is not `dyn`-safe without it, and
+# `services::identity::IdentityResolver` is injected as an `Arc<dyn IdentityResolver>`.
+async-trait = "0.1"
 ring = "0.17"
