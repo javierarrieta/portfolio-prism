@@ -102,10 +102,17 @@ fn result_from_outcome(
     match outcome? {
         ResolveOutcome::Resolved {
             provider_symbol,
+            ticker,
             name,
             security_type,
         } => Some(AssetLookupResult {
-            symbol: provider_symbol,
+            // The label, not the provider spelling. `symbol` is what pre-fills the
+            // create-asset form and becomes `assets.symbol`, which D1 calls the human
+            // label; the venue-suffixed spelling belongs to
+            // `asset_pricing_identity.provider_symbol`, which the write path derives from
+            // the same outcome. Answering `VWCE.DE` here would store a provider spelling as
+            // a user's label, and the old route answered `VWCE`.
+            symbol: ticker.unwrap_or(provider_symbol),
             // The resolver carries the provider's name, so the route keeps answering with
             // it. The ISIN is the fallback only for a record the provider left nameless —
             // never the normal answer, which would print `IE00BK5BQT80` in place of
@@ -267,12 +274,20 @@ fn isin_check_digit(body: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::identity::{Candidate, FakeResolver};
+    // `FakeResolver` is `#[cfg(debug_assertions)]` — a test double must not be reachable
+    // from a release build — so the tests that build one are gated the same way, and this
+    // module still compiles under `cargo test --release`. `services::identity`'s own test
+    // module states the invariant; this one keeps it.
+    #[cfg(debug_assertions)]
+    use crate::services::identity::FakeResolver;
+    #[cfg(debug_assertions)]
+    use crate::services::identity::Candidate;
 
     /// What the resolver answers for one ISIN, without the Yahoo fallback that a full
     /// `resolve_isin` call would invoke. The tests below use this wherever the outcome is
     /// not `Resolved`, because the fallback is a live HTTP call to `query1.finance.yahoo.com`
     /// and a unit test must not reach a provider to learn what a 404 means.
+    #[cfg(debug_assertions)]
     async fn resolver_outcome(r: &FakeResolver, isin: &'static str) -> Option<ResolveOutcome> {
         r.resolve_many(&[ResolveQuery { isin, mic: None }])
             .await
@@ -280,6 +295,7 @@ mod tests {
             .next()
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn the_route_and_the_resolver_agree_on_an_ambiguous_isin() {
         // O8 is unanswered, so the route keeps today's 404 — but it must reach that answer
@@ -312,12 +328,14 @@ mod tests {
         assert!(result_from_outcome("IE00BK5BQT80", None).is_none(), "an empty batch is no answer either");
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn a_resolved_isin_keeps_the_route_shape() {
         let r = FakeResolver::new(vec![(
             vec!["US0378331005"],
             ResolveOutcome::Resolved {
                 provider_symbol: "AAPL".into(),
+                ticker: Some("AAPL".into()),
                 name: Some("Apple Inc".into()),
                 security_type: Some("Common Stock".into()),
             },
@@ -328,6 +346,56 @@ mod tests {
         assert_eq!(out.asset_type, "STOCK");
     }
 
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn a_venue_suffixed_listing_answers_its_bare_ticker() {
+        // D1: `symbol` is the human label the create-asset form pre-fills, and it becomes
+        // `assets.symbol`. For a Xetra listing OpenFIGI's ticker is `VWCE` and the venue
+        // dialect is `VWCE.DE`; pre-filling the suffixed spelling would store a provider
+        // spelling as a user's label. The old route answered the ticker.
+        let r = FakeResolver::new(vec![(
+            vec!["IE00BK5BQT80"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "VWCE.DE".into(),
+                ticker: Some("VWCE".into()),
+                name: Some("Vanguard FTSE All-World".into()),
+                security_type: Some("ETF".into()),
+            },
+        )]);
+        let out = resolve_isin("IE00BK5BQT80", &r).await.expect("resolved");
+        assert_eq!(out.symbol, "VWCE", "the label, not the provider's spelling");
+
+        // The other half of D1, from the same scripted outcome: the write path stores the
+        // suffixed spelling in `asset_pricing_identity.provider_symbol`, and it reads the
+        // field this outcome carries. `tests/write_seam_test.rs`
+        // (`the_label_prefilled_and_the_provider_symbol_stored_are_the_two_d1_values`)
+        // pins the stored row over a real POST.
+        let outcome = resolver_outcome(&r, "IE00BK5BQT80").await.expect("one outcome");
+        let ResolveOutcome::Resolved { provider_symbol, .. } = outcome else {
+            panic!("scripted to resolve");
+        };
+        assert_eq!(provider_symbol, "VWCE.DE", "the write path's value, unchanged");
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn a_listing_with_no_ticker_falls_back_to_the_provider_symbol() {
+        // `Resolved` only exists for a record with a ticker, so this is defensive: the label
+        // must never be empty, and the provider spelling is the best available answer.
+        let r = FakeResolver::new(vec![(
+            vec!["US0378331005"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "VWCE.DE".into(),
+                ticker: None,
+                name: None,
+                security_type: None,
+            },
+        )]);
+        let out = resolve_isin("US0378331005", &r).await.expect("resolved");
+        assert_eq!(out.symbol, "VWCE.DE");
+    }
+
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn a_fund_keeps_its_asset_type_through_the_resolver() {
         // The mapping moved out of the deleted client without changing: a resolved ETF or
@@ -337,6 +405,7 @@ mod tests {
             vec!["IE00BK5BQT80"],
             ResolveOutcome::Resolved {
                 provider_symbol: "VWCE.DE".into(),
+                ticker: Some("VWCE".into()),
                 name: Some("Vanguard FTSE All-World".into()),
                 security_type: Some("ETF".into()),
             },
@@ -345,12 +414,14 @@ mod tests {
         assert_eq!(out.asset_type, "ETF");
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn a_record_with_no_name_is_named_by_its_isin() {
         let r = FakeResolver::new(vec![(
             vec!["US0378331005"],
             ResolveOutcome::Resolved {
                 provider_symbol: "AAPL".into(),
+                ticker: Some("AAPL".into()),
                 name: None,
                 security_type: None,
             },

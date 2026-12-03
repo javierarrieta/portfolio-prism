@@ -145,6 +145,13 @@ pub struct Candidate {
 pub enum ResolveOutcome {
     Resolved {
         provider_symbol: String,
+        /// The provider's bare ticker — the human label the route pre-fills, as opposed to
+        /// `provider_symbol`, which is the same ticker in the venue's dialect. The two are
+        /// not interchangeable: `assets.symbol` is the human label (D1) and
+        /// `asset_pricing_identity.provider_symbol` is the derived spelling, so pre-filling
+        /// `VWCE.DE` where the route used to answer `VWCE` stores a provider spelling as a
+        /// label. `None` when the record carried no ticker.
+        ticker: Option<String>,
         /// The provider's display name. `GET /api/assets/lookup` answers with it today and
         /// must keep doing so — it must not start answering with the ISIN instead.
         name: Option<String>,
@@ -242,18 +249,18 @@ pub fn offline_identity_resolver() -> std::sync::Arc<dyn IdentityResolver> {
 
 const OPENFIGI_MAPPING_URL: &str = "https://api.openfigi.com/v3/mapping";
 
-/// Ten seconds, the timeout the lookup route already puts on this host
-/// (`api_routes/lookup.rs`). A resolve that hangs is a create that hangs, and the write
-/// path holds the pool while it waits.
+/// Ten seconds, the timeout the lookup route used to put on this host itself
+/// (`api_routes/lookup.rs`), before it delegated here. A resolve that hangs is a create that
+/// hangs, and the write path holds the pool while it waits.
 const OPENFIGI_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// OpenFIGI's `/v3/mapping`. Batches 10 ISINs per request anonymous and 100 with a key
 /// (measured 2026-12-01, §5.3), and never maps a 429 to "not found" — the habit
-/// `api_routes/lookup.rs` has today, which turns a rate-limited reimport into 300 "unknown
-/// symbol" answers.
+/// `api_routes/lookup.rs` had when it ran its own client, which turned a rate-limited
+/// reimport into 300 "unknown symbol" answers.
 ///
-/// One client, not two: the lookup route is meant to delegate here rather than keep its own
-/// (§5.1), so this is the only place the request is built.
+/// One client, not two: the lookup route delegates here rather than keep its own (§5.1), so
+/// this is the only place the request is built.
 pub struct OpenFigiResolver {
     client: reqwest::Client,
     api_key: Option<String>,
@@ -439,6 +446,7 @@ fn outcome_for(records: &[FigiRecord], mic: Option<&str>) -> ResolveOutcome {
     {
         return ResolveOutcome::Resolved {
             provider_symbol,
+            ticker: selected[0].ticker.clone(),
             name: selected[0].name.clone(),
             security_type: selected[0].security_type.clone(),
         };
@@ -521,10 +529,10 @@ mod tests {
     async fn a_single_listing_resolves_without_a_venue() {
         let r = FakeResolver::new(vec![(
             vec!["US0378331005"],
-            ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), name: None, security_type: None },
+            ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), ticker: None, name: None, security_type: None },
         )]);
         let out = r.resolve_many(&[query("US0378331005", None)]).await;
-        assert_eq!(out, vec![ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), name: None, security_type: None }]);
+        assert_eq!(out, vec![ResolveOutcome::Resolved { provider_symbol: "AAPL".into(), ticker: None, name: None, security_type: None }]);
     }
 
     #[cfg(debug_assertions)]
@@ -546,7 +554,7 @@ mod tests {
     #[tokio::test]
     async fn one_outcome_per_query_in_order() {
         let r = FakeResolver::new(vec![
-            (vec!["A"], ResolveOutcome::Resolved { provider_symbol: "A.X".into(), name: None, security_type: None }),
+            (vec!["A"], ResolveOutcome::Resolved { provider_symbol: "A.X".into(), ticker: None, name: None, security_type: None }),
             (vec!["B"], ResolveOutcome::UnknownSymbol),
         ]);
         let out = r.resolve_many(&[query("A", None), query("B", None)]).await;
@@ -561,7 +569,7 @@ mod tests {
         // scripted must not depend on the string.
         let r = FakeResolver::new(vec![(
             vec!["A"],
-            ResolveOutcome::Resolved { provider_symbol: "A.X".into(), name: None, security_type: None },
+            ResolveOutcome::Resolved { provider_symbol: "A.X".into(), ticker: None, name: None, security_type: None },
         )]);
         let out = r.resolve_many(&[query("ZZ0000000000", None)]).await;
         assert!(matches!(out[0], ResolveOutcome::UnknownSymbol));
@@ -625,6 +633,7 @@ mod tests {
             outcome_for(&records, Some("XETR")),
             ResolveOutcome::Resolved {
                 provider_symbol: "VWCE.DE".into(),
+                ticker: Some("VWCE".into()),
                 name: Some("Vanguard FTSE All-World".into()),
                 security_type: None,
             },
@@ -655,6 +664,7 @@ mod tests {
             outcome_for(&records, None),
             ResolveOutcome::Resolved {
                 provider_symbol: "VWCE.DE".into(),
+                ticker: Some("VWCE".into()),
                 name: Some("Vanguard FTSE All-World".into()),
                 security_type: None,
             },
@@ -672,6 +682,7 @@ mod tests {
             outcome_for(&[listing], None),
             ResolveOutcome::Resolved {
                 provider_symbol: "VWCE.DE".into(),
+                ticker: Some("VWCE".into()),
                 name: Some("Vanguard FTSE All-World".into()),
                 security_type: Some("ETF".into()),
             },

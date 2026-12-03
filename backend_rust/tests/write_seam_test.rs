@@ -484,6 +484,7 @@ async fn a_successful_resolution_writes_the_identity_row() {
         vec!["IE00BK5BQT80"],
         ResolveOutcome::Resolved {
             provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
             name: None,
             security_type: None,
         },
@@ -525,6 +526,77 @@ async fn a_successful_resolution_writes_the_identity_row() {
             "isin+venue".to_string(),
         )
     );
+}
+
+/// D1's two values, produced from one resolution, over a real POST.
+///
+/// `GET /api/assets/lookup` pre-fills the create-asset form, so whatever it answers as
+/// `symbol` becomes `assets.symbol`, which D1 calls the human label. The create's write path
+/// resolves the same ISIN again and stores the provider's spelling in
+/// `asset_pricing_identity.provider_symbol`. For a Xetra listing those are `VWCE` and
+/// `VWCE.DE`, and this test exists to keep them from collapsing into one another: a route
+/// that answered the suffixed spelling puts a provider dialect in a user's label, and a
+/// write path that stored the label would key `historical_prices` by a string no provider
+/// serves.
+#[tokio::test]
+async fn the_label_prefilled_and_the_provider_symbol_stored_are_the_two_d1_values() {
+    let (pool, user) = db_with_user("d1_two_values").await;
+    let port = seed_portfolio(&pool, user, "D1", "EUR").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: Some("Vanguard FTSE All-World".into()),
+            security_type: Some("ETF".into()),
+        },
+    )]);
+    let client = Client::tracked(build_rocket_with_identity(pool.clone(), user, resolver))
+        .await
+        .unwrap();
+
+    // 1. What the form pre-fills.
+    let lookup = client
+        .get("/api/assets/lookup?isin=IE00BK5BQT80")
+        .dispatch()
+        .await;
+    assert_eq!(lookup.status(), Status::Ok);
+    let answered: serde_json::Value =
+        serde_json::from_str(&lookup.into_string().await.unwrap()).expect("the lookup is JSON");
+    assert_eq!(answered["symbol"], "VWCE", "the label, not Xetra's spelling");
+    assert_eq!(answered["asset_type"], "ETF");
+
+    // 2. The user submits the pre-filled label, and the write path stores the derived
+    //    spelling beside it.
+    let resp = client
+        .post(format!("/api/portfolios/{port}/assets"))
+        .header(ContentType::JSON)
+        .body(r#"{"symbol":"VWCE","name":"Vanguard FTSE All-World","asset_type":"ETF","currency":"EUR","isin":"IE00BK5BQT80","exchange":"XETR"}"#)
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let created: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).expect("the response is JSON");
+    let asset_id = created["id"]
+        .as_i64()
+        .expect("the create answer carries the new asset's id");
+
+    let label: String = sqlx::query_scalar("SELECT symbol FROM assets WHERE id = $1")
+        .bind(asset_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the asset exists");
+    let provider_symbol: String = sqlx::query_scalar(
+        "SELECT provider_symbol FROM asset_pricing_identity WHERE asset_id = $1",
+    )
+    .bind(asset_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the identity row exists");
+
+    assert_eq!(label, "VWCE");
+    assert_eq!(provider_symbol, "VWCE.DE");
+    assert_ne!(label, provider_symbol, "D1 keeps these two distinct");
 }
 
 /// §7's import column: a resolution failure is not a write failure.

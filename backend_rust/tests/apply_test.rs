@@ -890,6 +890,7 @@ async fn a_staged_apply_records_the_identity_it_resolved() {
         vec!["IE00B4L5Y983"],
         ResolveOutcome::Resolved {
             provider_symbol: "IWDA.AS".into(),
+            ticker: Some("IWDA".into()),
             name: None,
             security_type: None,
         },
