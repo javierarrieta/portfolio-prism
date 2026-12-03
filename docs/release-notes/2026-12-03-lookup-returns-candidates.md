@@ -12,12 +12,20 @@ It now leaves both fields empty and says so, naming the count:
 > This ISIN is listed 179 times (VWCE.DE, VWCE.F, VWCE.AS, …) — a listing must be chosen.
 > The listing picker is not built yet, so enter the symbol directly.
 
+**Editing the ISIN after a lookup clears what the previous one filled.** Look up
+`US0378331005`, then change the ISIN to a fund with several listings: Symbol and Name empty
+themselves, because the alternative was keeping `AAPL` beside `IE00BK5BQT80` and letting Save
+store the pair. The same happens for an ISIN neither provider knows.
+
 **A single-listing ISIN behaves exactly as before.** `US0378331005` still fills Symbol, Name
 and Asset Type, in the same three fields, from the same provider data.
 
 **The picker is slice 2.** Neither surface offers a list to click yet: the answer carries the
 candidates, the UI does not render them. Until it does, the symbol is typed in, and the
-message says that.
+message says that. Two things the picker will have to settle: a candidate carries
+`provider_symbol` (`VWCE.DE`) and no human label, so it has to produce one, and
+`exch_code` is OpenFIGI's exchange code rather than a MIC, so a chosen venue cannot be written
+as one without a mapping.
 
 ## What changed for the API
 
@@ -63,7 +71,12 @@ them as non-null strings has to handle null now.
 
 No migration, no new environment variable, no schema change: `sqlx::migrate!` finds nothing to
 do and the `.sqlx/` prepare cache is untouched because no query changed. Roll the backend image
-and the frontend together. Neither order crashes: a stale frontend fills nothing from an
-ambiguous answer and blocks Save with no explanation, and the new frontend against the old
-backend sees no `candidates` and reports the ISIN as not found. Both are wrong quietly rather
-than loudly, which is the reason to ship them as one release.
+and the frontend together, backend first. Neither order crashes, and neither is a state to run
+in for long:
+
+- **New frontend, old backend.** The old backend answers an ambiguous ISIN with Yahoo's first
+  search hit — a non-null `symbol` — and no `candidates` field. The new frontend cannot tell
+  that answer from a resolution, so it pre-fills that listing and Save stores it. Silently: the
+  wrong instrument, with no message. (`result?.candidates ?? []` only keeps it from throwing.)
+- **Old frontend, new backend.** The ambiguous answer carries three nulls and the new field,
+  so the old form fills nothing and blocks Save without saying why.

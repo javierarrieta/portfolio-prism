@@ -27,7 +27,7 @@ use backend_rust::models::TxType;
 use backend_rust::schemas::{AssetCreate, TransactionCreate};
 use backend_rust::services::assets;
 use backend_rust::services::error::WriteError;
-use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
+use backend_rust::services::identity::{Candidate, FakeResolver, ResolveOutcome};
 use backend_rust::services::transactions;
 
 use common::{build_rocket_with_identity, db_with_user, seed_portfolio};
@@ -627,4 +627,54 @@ async fn a_provider_outage_still_creates_the_asset_without_an_identity_row() {
         .await
         .unwrap();
     assert_eq!(n, 0);
+}
+
+/// O8 at the HTTP surface: an ISIN with several listings is a `200` carrying the candidates
+/// and no symbol.
+///
+/// The status decision is a one-line `match` on `IsinLookup::into_body`, and the unit tests in
+/// `api_routes::lookup` pin the mapping — but not the wire status, because
+/// `tests/auth_test.rs` only ever asserts this route's `401`: it is excluded from the
+/// authenticated sweep precisely because reaching its handler can make a live provider call.
+/// So this is the only place the status for an ambiguous ISIN is pinned end to end. A `404`
+/// here is what the route answered before O8 (after trying Yahoo); a `200` with a symbol is
+/// the guess O8 removes.
+#[tokio::test]
+async fn an_ambiguous_isin_answers_200_with_its_candidates_and_no_symbol() {
+    let (pool, user) = db_with_user("ambiguous_lookup_200").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Ambiguous(vec![
+            Candidate {
+                provider_symbol: "VWCE.DE".into(),
+                exch_code: "GY".into(),
+                name: "Vanguard FTSE All-World".into(),
+            },
+            Candidate {
+                provider_symbol: "VWCE.F".into(),
+                exch_code: "GF".into(),
+                name: "Vanguard FTSE All-World".into(),
+            },
+        ]),
+    )]);
+    let client = Client::tracked(build_rocket_with_identity(pool, user, resolver))
+        .await
+        .unwrap();
+
+    let resp = client
+        .get("/api/assets/lookup?isin=IE00BK5BQT80")
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "several listings is an answer, not a 404");
+    let answered: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).expect("the lookup is JSON");
+    assert_eq!(
+        answered["symbol"],
+        serde_json::Value::Null,
+        "nothing may be picked for the caller: {answered}"
+    );
+    assert_eq!(answered["name"], serde_json::Value::Null);
+    assert_eq!(answered["asset_type"], serde_json::Value::Null);
+    assert_eq!(answered["candidates"][0]["provider_symbol"], "VWCE.DE");
+    assert_eq!(answered["candidates"][1]["exch_code"], "GF");
 }

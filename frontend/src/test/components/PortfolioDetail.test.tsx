@@ -56,6 +56,26 @@ const emptyTaxSummary: TaxSummary = {
 
 const noop = async () => {}
 
+/** The ambiguous answer the route gives for a multi-listing ISIN: three nulls and the list. */
+const ambiguousLookupBody = () => ({
+  symbol: null,
+  name: null,
+  asset_type: null,
+  candidates: [
+    { provider_symbol: 'VWCE.DE', exch_code: 'GY', name: 'Vanguard FTSE All-World' },
+    { provider_symbol: 'VWCE.F', exch_code: 'GF', name: 'Vanguard FTSE All-World' },
+    { provider_symbol: 'VWCE.AS', exch_code: 'NA', name: 'Vanguard FTSE All-World' },
+  ],
+})
+
+/** The add-asset modal's inputs carry no `htmlFor`, so the label's own group is walked. */
+function formInputFor(label: string): HTMLInputElement {
+  const labelEl = Array.from(document.querySelectorAll('.form-group label')).find(el =>
+    el.textContent?.startsWith(label)
+  )
+  return labelEl?.parentElement?.querySelector('input') as HTMLInputElement
+}
+
 describe('PortfolioDetail', () => {
   it('shows "Log Transaction" button when assets exist', () => {
     render(
@@ -617,16 +637,7 @@ describe('PortfolioDetail', () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({
-        symbol: null,
-        name: null,
-        asset_type: null,
-        candidates: [
-          { provider_symbol: 'VWCE.DE', exch_code: 'GY', name: 'Vanguard FTSE All-World' },
-          { provider_symbol: 'VWCE.F', exch_code: 'GF', name: 'Vanguard FTSE All-World' },
-          { provider_symbol: 'VWCE.AS', exch_code: 'NA', name: 'Vanguard FTSE All-World' },
-        ],
-      }),
+      json: async () => ambiguousLookupBody(),
     } as Response)
     vi.stubGlobal('fetch', fetchMock)
 
@@ -659,14 +670,58 @@ describe('PortfolioDetail', () => {
       expect(String(fetchMock.mock.calls[0][0])).toContain('/api/assets/lookup?isin=IE00BK5BQT80')
 
       // Neither the symbol nor the name is filled, and the ISIN the user typed is kept.
-      const inputFor = (label: string) => {
-        const labelEl = Array.from(document.querySelectorAll('.form-group label')).find(el =>
-          el.textContent?.startsWith(label)
-        )
-        return labelEl?.parentElement?.querySelector('input') as HTMLInputElement
-      }
-      expect(inputFor('Symbol').value).toBe('')
-      expect(inputFor('Name').value).toBe('')
+      expect(formInputFor('Symbol').value).toBe('')
+      expect(formInputFor('Name').value).toBe('')
+      expect(isinInput.value).toBe('IE00BK5BQT80')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('clears the symbol an earlier lookup filled when the next ISIN is ambiguous', async () => {
+    // Two lookups in one form, which the fresh-form test above cannot see. The submit guard is
+    // `if (!assetForm.symbol || !assetForm.name) return;`, so a pair left over from a previous
+    // lookup both keeps Save enabled and pairs it with the new ISIN: `IE00BK5BQT80` stored
+    // under `AAPL`, silently, which is the failure this whole change exists to remove.
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const body = String(input).includes('US0378331005')
+        ? { symbol: 'AAPL', name: 'Apple Inc.', asset_type: 'STOCK', candidates: [] }
+        : ambiguousLookupBody()
+      return { ok: true, status: 200, json: async () => body } as Response
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      render(
+        <PortfolioDetail
+          portfolio={{ ...mockPortfolio, assets: [] }}
+          taxSummary={emptyTaxSummary}
+          onAddAsset={noop}
+          onDeleteAsset={noop}
+          onDeletePortfolio={noop}
+          onFetchPortfolioData={noop}
+          onAddTransaction={noop}
+          strategy="FIFO"
+          setStrategy={() => {}}
+          thresholdDays={30}
+          setThresholdDays={() => {}}
+        />
+      )
+
+      fireEvent.click(screen.getByText('Add Asset Symbol'))
+      const isinInput = screen.getByPlaceholderText('e.g. US0378331005') as HTMLInputElement
+
+      // 1. One listing: the form fills, as it always has.
+      fireEvent.change(isinInput, { target: { value: 'US0378331005' } })
+      await waitFor(() => expect(formInputFor('Symbol').value).toBe('AAPL'))
+      expect(formInputFor('Name').value).toBe('Apple Inc.')
+
+      // 2. The human edits the ISIN to one with several listings. The pair from step 1 must
+      //    not survive it: nothing was chosen for this ISIN, so nothing may be offered.
+      fireEvent.change(isinInput, { target: { value: 'IE00BK5BQT80' } })
+      await waitFor(() => expect(screen.getByText(/listed 3 times/i)).toBeVisible())
+      expect(formInputFor('Symbol').value).toBe('')
+      expect(formInputFor('Name').value).toBe('')
       expect(isinInput.value).toBe('IE00BK5BQT80')
     } finally {
       vi.unstubAllGlobals()

@@ -13,6 +13,7 @@ import { parseDecimal } from '../utils/csvValidator';
 import { apiFetch } from '../utils/apiFetch';
 import CsvImportModal from './CsvImportModal';
 import { formatDate } from '../utils/dates';
+import type { components } from '../types/api';
 
 export interface CreateTxPayload {
   type: TransactionType;
@@ -36,25 +37,14 @@ function detectCurrencyFromSymbol(symbol: string): string {
   return 'USD';
 }
 
-interface LookupCandidate {
-  provider_symbol: string;
-  exch_code: string;
-  name: string;
-}
-
 /**
- * `GET /api/assets/lookup` answers two different things, and the difference is the point:
- * exactly one listing (the three fields are set, `candidates` is empty) or several
- * (`symbol`, `name` and `asset_type` are null and `candidates` lists them). The route used to
- * answer a guessed symbol for a multi-listing ISIN; it now says how many there are and leaves
- * the choice to the caller.
+ * The route's own schema, imported rather than restated: a local copy drifted from the
+ * generated one as soon as the body changed shape (`asset_type` is required-and-nullable here
+ * versus optional-and-nullable there), and the two answers the route gives are exactly what
+ * this module has to tell apart — one listing (the three fields set, `candidates` empty) or
+ * several (`symbol`, `name` and `asset_type` null and `candidates` listing them).
  */
-interface LookupResult {
-  symbol: string | null;
-  name: string | null;
-  asset_type: string | null;
-  candidates: LookupCandidate[];
-}
+type LookupResult = components['schemas']['AssetLookupResult'];
 
 async function lookupIsin(isin: string): Promise<LookupResult | null> {
   try {
@@ -186,17 +176,25 @@ export default function PortfolioDetail({
         currency: portfolio.currency,
         isin: upper,
       }));
-    } else if (candidates.length > 0) {
-      // Several listings, and the API named them instead of picking one. Pre-filling any of
-      // them would be a guess made here rather than by the API, so the form stays empty and
-      // the message says why. The picker that lets one be chosen is slice 2; until it ships,
-      // the symbol has to be typed in.
-      const shown = candidates.slice(0, 3).map(c => c.provider_symbol).join(', ');
-      setLookupError(
-        `This ISIN is listed ${candidates.length} times (${shown}${candidates.length > 3 ? ', …' : ''}) — a listing must be chosen. The listing picker is not built yet, so enter the symbol directly.`
-      );
     } else {
-      setLookupError('ISIN not found. You can enter a symbol directly.');
+      // Neither an ambiguous ISIN nor an unknown one may keep the symbol and name a previous
+      // lookup filled. Submit is enabled by those two fields, so a stale pair would save
+      // `IE00BK5BQT80` under `AAPL` — a wrong instrument, stored silently, which is the
+      // failure this change exists to remove. Only `isin` survives: typing it is what
+      // triggered the lookup.
+      setAssetForm(prev => ({ ...prev, symbol: '', name: '' }));
+      if (candidates.length > 0) {
+        // Several listings, and the API named them instead of picking one. Pre-filling any of
+        // them would be a guess made here rather than by the API, so the form stays empty and
+        // the message says why. The picker that lets one be chosen is slice 2; until it ships,
+        // the symbol has to be typed in.
+        const shown = candidates.slice(0, 3).map(c => c.provider_symbol).join(', ');
+        setLookupError(
+          `This ISIN is listed ${candidates.length} times (${shown}${candidates.length > 3 ? ', …' : ''}) — a listing must be chosen. The listing picker is not built yet, so enter the symbol directly.`
+        );
+      } else {
+        setLookupError('ISIN not found. You can enter a symbol directly.');
+      }
     }
     setIsLookingUp(false);
   };
