@@ -42,6 +42,11 @@
         "ordinal": 7,
         "name": "isin",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "exchange",
+        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -63,6 +68,7 @@
       false,
       true,
       false,
+      true,
       true
     ]
   },

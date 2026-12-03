@@ -1397,6 +1397,10 @@
           "currency": {
             "type": "string"
           },
+          "exchange": {
+            "type": "string",
+            "nullable": true
+          },
           "id": {
             "type": "integer",
             "format": "int64"

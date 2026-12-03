@@ -49,6 +49,7 @@ fn fixture_asset() -> Asset {
         sector: None,
         currency: "USD".to_string(),
         isin: None,
+        exchange: None,
     }
 }
 

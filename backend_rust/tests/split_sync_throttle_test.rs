@@ -59,6 +59,7 @@ fn asset(id: i64, portfolio_id: i64) -> Asset {
         sector: None,
         currency: "USD".to_string(),
         isin: None,
+        exchange: None,
     }
 }
 

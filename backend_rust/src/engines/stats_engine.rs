@@ -354,6 +354,7 @@ mod tests {
             sector: None,
             currency: "USD".to_string(),
             isin: None,
+            exchange: None,
         }
     }
 
@@ -454,6 +455,7 @@ mod tests {
             sector: None,
             currency: "USD".to_string(),
             isin: None,
+            exchange: None,
         };
         let buy = Transaction {
             id: 1,
@@ -559,6 +561,7 @@ mod tests {
             sector: None,
             currency: "USD".to_string(),
             isin: None,
+            exchange: None,
         };
         let initial_buy = Transaction {
             id: 1,

@@ -170,6 +170,7 @@ export interface components {
     Asset: {
       asset_type: string;
       currency: string;
+      exchange?: string | null;
       /** Format: int64 */
       id: number;
       isin?: string | null;

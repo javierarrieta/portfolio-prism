@@ -1628,6 +1628,7 @@ mod tests {
             sector: None,
             currency: "USD".to_string(),
             isin: None,
+            exchange: None,
         };
 
         let svc = crate::offline_pricing_service();
