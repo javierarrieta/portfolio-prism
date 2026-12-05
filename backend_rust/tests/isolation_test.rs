@@ -355,6 +355,58 @@ async fn an_export_never_contains_another_user_s_rows() {
     assert!(!text.contains("Asset B"), "A's bundle must not contain B's asset: {text}");
 }
 
+#[tokio::test]
+async fn b_cannot_reach_a_s_asset_prices_but_a_can() {
+    // `asset_prices` is the row `historical_prices` could not own: it hangs off an asset,
+    // and the asset hangs off a portfolio, so a close is transitively owned. The static
+    // gate cannot see this — `check_access_gate.sh` inspects `src/api_routes`, and no
+    // route names a price table — so this test is the gate that can.
+    //
+    // Both users hold the *same* label on purpose: a reader that keyed the price list by
+    // symbol rather than by asset would hand B the close A's asset holds, which is
+    // precisely the leak the split removed.
+    let (pool, _) = db_with_user("b_cannot_reach_a_s_asset_prices_but_a_can").await;
+    let u = seed_two_users(&pool).await;
+    let b_asset = seed_asset(&pool, u.b_portfolio, "AAA", "Asset B").await;
+    let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 1).expect("a real date");
+    common::seed_price(&pool, u.a_asset, day, "111.11").await;
+    common::seed_price(&pool, b_asset, day, "222.22").await;
+
+    let b = client_as(pool.clone(), u.b).await;
+    let res = b
+        .get(format!(
+            "/api/backup/export?portfolio_ids={}&include_prices=1",
+            u.b_portfolio
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: serde_json::Value = res.into_json().await.unwrap();
+    assert_eq!(
+        body["prices"],
+        serde_json::json!([{ "symbol": "AAA", "date": "2024-01-01", "close_price": "222.22" }]),
+        "B's bundle must carry B's close and nothing of A's: {body}"
+    );
+
+    // The owner's half: A's own close is still readable, so the denial above is not an
+    // export that reads no prices at all.
+    let a = client_as(pool.clone(), u.a).await;
+    let res = a
+        .get(format!(
+            "/api/backup/export?portfolio_ids={}&include_prices=1",
+            u.a_portfolio
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: serde_json::Value = res.into_json().await.unwrap();
+    assert_eq!(
+        body["prices"],
+        serde_json::json!([{ "symbol": "AAA", "date": "2024-01-01", "close_price": "111.11" }]),
+        "A must still read their own close: {body}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Restore.
 //

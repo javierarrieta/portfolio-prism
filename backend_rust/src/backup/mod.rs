@@ -70,17 +70,25 @@ pub const MAX_BUNDLE_ROWS: usize = 50_000;
 /// this rather than mutate the process environment.
 #[derive(Debug, Clone, Default)]
 pub struct BackupConfig {
-    /// Whether a restore may write the `prices` section. Off by default:
-    /// `historical_prices` has no `owner_id`, so writing it is a tenant writing
-    /// market data every other tenant's dated reports read.
+    /// Whether a restore may write the bundle's `prices` section. Off by default, and
+    /// the flag now means only what it says: a restore writes price history.
+    ///
+    /// It used to mean considerably more. `historical_prices` had no `owner_id`, so a
+    /// restore that wrote it was one tenant writing market data every other tenant's
+    /// dated reports read. Closes live in `asset_prices` now, keyed by `asset_id`, and
+    /// an asset is reached through `portfolio_id` and `portfolios.owner_id` — so the
+    /// rows a restore writes are transitively the caller's own. The flag stays because
+    /// turning a restore into a writer of history is still a choice an operator makes,
+    /// not a default: a bundle can fill a restored portfolio's chart with whatever
+    /// closes its author typed.
     pub allow_price_restore: bool,
 }
 
 impl BackupConfig {
     /// The only spellings that mean on, after trimming and lowercasing. One rule, so
     /// `from_env_with` and `main`'s warning cannot disagree about what the operator
-    /// wrote. Anything outside both accepted sets means off: this flag gates writes
-    /// to shared `historical_prices`, so it fails closed.
+    /// wrote. Anything outside both accepted sets means off: this flag decides whether
+    /// a restore writes price history, so it fails closed.
     pub fn is_on(raw: &str) -> bool {
         matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
     }
@@ -122,6 +130,11 @@ pub struct Bundle {
     pub portfolios: Vec<BundlePortfolio>,
     /// Absent unless requested at export time. Flat, because price rows are
     /// global and belong to no portfolio.
+    // (Deliberately still a doc comment carrying the pre-split sentence: schemars writes
+    // every `///` on this struct into `docs/backup-schema/v2.json`, and that published
+    // schema is not this change's subject. What the sentence no longer means: a close does
+    // belong to an asset now, so one row per `(label, date)` is written to every restored
+    // asset holding that label — see `export::prices_for` and `restore::apply`.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prices: Vec<BundlePrice>,
 }
@@ -184,6 +197,11 @@ pub struct BundleTransaction {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundlePrice {
+    // The asset's label, not a database id and not necessarily the spelling the provider
+    // was asked for: export writes the label of the asset the close belongs to, and
+    // restore looks that label up among the assets it is creating. A plain comment and
+    // not a doc comment, because schemars writes `///` into the published schema and
+    // `docs/backup-schema/v2.json` must not move for this change.
     pub symbol: String,
     /// `YYYY-MM-DD`, matching `models::HistoricalPrice::date`.
     pub date: String,
@@ -252,11 +270,15 @@ fn transaction_type_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Sc
 ///
 /// Price rows are included because a restore inserts them too, in the same
 /// transaction as everything else. A cap that counted only the caller's own rows
-/// would let a bundle under it carry ~120k single-row `INSERT`s into
-/// `historical_prices` — enough to hold one pool connection, and the row locks those
-/// inserts take, for the whole of one long transaction while every other request waits
-/// for a connection. The ceiling is a promise about how much work one restore may do,
-/// so it counts every row the restore writes.
+/// would let a bundle under it carry ~120k `INSERT`s into `asset_prices` — enough to
+/// hold one pool connection, and the row locks those inserts take, for the whole of one
+/// long transaction while every other request waits for a connection. The ceiling is a
+/// promise about how much work one restore may do, so it counts every row the restore
+/// writes.
+///
+/// It counts **bundle** price rows, which is a floor on what a restore writes: a price
+/// row fans out to every restored asset holding its label, so the statement count is
+/// bounded here and the row count is bounded by the assets a bundle carries.
 pub fn row_count(bundle: &Bundle) -> usize {
     let owned: usize = bundle.portfolios.iter().fold(0usize, |acc, p| {
         acc + 1 + p.assets.iter().fold(0usize, |a, ast| a + 1 + ast.transactions.len())
@@ -641,8 +663,8 @@ mod tests {
         }
     }
 
-    /// The flag gates writes to shared `historical_prices`, so the accepted set
-    /// matters: an operator who writes `on` or `enabled` is told off by `main`, and
+    /// The flag gates writes to a restored portfolio's price history, so the accepted
+    /// set matters: an operator who writes `on` or `enabled` is told off by `main`, and
     /// the parse itself must stay the single source of that rule.
     #[test]
     fn price_restore_is_on_only_for_the_accepted_spellings() {
@@ -764,11 +786,10 @@ mod tests {
         assert_eq!(row_count(&b), 4);
     }
 
-    /// The rows a restore writes into `historical_prices` count toward the same
-    /// ceiling as the caller's own rows. Excluding them is what let a bundle under the
-    /// cap drive ~120k single-row `INSERT`s inside one transaction — long enough to
-    /// hold that connection and the locks those rows take while every concurrent
-    /// request waited for a connection.
+    /// The rows a restore writes into `asset_prices` count toward the same ceiling as
+    /// the caller's own rows. Excluding them is what let a bundle under the cap drive
+    /// ~120k `INSERT`s inside one transaction — long enough to hold that connection and
+    /// the locks those rows take while every concurrent request waited for a connection.
     #[test]
     fn price_rows_count_toward_the_row_ceiling() {
         let mut b = bundle(vec![port("p1", vec![asset("a1", vec![])])]);

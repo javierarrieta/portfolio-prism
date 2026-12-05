@@ -130,6 +130,9 @@ pub struct RestoreOutcome {
     /// The database ids the restore allocated, in bundle order. Returned so the UI
     /// can link straight to what appeared — and as proof that the ids are new.
     pub portfolio_ids: Vec<i64>,
+    /// `asset_prices` rows written, which is not `bundle.prices.len()`: one bundle
+    /// price fans out to every restored asset holding that label, and a label none of
+    /// them holds writes nothing at all.
     pub prices_inserted: usize,
 }
 
@@ -252,6 +255,13 @@ pub async fn apply(
         // and `split_sync.asset_id` to `assets` — and none of them declares
         // `ON DELETE CASCADE`, so deleting a parent with children still attached is an
         // error, not a cascade.
+        //
+        // `asset_prices` is the one child that is not listed, and it is not an
+        // oversight: `0008_price_tables.sql` declares
+        // `asset_id BIGINT REFERENCES assets(id) ON DELETE CASCADE`, so the
+        // `DELETE FROM assets` below takes the caller's closes with it. The price
+        // inserts run after it, which is why the restored assets get their own
+        // history and the old one is gone rather than merged.
         //
         // Uncounted on purpose: `Counts` counts the three tables a bundle has rows in,
         // and `split_sync` is throttle state no bundle describes, so there is no field
@@ -401,20 +411,31 @@ pub async fn apply(
         for price in &bundle.prices {
             let day = chrono::NaiveDate::parse_from_str(&price.date, "%Y-%m-%d")
                 .map_err(|_| ApplyError::Db(DbFailure::Other))?;
-            // DO NOTHING, not DO UPDATE: existing cached prices stay authoritative,
-            // so a bundle can fill gaps but cannot overwrite what is already there.
-            // The `PRIMARY KEY (symbol, date)` backs this; it is the constraint that
-            // `enforce_price_uniqueness` used to install on a live SQLite table.
+            // One bundle row, every restored asset that holds the label. `prices[]` has
+            // no way to say which asset a close is for, so the assets in this restore
+            // whose label matches are the ones whose history it can be — and a symbol
+            // none of them holds writes nothing, where the shared table would have
+            // taken a row no asset claimed.
+            //
+            // DO NOTHING, not DO UPDATE: a bundle fills gaps and cannot overwrite what
+            // is already cached. The `PRIMARY KEY (asset_id, date)` backs this, and the
+            // restored assets are fresh rows, so in practice the only collision it can
+            // absorb is a bundle carrying the same `(label, date)` twice.
             let res = sqlx::query!(
-                "INSERT INTO historical_prices (symbol, date, close_price) \
-                 VALUES ($1, $2, $3) ON CONFLICT (symbol, date) DO NOTHING",
+                "INSERT INTO asset_prices (asset_id, date, close_price) \
+                 SELECT a.id, $2, $3 FROM assets a \
+                  WHERE upper(a.symbol) = upper($1) AND a.portfolio_id = ANY($4) \
+                 ON CONFLICT (asset_id, date) DO NOTHING",
                 &price.symbol,
                 day,
-                &price.close_price
+                &price.close_price,
+                &portfolio_ids[..]
             )
             .execute(&mut *tx)
             .await
             .map_err(classify)?;
+            // Asset rows, not bundle rows: one price fans out to every restored asset
+            // holding the label, and this is what the caller is told was written.
             prices_inserted += res.rows_affected() as usize;
         }
     }

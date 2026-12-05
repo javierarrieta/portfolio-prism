@@ -24,7 +24,9 @@ use common::{
     pool_options,
     seed_asset,
     seed_asset_currency,
+    seed_daily_prices,
     seed_portfolio,
+    seed_price,
     seed_transaction,
     test_pool_url,
 };
@@ -279,12 +281,27 @@ async fn a_duplicate_id_is_exported_once() {
     assert_eq!(body["portfolios"].as_array().unwrap().len(), 1);
 }
 
-/// Price rows for two symbols, only one of which `seed_two_portfolios` puts in the
-/// selection. The unheld one is what makes "prices are for the selection, not for the
-/// whole `historical_prices` table" a checked claim rather than an assumption.
-async fn seed_two_symbols(pool: &DbPool) {
-    seed_historical_prices(pool, "AAPL", "2024-01-01", "2024-01-03", "150.00").await;
-    seed_historical_prices(pool, "MSFT", "2024-01-01", "2024-01-02", "90.00").await;
+/// Price rows for two assets, only one of which the selection below holds: the unheld one
+/// is what makes "prices are for the selection's holdings, not for the whole
+/// `asset_prices` table" a checked claim rather than an assumption. Asset-keyed, because
+/// that is where a close lives now — a symbol-keyed seed writes a table nothing reads.
+async fn seed_two_symbols(pool: &DbPool, held: i64, unheld: i64) {
+    seed_daily_prices(pool, held, "2024-01-01", "2024-01-03", "150.00").await;
+    seed_daily_prices(pool, unheld, "2024-01-01", "2024-01-02", "90.00").await;
+}
+
+/// The id of one portfolio's asset, by label: what `asset_prices` is keyed by, and what a
+/// symbol-keyed fixture never had to name.
+async fn asset_id_of(pool: &DbPool, portfolio_id: i64, symbol: &str) -> i64 {
+    let (id,): (i64,) = sqlx::query_as(
+        "SELECT id FROM assets WHERE portfolio_id = $1 AND upper(symbol) = upper($2)",
+    )
+    .bind(portfolio_id)
+    .bind(symbol)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    id
 }
 
 #[tokio::test]
@@ -294,7 +311,10 @@ async fn every_on_spelling_includes_only_the_prices_the_selection_holds() {
     // and answer a 200 with the requested section missing.
     let (pool, user) = db_with_user("every_on_spelling_includes_only_the_prices_the_selection_holds").await;
     let (one, two) = seed_two_portfolios(&pool, user).await;
-    seed_two_symbols(&pool).await;
+    let held = asset_id_of(&pool, one, "AAPL").await;
+    let three = seed_portfolio(&pool, user, "Three", "USD").await;
+    let unheld = seed_asset(&pool, three, "MSFT", "Microsoft").await;
+    seed_two_symbols(&pool, held, unheld).await;
     let c = client(pool, user).await;
 
     for spelling in ["1", "true", "yes", "TRUE"] {
@@ -317,7 +337,7 @@ async fn every_on_spelling_includes_only_the_prices_the_selection_holds() {
     }
 
     // The empty portfolio asks for prices and gets none: the section follows the
-    // selection's holdings, not the whole `historical_prices` table.
+    // selection's holdings, not the whole `asset_prices` table.
     let path = format!("/api/backup/export?portfolio_ids={two}&include_prices=1");
     let res = c.get(&path).header(session()).dispatch().await;
     assert_eq!(res.status(), Status::Ok);
@@ -329,12 +349,44 @@ async fn every_on_spelling_includes_only_the_prices_the_selection_holds() {
 }
 
 #[tokio::test]
+async fn two_assets_sharing_a_label_export_one_price_row_per_date() {
+    // The bundle's price list is flat and label-keyed, so two holdings of one symbol
+    // cannot produce two rows for one date: the format has no way to say which asset
+    // either belongs to. Export keeps the close of the lowest `assets.id` and drops the
+    // repeat, so the same database exported twice is the same file.
+    let (pool, user) = db_with_user("two_assets_sharing_a_label_export_one_price_row_per_date").await;
+    let (one, two) = seed_two_portfolios(&pool, user).await;
+    let first = asset_id_of(&pool, one, "AAPL").await;
+    let second = seed_asset(&pool, two, "AAPL", "Apple, again").await;
+    let day = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").expect("a date");
+    seed_price(&pool, first, day("2024-01-01"), "150.00").await;
+    seed_price(&pool, second, day("2024-01-01"), "999.00").await;
+    // Only the lower id's asset holds this one, so it is emitted from that asset alone.
+    seed_price(&pool, first, day("2024-01-02"), "151.00").await;
+
+    let c = client(pool, user).await;
+    let path = format!("/api/backup/export?portfolio_ids={one},{two}&include_prices=1");
+    let res = c.get(&path).header(session()).dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: Value = res.into_json().await.unwrap();
+    assert_eq!(
+        body["prices"],
+        json!([
+            { "symbol": "AAPL", "date": "2024-01-01", "close_price": "150.00" },
+            { "symbol": "AAPL", "date": "2024-01-02", "close_price": "151.00" }
+        ]),
+        "one row per date, and the lower id's close for the shared one: {body}"
+    );
+}
+
+#[tokio::test]
 async fn every_off_spelling_omits_the_price_section() {
     // The mirror half: an explicit no must stay a no, and an omitted section is
     // skipped rather than serialised as `[]`.
     let (pool, user) = db_with_user("every_off_spelling_omits_the_price_section").await;
     let (one, _) = seed_two_portfolios(&pool, user).await;
-    seed_two_symbols(&pool).await;
+    let held = asset_id_of(&pool, one, "AAPL").await;
+    seed_daily_prices(&pool, held, "2024-01-01", "2024-01-03", "150.00").await;
     let c = client(pool, user).await;
 
     for spelling in ["0", "false", "no"] {
@@ -378,7 +430,8 @@ async fn a_repeated_query_parameter_is_refused_not_half_read() {
     let (one, two) = seed_two_portfolios(&pool, user).await;
     // Seeded so the duplicate's stakes are real: the failure refused here is a 200 with
     // a section missing, and there has to be a section that could go missing.
-    seed_two_symbols(&pool).await;
+    let held = asset_id_of(&pool, one, "AAPL").await;
+    seed_daily_prices(&pool, held, "2024-01-01", "2024-01-03", "150.00").await;
     let c = client(pool, user).await;
 
     let path = format!("/api/backup/export?portfolio_ids={one}&portfolio_ids={two}");
@@ -675,15 +728,17 @@ fn bundle_value(name: &str) -> Value {
     serde_json::from_str(&bundle_json(name)).expect("the fixture is JSON")
 }
 
-/// A bundle of the same shape carrying a price section: prices are flat, global,
-/// and the one part of a bundle that belongs to no portfolio.
+/// A bundle of the same shape carrying a price section: prices are flat and label-keyed,
+/// the one part of a bundle that names no portfolio — and, since the split, no asset
+/// either: restore writes a row to every restored asset holding the label.
 fn bundle_json_with_prices(name: &str) -> String {
     bundle_priced(name, "AAPL")
 }
 
-/// The same bundle with a caller-chosen price symbol: a test that applies the price
-/// section several times needs a distinct `(symbol, date)` each time, because
-/// `ON CONFLICT DO NOTHING` makes a repeat insert insert nothing.
+/// The same bundle with a caller-chosen price label. The label is a lookup key now rather
+/// than a global symbol: restore writes the row only to the assets it is creating whose
+/// label matches, so `bundle_priced(name, "MSFT")` writes no close at all against a
+/// bundle whose asset is AAPL.
 fn bundle_priced(name: &str, symbol: &str) -> String {
     let mut b = bundle_value(name);
     b["prices"] = json!([{ "symbol": symbol, "date": "2024-01-01", "close_price": "150.00" }]);
@@ -761,14 +816,13 @@ async fn preview_writes_nothing() {
     assert_eq!(before.0, after.0);
 }
 
-/// Every row a preview could conceivably touch, counted. `historical_prices` is in
-/// the list because a bundle can carry prices and a preview that wrote them would be
-/// one tenant writing the market data every other tenant's dated reports read. The
-/// id sum is there because counts alone would miss a delete-and-reinsert of the same
-/// number of rows.
+/// Every row a preview could conceivably touch, counted. `asset_prices` is in the list
+/// because a bundle can carry prices and a preview that wrote them would be writing a
+/// restored portfolio's price history. The id sum is there because counts alone would miss
+/// a delete-and-reinsert of the same number of rows.
 async fn snapshot(pool: &DbPool) -> Vec<(String, i64)> {
     let mut out: Vec<(String, i64)> = Vec::new();
-    for table in ["portfolios", "assets", "transactions", "historical_prices"] {
+    for table in ["portfolios", "assets", "transactions", "asset_prices"] {
         let (n,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {table}"))
             .fetch_one(pool)
             .await
@@ -796,8 +850,9 @@ async fn no_preview_writes_anything_whether_it_succeeds_or_refuses() {
     // A refusal that wrote is the worst possible failure here, because the user has
     // been told the answer is "look at the plan first".
     let (pool, user) = db_with_user("no_preview_writes_anything_whether_it_succeeds_or_refuses").await;
-    seed_two_portfolios(&pool, user).await;
-    seed_historical_prices(&pool, "AAPL", "2024-01-01", "2024-01-02", "150.00").await;
+    let (one, _) = seed_two_portfolios(&pool, user).await;
+    let held = asset_id_of(&pool, one, "AAPL").await;
+    seed_daily_prices(&pool, held, "2024-01-01", "2024-01-02", "150.00").await;
     let before = snapshot(&pool).await;
     let c = client(pool.clone(), user).await;
 
@@ -1293,11 +1348,10 @@ async fn rows(pool: &DbPool) -> (i64, i64, i64) {
     (p.0, a.0, t.0)
 }
 
-/// Rows in the one table a restore writes that no user owns. Separate from `rows`
-/// because a refusal that writes no portfolios can still have written market data,
-/// and only this count can see it.
+/// Rows in the price table a restore writes. Separate from `rows` because a refusal that
+/// writes no portfolios can still have written closes, and only this count can see it.
 async fn price_rows(pool: &DbPool) -> i64 {
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM historical_prices")
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM asset_prices")
         .fetch_one(pool)
         .await
         .unwrap();
@@ -2072,16 +2126,17 @@ async fn every_apply_prices_on_spelling_applies_the_price_section() {
     let (pool, user) = db_with_user("every_apply_prices_on_spelling_applies_the_price_section").await;
     let c = price_restore_client(pool.clone(), user).await;
 
-    // A distinct symbol per spelling: two rows for one `(symbol, date)` is one row,
-    // so a repeated symbol would make three of these four calls answer exactly like
-    // a refusal.
-    for (spelling, symbol) in [("1", "AAPL"), ("true", "MSFT"), ("yes", "SPY"), ("TRUE", "NVDA")] {
+    // The same bundle four times: each restore is `copy` mode and therefore creates its
+    // own asset, so the `(asset, date)` rows cannot collide the way the shared,
+    // symbol-keyed table's could. A distinct label per round is no longer what makes the
+    // count readable — one written row per call is.
+    for spelling in ["1", "true", "yes", "TRUE"] {
         let path = format!("/api/backup/restore?mode=copy&apply_prices={spelling}");
         let res = c
             .post(&path)
             .header(session())
             .header(rocket::http::ContentType::JSON)
-            .body(bundle_priced("Priced", symbol))
+            .body(bundle_priced("Priced", "AAPL"))
             .dispatch()
             .await;
         assert_eq!(res.status(), Status::Ok, "apply_prices={spelling}");
@@ -2089,17 +2144,17 @@ async fn every_apply_prices_on_spelling_applies_the_price_section() {
         assert_eq!(body["prices_inserted"], 1, "apply_prices={spelling}: {body}");
     }
 
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM historical_prices")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(n, 4, "one row per accepted on-spelling, no more and no less");
+    assert_eq!(
+        price_rows(&pool).await,
+        4,
+        "one row per accepted on-spelling, no more and no less"
+    );
 }
 
 #[tokio::test]
 async fn every_apply_prices_off_spelling_and_an_absent_parameter_write_no_prices() {
     // The mirror half, including the default: an absent parameter means off, because
-    // writing shared `historical_prices` is opt-in and never a guess.
+    // writing a restored portfolio's price history is opt-in and never a guess.
     let (pool, user) = db_with_user("every_apply_prices_off_spelling_and_an_absent_parameter_write_no_prices").await;
     let c = price_restore_client(pool.clone(), user).await;
 
@@ -2124,11 +2179,11 @@ async fn every_apply_prices_off_spelling_and_an_absent_parameter_write_no_prices
         assert_eq!(body["inserted"]["portfolios"], 1, "{path}: {body}");
     }
 
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM historical_prices")
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM asset_prices")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(n, 0, "an off spelling must not write market data");
+    assert_eq!(n, 0, "an off spelling must not write price history");
 }
 
 #[tokio::test]
@@ -2212,7 +2267,7 @@ async fn asking_to_apply_prices_while_the_flag_is_off_is_a_422() {
     assert_eq!(
         price_rows(&pool).await,
         0,
-        "and that includes the shared historical_prices rows the caller asked for"
+        "and that includes the closes the caller asked for"
     );
 
     // A bundle with no price section asks for nothing the flag forbids, so the same
@@ -2257,71 +2312,138 @@ async fn a_replace_that_asks_for_prices_while_the_flag_is_off_deletes_nothing() 
     assert_eq!(
         price_rows(&pool).await,
         0,
-        "and must not write the shared rows it refused to write"
+        "and must not write the closes it refused to write"
     );
 }
 
 // ---------------------------------------------------------------------------
 // What a price restore actually writes.
 //
-// `historical_prices` has no `owner_id` and hangs off no portfolio: it is market data
-// every tenant's dated reports read. That is the entire reason `BACKUP_ALLOW_PRICE_RESTORE`
-// exists and defaults off, and it is what these tests make visible rather than assume:
-// the spec's rule (design.md:291-295) is `ON CONFLICT (symbol, date) DO NOTHING`, so a
-// bundle fills gaps and cannot overwrite a close the server already has; the date and
-// the decimal string are text and must survive the trip unchanged; and a price row that
-// cannot be written costs the whole restore, because the price inserts sit inside the
-// same transaction as the portfolio rows — which is what
+// A close lives in `asset_prices`, keyed by `asset_id`, and an asset is reached through
+// `portfolio_id` and `portfolios.owner_id`: the row is transitively the caller's, which
+// is why `BACKUP_ALLOW_PRICE_RESTORE` no longer guards against writing another tenant's
+// market data and now only says whether a restore may write price history at all. These
+// tests make the rest visible rather than assume it: the rule is
+// `ON CONFLICT (asset_id, date) DO NOTHING`, so a bundle fills gaps and cannot overwrite a
+// close the restore has already written; one bundle row lands on every restored asset
+// holding its label; a label none of them holds writes nothing; the date and the decimal
+// string are text and must survive the trip unchanged; and a price row that cannot be
+// written costs the whole restore, because the price inserts sit inside the same
+// transaction as the portfolio rows — which is what
 // `a_price_row_the_database_refuses_rolls_back_the_price_rows_written_before_it` proves,
 // with a trigger, rather than assuming it.
 // ---------------------------------------------------------------------------
 
-/// A close in `historical_prices`, one per day in `[start, end]`.
-///
-/// `historical_prices` and not `common::seed_price`, deliberately: the bundle's `prices[]`
-/// stays label-keyed (spec §7), so export and restore still read and write the old table,
-/// and these tests are about that table's rows. `common::seed_price` seeds `asset_prices`,
-/// which is the pricing layer's store — a different subject, and one nothing here reads.
-async fn seed_historical_prices(pool: &DbPool, symbol: &str, start: &str, end: &str, close: &str) {
-    let mut day = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").expect("a YYYY-MM-DD date");
-    let last = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d").expect("a YYYY-MM-DD date");
-    while day <= last {
-        seed_price_on(pool, symbol, &day.format("%Y-%m-%d").to_string(), close).await;
-        day = day.succ_opt().expect("a date has a successor");
+#[tokio::test]
+async fn a_bundle_price_fans_out_to_the_portfolio_that_holds_the_symbol() {
+    // The bundle's `prices[]` is flat and label-keyed, and it cannot say which asset a
+    // close is for. One bundle row is therefore the history of every restored asset
+    // holding that label — identity spec §11 records the rule, and this pins it: two
+    // portfolios holding the same symbol restore two `asset_prices` rows from one
+    // bundle row.
+    let (pool, user) = db_with_user("a_bundle_price_fans_out_to_the_portfolio_that_holds_the_symbol").await;
+    let c = price_restore_client(pool.clone(), user).await;
+
+    let mut bundle = bundle_value("Two holdings");
+    let mut second = bundle["portfolios"][0].clone();
+    second["ref"] = json!("p2");
+    second["name"] = json!("Second");
+    second["assets"][0]["ref"] = json!("a2");
+    assert_eq!(second["assets"][0]["symbol"], "AAPL", "the fixture's matched pair");
+    bundle["portfolios"] = json!([bundle["portfolios"][0].clone(), second]);
+    bundle["prices"] = json!([
+        { "symbol": "AAPL", "date": "2024-01-01", "close_price": "150.00" }
+    ]);
+
+    let res = c
+        .post("/api/backup/restore?mode=copy&apply_prices=1")
+        .header(session())
+        .header(rocket::http::ContentType::JSON)
+        .body(bundle.to_string())
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: Value = res.into_json().await.unwrap();
+    assert_eq!(body["inserted"]["assets"], 2, "{body}");
+    assert_eq!(
+        body["prices_inserted"],
+        2,
+        "one bundle row is one close on each of the two assets: {body}"
+    );
+    assert_eq!(price_rows(&pool).await, 2);
+
+    // The count is per asset, not two rows on one of them: the fan-out is the claim.
+    let per_asset: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT a.id, a.symbol, COUNT(ap.date)::bigint FROM assets a \
+         LEFT JOIN asset_prices ap ON ap.asset_id = a.id \
+         GROUP BY a.id, a.symbol ORDER BY a.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(per_asset.len(), 2, "{per_asset:?}");
+    for (id, label, closes) in &per_asset {
+        assert_eq!(label, "AAPL", "asset {id} keeps the label the bundle named");
+        assert_eq!(*closes, 1, "asset {id} carries exactly one close: {per_asset:?}");
     }
 }
 
-/// One close in `historical_prices`, with the date spelled the way `prices[].date` spells
-/// it. `seed_historical_prices` is the dense-range form, and a gap is the thing under test
-/// in the restore tests.
-async fn seed_price_on(pool: &DbPool, symbol: &str, day: &str, close: &str) {
-    let day = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").expect("a YYYY-MM-DD date");
-    sqlx::query(
-        "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)
-             ON CONFLICT(symbol, date) DO UPDATE SET close_price = excluded.close_price",
-    )
-    .bind(symbol)
-    .bind(day)
-    .bind(close)
-    .execute(pool)
-    .await
-    .unwrap();
+#[tokio::test]
+async fn a_bundle_price_for_a_symbol_the_portfolio_does_not_hold_writes_nothing() {
+    // The narrowing the split introduces. Restore is portfolio-scoped for prices now, so
+    // a bundle row naming a symbol none of the restored assets holds writes nothing;
+    // before, it wrote a row to the shared table that no asset claimed.
+    let (pool, user) = db_with_user("a_bundle_price_for_a_symbol_the_portfolio_does_not_hold_writes_nothing").await;
+    let c = price_restore_client(pool.clone(), user).await;
+
+    // `bundle_priced`'s asset is AAPL; this price names MSFT.
+    let res = c
+        .post("/api/backup/restore?mode=copy&apply_prices=1")
+        .header(session())
+        .header(rocket::http::ContentType::JSON)
+        .body(bundle_priced("Priced", "MSFT"))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: Value = res.into_json().await.unwrap();
+    assert_eq!(body["inserted"]["portfolios"], 1, "the portfolio still restores: {body}");
+    assert_eq!(body["prices_inserted"], 0, "no asset holds MSFT: {body}");
+    assert_eq!(price_rows(&pool).await, 0);
+
+    // Positive control: the same file naming the label the bundle does hold writes its
+    // row, so the zero above is the narrowing and not a price section that never ran.
+    let res = c
+        .post("/api/backup/restore?mode=copy&apply_prices=1")
+        .header(session())
+        .header(rocket::http::ContentType::JSON)
+        .body(bundle_priced("Priced", "AAPL"))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: Value = res.into_json().await.unwrap();
+    assert_eq!(body["prices_inserted"], 1, "{body}");
+    assert_eq!(price_rows(&pool).await, 1);
 }
 
 #[tokio::test]
-async fn a_price_restore_fills_gaps_and_never_overwrites_an_existing_close() {
-    let (pool, user) = db_with_user("a_price_restore_fills_gaps_and_never_overwrites_an_existing_close").await;
-    seed_price_on(&pool, "AAPL", "2024-01-15", "149.50").await;
+async fn a_bundle_cannot_double_insert_one_asset_close() {
+    // `ON CONFLICT (asset_id, date) DO NOTHING`, and the reach it still has: every asset a
+    // restore writes a close for was created by that same restore, so the only rows a
+    // close can collide with are the ones the bundle already wrote. A hand-authored file
+    // can carry one `(label, date)` twice — validation does not refuse it — and the first
+    // close must win.
+    //
+    // The case this replaces was a close already in the shared table. A per-asset row
+    // cannot have that one: the asset it hangs off did not exist before the restore.
+    let (pool, user) = db_with_user("a_bundle_cannot_double_insert_one_asset_close").await;
     let c = price_restore_client(pool.clone(), user).await;
 
     let mut bundle = bundle_value("Priced");
     bundle["prices"] = json!([
-        // This date already exists: `DO NOTHING` means this close must not land.
-        { "symbol": "AAPL", "date": "2024-01-15", "close_price": "666.00" },
-        // This one is a gap, so it must.
+        { "symbol": "AAPL", "date": "2024-01-15", "close_price": "149.50" },
         { "symbol": "AAPL", "date": "2024-02-01", "close_price": "180.00" },
-        // The same gap twice inside one bundle: the first write wins and the second
-        // conflicts with it, so a bundle cannot double-insert its own row either.
+        // The same date again with a different close: the second insert conflicts with
+        // the first and must write nothing rather than overwrite it.
         { "symbol": "AAPL", "date": "2024-02-01", "close_price": "999.00" }
     ]);
 
@@ -2336,12 +2458,12 @@ async fn a_price_restore_fills_gaps_and_never_overwrites_an_existing_close() {
     let body: Value = res.into_json().await.unwrap();
     assert_eq!(
         body["prices_inserted"],
-        1,
-        "one date was already stored and the third row repeated it inside the bundle: {body}"
+        2,
+        "the third row repeated the second's date: {body}"
     );
 
     let stored: Vec<(String, String)> = sqlx::query_as(
-        "SELECT date::text, close_price FROM historical_prices ORDER BY date",
+        "SELECT date::text, close_price FROM asset_prices ORDER BY date",
     )
     .fetch_all(&pool)
     .await
@@ -2352,7 +2474,7 @@ async fn a_price_restore_fills_gaps_and_never_overwrites_an_existing_close() {
             ("2024-01-15".to_string(), "149.50".to_string()),
             ("2024-02-01".to_string(), "180.00".to_string()),
         ],
-        "the existing close survives untouched and the gap is filled exactly once"
+        "the first close of a repeated date survives and nothing is written twice"
     );
 }
 
@@ -2415,10 +2537,9 @@ async fn a_price_row_the_database_refuses_rolls_back_the_price_rows_written_befo
     // The bad-date test above cannot see it, because a bad `prices[].date` is refused
     // by validation and then by the Rust parse *before any price SQL runs* — so that
     // test passes just as happily if the loop executes on the pool, which in production
-    // would commit shared `historical_prices` rows and then roll back the caller's
-    // bundle, leaving market data every other tenant reads from a restore that
-    // reported failure. A trigger is the only way to make the database refuse a price
-    // row that the Rust side already approved.
+    // would commit `asset_prices` rows and then roll back the caller's bundle, leaving a
+    // price history from a restore that reported failure. A trigger is the only way to
+    // make the database refuse a price row that the Rust side already approved.
     let (pool, user) = db_with_user("a_price_row_the_database_refuses_rolls_back_the_price_rows_written_before_it").await;
     seed_two_portfolios(&pool, user).await;
     let before = rows(&pool).await;
@@ -2441,7 +2562,7 @@ async fn a_price_row_the_database_refuses_rolls_back_the_price_rows_written_befo
     .await
     .unwrap();
     sqlx::query(
-        "CREATE TRIGGER refuse_the_second_price BEFORE INSERT ON historical_prices \
+        "CREATE TRIGGER refuse_the_second_price BEFORE INSERT ON asset_prices \
          FOR EACH ROW EXECUTE FUNCTION refuse_the_second_price()",
     )
     .execute(&pool)
@@ -2499,7 +2620,7 @@ async fn a_price_row_the_database_refuses_rolls_back_the_price_rows_written_befo
     // the assertions above are a rollback and not a restore that never reached the
     // price section at all.
     // Postgres scopes a trigger to its table, so the drop names both.
-    sqlx::query("DROP TRIGGER refuse_the_second_price ON historical_prices")
+    sqlx::query("DROP TRIGGER refuse_the_second_price ON asset_prices")
         .execute(&pool)
         .await
         .unwrap();
@@ -2519,10 +2640,11 @@ async fn a_price_row_the_database_refuses_rolls_back_the_price_rows_written_befo
 }
 
 #[tokio::test]
-async fn a_restored_price_row_is_market_data_every_other_tenant_reads() {
-    // The stakes of the flag, shown from the other side: user B never asked for
-    // anything here, and user A's price restore still lands in B's export.
-    let (pool, user) = db_with_user("a_restored_price_row_is_market_data_every_other_tenant_reads").await;
+async fn a_restored_price_row_belongs_to_the_restored_asset_alone() {
+    // The claim the split changed, from the other side: a restored close is written to
+    // the restored portfolios' assets, not to a table every tenant reads. B holds the
+    // same label and still reads nothing of A's restore.
+    let (pool, user) = db_with_user("a_restored_price_row_belongs_to_the_restored_asset_alone").await;
     seed_two_portfolios(&pool, user).await; // user A, holding AAPL
     let other = common::seed_user(&pool, "user-b").await;
     let theirs = seed_portfolio(&pool, other, "Theirs", "USD").await;
@@ -2537,8 +2659,8 @@ async fn a_restored_price_row_is_market_data_every_other_tenant_reads() {
     let bundle = bundle_priced("Priced", "AAPL");
     let restore = "/api/backup/restore?mode=copy&apply_prices=1";
 
-    // Flag off: refused out loud, and B's view is untouched — the refusal writes no
-    // shared rows at all, not even the one the caller asked for.
+    // Flag off: refused out loud, and nothing is written at all — not even the row the
+    // caller asked for.
     let off = client(pool.clone(), user).await;
     let res = off
         .post(restore)
@@ -2548,7 +2670,7 @@ async fn a_restored_price_row_is_market_data_every_other_tenant_reads() {
         .dispatch()
         .await;
     assert_eq!(res.status(), Status::UnprocessableEntity);
-    assert_eq!(price_rows(&pool).await, 0, "a refusal writes no market data");
+    assert_eq!(price_rows(&pool).await, 0, "a refusal writes no closes");
     let res = b.get(&export).header(session()).dispatch().await;
     let still: Value = res.into_json().await.unwrap();
     assert!(
@@ -2556,8 +2678,7 @@ async fn a_restored_price_row_is_market_data_every_other_tenant_reads() {
         "B can see nothing of a refused restore: {still}"
     );
 
-    // Flag on: the row lands, and it lands in B's export too, because there is no
-    // owner column to keep it out of.
+    // Flag on: the row lands on the asset this restore created, which is A's.
     let on = price_restore_client(pool.clone(), user).await;
     let res = on
         .post(restore)
@@ -2569,13 +2690,43 @@ async fn a_restored_price_row_is_market_data_every_other_tenant_reads() {
     assert_eq!(res.status(), Status::Ok);
     let body: Value = res.into_json().await.unwrap();
     assert_eq!(body["prices_inserted"], 1, "{body}");
+    let restored = body["portfolio_ids"][0].as_i64().unwrap();
 
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ap.date::text, ap.close_price FROM asset_prices ap \
+         JOIN assets a ON a.id = ap.asset_id WHERE a.portfolio_id = $1 ORDER BY ap.date",
+    )
+    .bind(restored)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        vec![("2024-01-01".to_string(), "150.00".to_string())],
+        "the close hangs off the restored asset"
+    );
+
+    // B holds the same label and reads none of it: a label is not an identity.
     let res = b.get(&export).header(session()).dispatch().await;
     let seen: Value = res.into_json().await.unwrap();
+    assert!(
+        seen.get("prices").is_none(),
+        "A's restore must not appear in B's export: {seen}"
+    );
+
+    // Positive control: A's own export of the restored portfolio carries the close, so
+    // the absence above is ownership and not a price section that stopped working.
+    let res = on
+        .get(format!("/api/backup/export?portfolio_ids={restored}&include_prices=1"))
+        .header(session())
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let mine: Value = res.into_json().await.unwrap();
     assert_eq!(
-        seen["prices"],
+        mine["prices"],
         json!([{ "symbol": "AAPL", "date": "2024-01-01", "close_price": "150.00" }]),
-        "A's restore is exactly what B now reads"
+        "the restorer reads what the restorer wrote: {mine}"
     );
 }
 
@@ -2588,8 +2739,10 @@ async fn the_price_section_round_trips_byte_for_byte() {
     // every reader that parses this column.
     let (pool, user) = db_with_user("the_price_section_round_trips_byte_for_byte").await;
     let (one, _) = seed_two_portfolios(&pool, user).await;
-    seed_price_on(&pool, "AAPL", "2024-02-29", "149.5070").await; // a leap day
-    seed_price_on(&pool, "AAPL", "2024-03-01", "0.010000").await; // trailing zeros
+    let held = asset_id_of(&pool, one, "AAPL").await;
+    let day = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").expect("a date");
+    seed_price(&pool, held, day("2024-02-29"), "149.5070").await; // a leap day
+    seed_price(&pool, held, day("2024-03-01"), "0.010000").await; // trailing zeros
     let c = price_restore_client(pool.clone(), user).await;
 
     let path = format!("/api/backup/export?portfolio_ids={one}&include_prices=1");
@@ -2605,9 +2758,8 @@ async fn the_price_section_round_trips_byte_for_byte() {
         "the export half of the round trip"
     );
 
-    // The write half: empty the table, restore the file that just came out of the
-    // export, and every character comes back.
-    sqlx::query("DELETE FROM historical_prices").execute(&pool).await.unwrap();
+    // The write half: restore the file that just came out of the export, and every
+    // character of both prices comes back on the asset the restore created.
     let res = c
         .post("/api/backup/restore?mode=copy&apply_prices=1")
         .header(session())
@@ -2619,9 +2771,12 @@ async fn the_price_section_round_trips_byte_for_byte() {
     let body: Value = res.into_json().await.unwrap();
     assert_eq!(body["prices_inserted"], 2, "{body}");
 
+    let restored = body["portfolio_ids"][0].as_i64().unwrap();
     let stored: Vec<(String, String)> = sqlx::query_as(
-        "SELECT date::text, close_price FROM historical_prices ORDER BY date",
+        "SELECT ap.date::text, ap.close_price FROM asset_prices ap \
+         JOIN assets a ON a.id = ap.asset_id WHERE a.portfolio_id = $1 ORDER BY ap.date",
     )
+    .bind(restored)
     .fetch_all(&pool)
     .await
     .unwrap();
@@ -3184,9 +3339,9 @@ async fn a_bundle_at_exactly_the_row_cap_is_restored() {
 #[tokio::test]
 async fn price_rows_count_toward_the_row_cap_on_the_restore_side() {
     // The ceiling is a bound on the work one restore does inside one write transaction,
-    // so it counts the rows a restore inserts into `historical_prices` too. A bundle
+    // so it counts the rows a restore inserts into `asset_prices` too. A bundle
     // can carry tens of thousands of them while its caller's own rows are a handful,
-    // and ~120k single-row INSERTs under a cap that only counted portfolios is how a
+    // and ~120k INSERTs under a cap that only counted portfolios is how a
     // restore comes to hold the write lock past the 5s `busy_timeout` and answer every
     // concurrent request with a 503.
     let (pool, user) = db_with_user("price_rows_count_toward_the_row_cap_on_the_restore_side").await;

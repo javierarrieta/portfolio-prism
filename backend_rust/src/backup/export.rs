@@ -177,7 +177,9 @@ async fn build_in(
     include_prices: bool,
 ) -> Result<Bundle, DbFailure> {
     let mut portfolios = Vec::with_capacity(portfolio_ids.len());
-    let mut symbols = std::collections::BTreeSet::new();
+    // Every asset in the selection, in bundle order: the ids `asset_prices` is keyed by.
+    // The bundle carries labels, so this is the only place the export holds both.
+    let mut asset_ids: Vec<i64> = Vec::new();
 
     for id in portfolio_ids {
         let row = sqlx::query!(
@@ -194,22 +196,20 @@ async fn build_in(
             return Err(DbFailure::Missing);
         };
 
-        let assets = assets_for(&mut *tx, *id).await?;
-        for a in &assets {
-            symbols.insert(a.symbol.clone());
-        }
+        let held = assets_for(&mut *tx, *id).await?;
+        asset_ids.extend(held.iter().map(|(asset_id, _)| *asset_id));
         portfolios.push(BundlePortfolio {
             bundle_ref: format!("p{id}"),
             name: row.name,
             description: row.description,
             currency: row.currency,
             base_currency: row.base_currency,
-            assets,
+            assets: held.into_iter().map(|(_, asset)| asset).collect(),
         });
     }
 
     let prices = if include_prices {
-        prices_for(&mut *tx, &symbols).await?
+        prices_for(&mut *tx, &asset_ids).await?
     } else {
         Vec::new()
     };
@@ -270,10 +270,14 @@ pub fn cap_error(bundle: &Bundle) -> Option<String> {
 // into were the only place that said so, and getting it wrong was a runtime
 // mismatched-types error under sqlx-postgres, not a compile error. `query!` now infers
 // both row shapes from the named columns, so the column list is the row type.
+//
+// Each asset comes back with its id because `asset_prices` is keyed by one: the bundle
+// carries the label, and the price read needs the id. Nothing serialises the id — it is
+// the asset row the close hangs off, not a thing the format describes.
 async fn assets_for(
     conn: &mut sqlx::PgConnection,
     portfolio_id: i64,
-) -> Result<Vec<BundleAsset>, DbFailure> {
+) -> Result<Vec<(i64, BundleAsset)>, DbFailure> {
     let rows = sqlx::query!(
         "SELECT id, symbol, name, asset_type, sector, currency, isin, exchange \
          FROM assets WHERE portfolio_id = $1 ORDER BY id",
@@ -295,53 +299,68 @@ async fn assets_for(
         .await
         .map_err(classify)?;
 
-        out.push(BundleAsset {
-            bundle_ref: format!("a{id}"),
-            symbol: row.symbol,
-            name: row.name,
-            asset_type: row.asset_type,
-            sector: row.sector,
-            currency: row.currency,
-            isin: row.isin,
-            exchange: row.exchange,
-            transactions: txs
-                .into_iter()
-                .map(|tx| BundleTransaction {
-                    r#type: tx.r#type,
-                    quantity: tx.quantity,
-                    price: tx.price,
-                    fee: tx.fee,
-                    date: tx.date.to_rfc3339(),
-                })
-                .collect(),
-        });
+        out.push((
+            id,
+            BundleAsset {
+                bundle_ref: format!("a{id}"),
+                symbol: row.symbol,
+                name: row.name,
+                asset_type: row.asset_type,
+                sector: row.sector,
+                currency: row.currency,
+                isin: row.isin,
+                exchange: row.exchange,
+                transactions: txs
+                    .into_iter()
+                    .map(|tx| BundleTransaction {
+                        r#type: tx.r#type,
+                        quantity: tx.quantity,
+                        price: tx.price,
+                        fee: tx.fee,
+                        date: tx.date.to_rfc3339(),
+                    })
+                    .collect(),
+            },
+        ));
     }
     Ok(out)
 }
 
+/// The closes of `asset_ids`, each emitted under the label of the asset that holds it.
+///
+/// `prices[]` is flat and label-keyed, and it predates the split: the format cannot say
+/// which of two assets sharing a label a close belongs to. So when several assets in the
+/// bundle carry the same `(label, date)` exactly one is emitted — the pick is the lowest
+/// `asset_id`, which makes it deterministic rather than whichever row the scan reached
+/// first, so exporting one database twice yields the same file.
 async fn prices_for(
     conn: &mut sqlx::PgConnection,
-    symbols: &std::collections::BTreeSet<String>,
+    asset_ids: &[i64],
 ) -> Result<Vec<BundlePrice>, DbFailure> {
-    let mut out = Vec::new();
-    // One query per symbol rather than a constructed IN list: the selection is
-    // bounded by the portfolio's holdings, and a placeholder built by `format!`
-    // is invisible to the access gate and to a reader alike.
-    for symbol in symbols {
-        let rows = sqlx::query!(
-            "SELECT symbol, date, close_price FROM historical_prices \
-             WHERE symbol = $1 ORDER BY date",
-            symbol
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(classify)?;
+    let rows = sqlx::query!(
+        "SELECT a.symbol, ap.date, ap.close_price \
+         FROM asset_prices ap JOIN assets a ON a.id = ap.asset_id \
+         WHERE ap.asset_id = ANY($1) ORDER BY a.symbol, ap.date, ap.asset_id",
+        asset_ids
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(classify)?;
 
-        out.extend(rows.into_iter().map(|row| BundlePrice {
+    let mut out: Vec<BundlePrice> = Vec::with_capacity(rows.len());
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for row in rows {
+        let date = row.date.format("%Y-%m-%d").to_string();
+        // The ORDER BY puts the lowest `asset_id` first for a shared label, so dropping
+        // the repeats keeps that one. Same file, same closes, every time.
+        if !seen.insert((row.symbol.clone(), date.clone())) {
+            continue;
+        }
+        out.push(BundlePrice {
             symbol: row.symbol,
-            date: row.date.format("%Y-%m-%d").to_string(),
+            date,
             close_price: row.close_price,
-        }));
+        });
     }
     Ok(out)
 }
