@@ -2,6 +2,10 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Status: executed — shipped as #101** (merged to `main` at `0bb33d3`). The checkboxes below were
+never ticked while the work was being done, so they read as outstanding when they are not; the
+boxes were left as written rather than reconstructed after the fact.
+
 **Goal:** Make a dated tax report produce a document when a position is flat at the window end, even if the provider cannot price the symbol — because the close it demands prices nothing.
 
 **Architecture:** Two changes. In `TaxLotEngine::replay_at`, build the lots first and return early when none has quantity, so a flat position never fetches a valuation-date rate. In `build_tax_report`, when `resolve_close` returns `NoData`, ask the engine with a zero price whether anything was open: flat means emit a flat row and continue, open means the existing `missing.add_price` refusal. Provenance is nulled whenever `open_lots` is empty, so a tax file's contents do not depend on whether a provider happened to answer.

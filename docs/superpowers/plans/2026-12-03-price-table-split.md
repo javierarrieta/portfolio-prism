@@ -10,6 +10,11 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-03-price-table-split-design.md`. Read §4 (schema), §5 (backfill and guard), §6 (read/write path), §7 (export/restore), §8 (verification) alongside this plan.
 
+**Status: executed 2026-12-05.** Tasks 1–6 landed on `docs/pricing-identity-spec` in `d8c254b..dc42efc`, one commit per task plus the fixes each one surfaced. Task 7 is a gate run and a hand-over, not a commit; its evidence is CI at the branch tip — `build-and-test` runs gates 1–11 in `AGENTS.md`'s order and `release-build` the twelfth — not a local run. Two steps did not land as written, and both are recorded rather than tidied away, because the next reader will run them:
+
+- **Task 6 Step 3** expects its grep to come back empty. It returns 35 hits and every one is legitimate: the surviving function is still called `get_historical_prices`, and the rest is prose about the table that was dropped. What the step means — no SQL names `historical_prices` outside `migrations/0008` and `0009` — holds. The literal command does not, so do not read its output as a failure.
+- **Task 7 Step 2** expects an empty diff for `docs/backup-schema/v2.json`, which can never be empty: the file is new on this branch (`570391b`), so the diff against `origin/main` is the whole file. The real check is that no field, type, `required` entry or `enum` moved after it was introduced, and that held — `b893671` changed two `description` strings, which `docs/backup-schema/README.md`'s policy says alter no validation outcome.
+
 ## Global Constraints
 
 - **The rollback is a nuke.** Drop the database, deploy, reimport the last bundle. Before deploying, export a bundle and verify it opens — that is the recovery path once `0009` runs.
@@ -61,7 +66,7 @@ Five failure modes this change can hide. Each is pinned by a test in the task na
 **Interfaces:**
 - Produces: tables `asset_prices(asset_id, date, close_price)` PK `(asset_id, date)`, `fx_rates(currency_from, currency_to, date, close_price)` PK `(from, to, date)`. `historical_prices` **still exists and is still authoritative** after this task — nothing reads the new tables yet.
 
-- [ ] **Step 1: Write the migration**
+- [x] **Step 1: Write the migration**
 
 ```sql
 -- 0008: the price tables, and a best-effort backfill. The old table STAYS.
@@ -146,7 +151,7 @@ BEGIN
 END $$;
 ```
 
-- [ ] **Step 2: Apply it, and watch the guard work**
+- [x] **Step 2: Apply it, and watch the guard work**
 
 ```bash
 cd backend_rust && sqlx migrate run --no-dotenv
@@ -154,7 +159,7 @@ bash scripts/check_migrations.sh
 ```
 Expected: migrate succeeds; `check_migrations.sh` FAILS, because the header count and the pins no longer describe the schema. That failure is the next step's work.
 
-- [ ] **Step 3: Pin the new tables, keep the old pins**
+- [x] **Step 3: Pin the new tables, keep the old pins**
 
 In `scripts/check_migrations.sh`, add beside the existing `historical_prices` block (`:383-389`) — which stays, because that table still exists:
 
@@ -178,11 +183,11 @@ want_pk fx_rates "PRIMARY KEY (currency_from, currency_to, date)"
 
 Update the header's column and table counts from the script's own output. Do **not** remove the `historical_prices` pins: Task 6 removes them, in the commit that drops the table.
 
-- [ ] **Step 4: Update the FK inventory**
+- [x] **Step 4: Update the FK inventory**
 
 `tests/foreign_keys_test.rs:103` asserts seven FKs and one cascade. `asset_prices` adds an eighth, cascading. Add it to `expected` in constraint-name order and rename the test to `the_schema_has_exactly_eight_foreign_keys_and_two_of_them_cascade`; extend its doc comment: the second cascade is the same argument as the first — a derived table whose rows outlive their parent is not a record of anything.
 
-- [ ] **Step 5: Write the backfill tests**
+- [x] **Step 5: Write the backfill tests**
 
 `tests/price_backfill_test.rs`, driven the way `tests/migration_type_check_test.rs` does it — `include_str!` the migration against a database created at `0007`, because `test_db::test_pool` runs `sqlx::migrate!` and would apply `0008` before a test body could seed.
 
@@ -196,11 +201,11 @@ Four cases:
 // 4. FX: EURUSD=X on a date -> fx_rates('EUR','USD',date)
 ```
 
-- [ ] **Step 6: Write the audit script**
+- [x] **Step 6: Write the audit script**
 
 `scripts/audit_price_keys.sh`, modelled on `scripts/audit_asset_symbols.sh`: it reports, without changing anything, (a) how many asset-date pairs have two spellings **and disagree** — the rows that will `RAISE`; (b) how many rows match no asset; (c) how many are FX-shaped and how many of those parse. Print each count and the first ten conflicted rows. Exit 0 always: this is a report, not a gate.
 
-- [ ] **Step 7: Run the audit and the tests**
+- [x] **Step 7: Run the audit and the tests**
 
 ```bash
 bash scripts/audit_price_keys.sh
@@ -210,7 +215,7 @@ bash scripts/check_migrations.sh
 cargo test
 ```
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add migrations/0008_price_tables.sql scripts/audit_price_keys.sh scripts/check_migrations.sh \
@@ -240,7 +245,7 @@ The audit script reports the same three numbers before you run it."
 **Interfaces:**
 - Produces: `get_price(asset_id, symbol, isin, pool)`, `get_historical_prices(asset_id, symbol, start, end, pool)`, `get_historical_rates(from, to, start, end, pool)`, private `price_from_db`, `prices_from_db`, `cache_price(asset_id, …)`. **The old symbol-keyed functions stay** so the tree still compiles; Task 4 deletes them.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Three, in `currency_service.rs`'s `mod tests`:
 
@@ -282,12 +287,12 @@ async fn a_pair_rate_is_keyed_by_currency_codes() {
 
 *(The three helpers the tests call — `seed_two_assets_same_symbol`, `seed_asset_with_identity`, `cached_row_count`, `seed_rate` — go in the same `mod tests` and use raw SQL against the new tables.)*
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run: `cargo test --lib services::currency_service::tests::a_cached_close_is_found_by_asset`
 Expected: FAIL to compile — no asset-keyed functions exist.
 
-- [ ] **Step 3: Implement them**
+- [x] **Step 3: Implement them**
 
 Add, leaving the old ones in place:
 
@@ -329,12 +334,12 @@ and `cache_price(asset_id, …)` substituted, and `get_historical_rates(from, to
 `get_historical_prices`' old body against `fx_rates`, building the provider URL from
 `fx_symbol(from, to)`.
 
-- [ ] **Step 4: Run the three tests, then the service suite**
+- [x] **Step 4: Run the three tests, then the service suite**
 
 Run: `cargo test --lib services::currency_service`
 Expected: PASS. The old tests still pass because the old functions still point at `historical_prices`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git commit -m "feat(pricing): asset-keyed price functions beside the symbol-keyed ones
@@ -361,7 +366,7 @@ position should be a compile error, not a runtime bug."
 - Consumes: Task 2's asset-keyed functions.
 - Produces: no new interface. `resolve_close` gains `asset_id`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 In `tests/tax_report_test.rs`, one test proving the read follows the asset and not the spelling:
 
@@ -382,23 +387,23 @@ async fn a_close_cached_under_the_label_is_read_for_the_asset_that_fetched_it() 
 }
 ```
 
-- [ ] **Step 2: Run and watch it fail**
+- [x] **Step 2: Run and watch it fail**
 
 Run: `cargo test --test tax_report_test a_close_cached_under_the_label`
 Expected: FAIL — the report reads `historical_prices` by symbol, so it finds nothing.
 
-- [ ] **Step 3: Switch the call sites**
+- [x] **Step 3: Switch the call sites**
 
 `analytics.rs`: `get_price(asset.id, price_symbol, asset.isin.as_deref(), pool)`; `resolve_close` gains an `asset_id: i64` parameter and calls `get_historical_prices_from_db` → `prices_from_db(asset_id, …)`; the pair prefetch calls `get_historical_rates(&asset.currency, &portfolio.base_currency, …)` instead of `get_historical_prices(fx_pair, …)`.
 
 `stats_engine.rs`: the historical fetch, the DB fallback and the current-price backfill all take `asset.id` first; `get_rate` calls are unchanged (spec §6).
 
-- [ ] **Step 4: Run the affected suites**
+- [x] **Step 4: Run the affected suites**
 
 Run: `cargo test --test tax_report_test && cargo test --test analytics_test && cargo test --test fx_pricing_test`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git commit -m "refactor(pricing): the report and the series read closes by asset
@@ -422,7 +427,7 @@ untouched, because a pair rate was never keyed by an asset."
 **Interfaces:**
 - Produces: `pub async fn seed_price(pool: &DbPool, asset_id: i64, date: NaiveDate, close: &str)` and `pub async fn seed_rate(pool: &DbPool, from: &str, to: &str, date: NaiveDate, close: &str)`.
 
-- [ ] **Step 1: Change `seed_price` and watch the tree fail to compile**
+- [x] **Step 1: Change `seed_price` and watch the tree fail to compile**
 
 ```rust
 pub async fn seed_price(pool: &DbPool, asset_id: i64, date: NaiveDate, close: &str) {
@@ -442,18 +447,18 @@ pub async fn seed_rate(pool: &DbPool, from: &str, to: &str, date: NaiveDate, clo
 
 Delete the symbol-keyed price functions from `currency_service.rs` in the same step; the compiler now names every caller.
 
-- [ ] **Step 2: Fix the call sites the compiler names**
+- [x] **Step 2: Fix the call sites the compiler names**
 
 Mechanical: a test that seeded `("AAA", date, "100")` now seeds `(asset_id, date, "100")`, and a test that seeded `"EURUSD=X"` seeds `seed_rate(&pool, "EUR", "USD", …)`.
 
 **One of them is not mechanical, and it is the point of this task.** `pricing_outage_test` seeds a symbol the provider does not know, to prove an unpriceable asset is refused rather than reported as an outage. It becomes **an asset whose symbol the provider does not know** — the asset row is seeded, the prices are not, and the assertion is unchanged. Deleting the case to make the helper compile would remove the test's reason for existing; a compile that `grep`s clean and a test that still checks nothing is the failure this step exists to catch.
 
-- [ ] **Step 3: Run the whole suite**
+- [x] **Step 3: Run the whole suite**
 
 Run: `cargo test`
 Expected: PASS, with `price_uniqueness_test` rewritten (its subject was the old PK) to assert the new one: two writes for one asset-date leave one row; two assets with one symbol keep separate rows.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git commit -m "refactor(pricing): remove the symbol-keyed cache, and seed prices by asset
@@ -478,7 +483,7 @@ the provider does not know - the test's point, not a deleted line."
 **Interfaces:**
 - Produces: `export` reads `asset_prices` joined to `assets` and emits under the asset's **label**; `restore` inserts into `asset_prices` for every restored asset whose label matches the bundle row.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `tests/backup_test.rs`:
 
@@ -500,12 +505,12 @@ In `tests/isolation_test.rs`, one case: an `asset_prices` row belonging to anoth
 asset is not readable through any route, and `check_access_gate.sh` cannot prove it — this test
 is the gate that can (identity spec §11 owes it).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run: `cargo test --test backup_test a_bundle_price_fans_out`
 Expected: FAIL — restore writes `historical_prices`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `export.rs`: `prices_for` takes the portfolio's assets and reads
 
@@ -534,12 +539,12 @@ overwrite what is cached.
 `mod.rs`: rewrite `allow_price_restore`'s comment — the hazard it names (`no owner_id`) is gone;
 the flag now means "a restore writes price history", which is a smaller claim.
 
-- [ ] **Step 4: Run the backup suites**
+- [x] **Step 4: Run the backup suites**
 
 Run: `cargo test --test backup_test && cargo test --test backup_detail_test && cargo test --test isolation_test`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git commit -m "feat(backup): prices are exported by label and restored per asset
@@ -567,7 +572,7 @@ described is gone."
 - Modify: `.sqlx/` (regenerate)
 - Modify: `backend_rust/scripts/check_sqlx_cache.sh` (if its residue count is pinned)
 
-- [ ] **Step 1: Write the drop**
+- [x] **Step 1: Write the drop**
 
 ```sql
 -- 0009: the old table's job is done. 0008 created the new tables and filled them; the code
@@ -577,7 +582,7 @@ described is gone."
 DROP TABLE historical_prices;
 ```
 
-- [ ] **Step 2: Remove the old pins and regenerate the cache**
+- [x] **Step 2: Remove the old pins and regenerate the cache**
 
 Delete the `historical_prices` block (`:383-389`) and its `want_pk` (`:487`) from
 `check_migrations.sh`, and update the header counts from the script's own output.
@@ -587,19 +592,21 @@ cd backend_rust && export DATABASE_URL=… && cargo sqlx prepare -- --all-target
 ```
 Expected: the cache changes, because queries that named `historical_prices` are gone and the new ones were added in Tasks 2–5.
 
-- [ ] **Step 3: Prove nothing still names the table**
+- [x] **Step 3: Prove nothing still names the table**
 
 ```bash
 grep -rn "historical_prices" src/ tests/ migrations/0009* | grep -v "^migrations/0009"
 ```
 Expected: no hits in `src/` or `tests/`; only `0009` and historical migrations mention it.
 
-- [ ] **Step 4: Run everything**
+**As run:** 35 hits, all of them the surviving function name `get_historical_prices` or prose about the dropped table — no SQL names it. Grep for the statements instead: `grep -rnE "(FROM|INTO|UPDATE|DROP TABLE) historical_prices" src/ tests/` answers the question this step is actually asking.
+
+- [x] **Step 4: Run everything**
 
 Run: `cargo test && bash scripts/check_migrations.sh && bash scripts/check_sqlx_cache.sh && bash scripts/check_no_symbol_pricing.sh`
 Expected: PASS. `check_no_symbol_pricing.sh` is unchanged by design (spec §8) — verify rather than assume.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git commit -m "feat(schema): 0009 drops historical_prices
@@ -615,7 +622,9 @@ the migrations directory, so a stale pin passes against a stale schema."
 
 **No commit; this is the gate run and the hand-over.**
 
-- [ ] **Step 1: All twelve gates, in `AGENTS.md`'s order**
+- [x] **Step 1: All twelve gates, in `AGENTS.md`'s order**
+
+**As run:** in CI at the branch tip, not locally — `build-and-test` is green through `cargo build --release`'s sibling job `release-build`, and every gate below appears in `.github/workflows/ci.yml` in this order.
 
 ```bash
 cd backend_rust
@@ -633,14 +642,16 @@ cargo clippy --all-targets
 cargo build --release
 ```
 
-- [ ] **Step 2: Artifacts that must NOT have moved**
+- [x] **Step 2: Artifacts that must NOT have moved**
 
 ```bash
 git diff --stat $(git merge-base origin/main HEAD)..HEAD -- docs/backup-schema/v2.json
 ```
 Expected: empty. The bundle format did not change (G4). If it moved, the restore path leaked a format change.
 
-- [ ] **Step 3: The pre-deploy sequence, written down for the operator**
+**As run:** the command cannot return empty — `v2.json` is created by this branch (`570391b`), so the diff against `origin/main` is the whole file. Compared against its own introduction instead, it moved once: `b893671`, two `description` strings, no field, type, `required` entry or `enum`. G4 holds.
+
+- [x] **Step 3: The pre-deploy sequence, written down for the operator**
 
 1. `--print-backup-schema` is unchanged; export a bundle and **verify it opens** (restore into a
    scratch database).

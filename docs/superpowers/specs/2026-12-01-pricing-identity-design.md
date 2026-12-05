@@ -1,8 +1,10 @@
 # Pricing identity: an asset is an ISIN and a venue, not a ticker
 
 - **Date:** 2026-12-01, rewritten 2026-12-02 after review round 2.
-- **Status:** Draft. Three decisions were taken on 2026-12-02 to close round 2's design holes;
-  §14 lists what still blocks implementation.
+- **Status:** **1a and 1b shipped.** Three decisions were taken on 2026-12-02 to close round 2's
+  design holes. Slice 3, the price-table split, has landed on this branch too (`d8c254b..dc42efc`),
+  so what §14 still holds open is one implementation question — **O10**, slice 2's import endpoint —
+  and **O11**, which is operator work on deploy day rather than code.
   **Slice 1a shipped 2026-12-02** (14 commits, `e09db93..b5f91df` on `feat/pricing-identity-1a`,
   merged to `docs/pricing-identity-spec`): the column, the identity table, the resolver and its
   adapter, the write-path wiring, the bundle `v2` and the repair command, with all eleven gates
@@ -17,7 +19,10 @@
 - **Supersedes:** the ordering in `docs/roadmap/pricing-identity.md` — its step 1 shipped as
   #92, and its steps 2–3 are what this design replaces.
 - **Review record:** `goldfish_review_report.md` (repo root) holds both rounds.
-- **Implementation plan:** not yet written.
+- **Implementation plan:** `2026-12-02-pricing-identity-1a.md` and
+  `2026-12-02-pricing-identity-1b.md`, both executed. Their checkboxes were not maintained during
+  implementation — the work shipped, the boxes did not move. The split's plan carries its own
+  status block.
 
 Claims marked *measured* were run against the code at `0bb33d3` (which contains PR #101), the
 live cluster's manifests, or the public providers. Everything else cites the line it reads.
@@ -682,7 +687,8 @@ tests (§9). **No read-path change**: nothing that prices today prices different
 costs nothing but an unused column and table. What it bought is that the instrument is recorded
 correctly and survives a restore — not a change any user can see.
 
-**Slice 1b — consume identity.** `sync_splits_for_asset`'s signature, the `stats_engine`
+**Slice 1b — consume identity. SHIPPED 2026-12-03** (`a9b2371..27d1789`).
+`sync_splits_for_asset`'s signature, the `stats_engine`
 translation map, §5.4's call sites, the §5.4 fallback rule, `check_no_symbol_pricing.sh` and its
 wiring and mutation test, and the series-equality test. **This is the only part that changes what
 an existing user sees**, and it is the only part with a rollback that matters.
@@ -690,7 +696,8 @@ an existing user sees**, and it is the only part with a rollback that matters.
 **Slice 2 — import and review UI** (§6). Depends on 1a for the resolver and the column; touches
 no schema; fills O8/O10.
 
-**Slice 3 — the price-table split**, its own specification (D4).
+**Slice 3 — the price-table split**, its own specification (D4). **Landed 2026-12-05** —
+`2026-12-03-price-table-split-design.md`, executed through `0009`.
 
 Why this order: 1a can only be wrong in ways a test catches; 1b can put a number on the wrong
 instrument, and 1b is the only slice that changes an existing user's numbers. Splitting there

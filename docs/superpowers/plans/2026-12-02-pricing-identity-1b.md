@@ -2,6 +2,10 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Status: executed — shipped 2026-12-03** as `a9b2371..27d1789` on `docs/pricing-identity-spec`.
+The checkboxes below were never ticked while the work was being done, so they read as outstanding
+when they are not; they were left as written rather than reconstructed after the fact.
+
 **Goal:** Make the price path ask for the **resolved** provider symbol instead of `assets.symbol`, with the label as the fallback when nothing is resolved — so a cached or requested price names the instrument it actually is, and a stale resolution cannot silently price a different company.
 
 **Architecture:** One new read helper loads `asset_id → provider_symbol` for a whole portfolio in a single query; every price, rate and split-sync call site resolves through it and falls back to the label when there is no row. `stats_engine` keeps its maps keyed by the label and changes only what it **fetches by**, so no consumer of those maps moves. A static gate then fails the build if a call site goes back to passing `asset.symbol` directly.

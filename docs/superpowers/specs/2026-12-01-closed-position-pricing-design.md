@@ -1,7 +1,8 @@
 # A closed position must not need a live price
 
 - **Date:** 2026-12-01
-- **Status:** Draft — specification complete, awaiting approval to implement.
+- **Status:** **Shipped as #101** (merged to `main` at `0bb33d3`). Kept here as the design record;
+  the plan beside it is `2026-12-02-closed-position-pricing.md`.
 - **Symptom:** a dated tax report refuses to produce, listing `No price for GTQ1`
   (`frontend/src/components/ReportControls.tsx:91`), for a holding sold years before the
   report window and with no open position in it.
@@ -10,7 +11,8 @@
   prerequisite — nothing here depends on ISIN resolution, a venue, a provider symbol, or a
   schema change.
 - **Follow-ups:** §11. Three defects are recorded here and deliberately not fixed.
-- **Implementation plan:** not yet written.
+- **Implementation plan:** `2026-12-02-closed-position-pricing.md`. Its checkboxes were not
+  maintained during the implementation — the work shipped, the boxes did not move.
 - **Review record:** `goldfish_review_report_closed-position.md` (repo root). Its **Appendix A**
   holds the enumeration of existing tests verified as unaffected (§7).
 

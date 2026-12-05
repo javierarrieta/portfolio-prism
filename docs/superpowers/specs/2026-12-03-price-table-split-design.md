@@ -1,11 +1,19 @@
 # The price tables: an asset's closes belong to the asset
 
 - **Date:** 2026-12-03
-- **Status:** Design approved in brainstorm; written spec awaiting review. No implementation plan yet.
+- **Status:** **Implemented on this branch, spec still awaiting review.** The plan exists
+  (`2026-12-03-price-table-split.md`) and Tasks 1–6 of it landed in `d8c254b..dc42efc`: `0008`
+  creates and backfills `asset_prices` and `fx_rates`, the price layer and its call sites move to
+  the asset key, the bundle keeps its label-keyed shape, and `0009` drops `historical_prices`.
+  What is owed is a review of this document — the code now exists to review against, which is what
+  the earlier drafts lacked.
 - **Predecessors:** `2026-12-01-pricing-identity-design.md` decided this split (D4) and carved it
   out (its §13 slice 3) because it carries the only `DROP TABLE` in the body of work. Slices 1a
   and 1b shipped; this is the third and last.
-- **Review record:** not yet written; this is the first draft.
+- **Review record:** **not written — this is the outstanding review.** The two records at the
+  repo root cover the sibling specs (`goldfish_review_report.md` is the identity design,
+  `goldfish_review_report_closed-position.md` the closed-position one); this spec is the one in
+  #102 with no reviewer's pass over it, and it is the one carrying the `DROP TABLE`.
 
 Claims marked *measured* were run against the code at `951a0c7` (the tip of the identity work).
 

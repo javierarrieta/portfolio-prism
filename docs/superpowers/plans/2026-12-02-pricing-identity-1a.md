@@ -2,6 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Status: executed — shipped 2026-12-02** as `e09db93..b5f91df` on `feat/pricing-identity-1a`,
+merged into `docs/pricing-identity-spec`. The checkboxes below were never ticked while the work was
+being done, so they read as outstanding when they are not; they were left as written rather than
+reconstructed after the fact.
+
 **Goal:** Store `isin` + `exchange` on an asset, derive a provider symbol behind a testable resolver seam, cache it in `asset_pricing_identity`, carry the venue through the backup bundle, and give the operator a repair command — **without changing what any existing asset prices by.**
 
 **Architecture:** A new `services::identity` module owns the `IdentityResolver` trait, the OpenFIGI adapter, the MIC table and the offline fake. The write path resolves *before* it acquires a connection and writes the asset row and its identity row in one transaction (`insert` keeps its signature by delegating to `insert_with_identity`). Read paths are untouched: no call site changes in this slice, so absence of a resolution is a cache miss and nothing that prices today prices differently.
