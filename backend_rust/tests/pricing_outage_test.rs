@@ -376,4 +376,8 @@ async fn a_created_asset_during_a_provider_outage_creates_without_a_warning() {
     assert_eq!(resp.status(), rocket::http::Status::Ok);
     let body: serde_json::Value = resp.into_json().await.unwrap();
     assert_eq!(body["warnings"], serde_json::json!([]), "{body}");
+    assert!(
+        yahoo.paths().iter().any(|p| p.contains("/v8/finance/chart/VWCE")),
+        "the probe must actually consult the provider, not short-circuit to no warning"
+    );
 }

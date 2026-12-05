@@ -55,7 +55,15 @@ async fn a_client_cannot_supply_the_provider_symbol() {
     // The mutation test D3 owes: this must fail if the field ever starts being honoured.
     let (pool, uid) = db_with_user("write-echo").await;
     let pid = common::seed_portfolio(&pool, uid, "P", "EUR").await;
-    let resolver = FakeResolver::always(ResolveOutcome::NoUniversalId);
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BZW84"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: Some("Vanguard".into()),
+            security_type: Some("ETF".into()),
+        },
+    )]);
     let client = rocket::local::asynchronous::Client::tracked(build_rocket_with_identity(
         pool.clone(),
         uid,
@@ -76,16 +84,20 @@ async fn a_client_cannot_supply_the_provider_symbol() {
         .await;
     assert_eq!(resp.status(), rocket::http::Status::Ok);
 
-    let stored: Vec<(String,)> = sqlx::query_as(
+    let (stored,): (String,) = sqlx::query_as(
         "SELECT i.provider_symbol FROM asset_pricing_identity i
            JOIN assets a ON a.id = i.asset_id WHERE a.portfolio_id = $1",
     )
     .bind(pid)
-    .fetch_all(&pool)
+    .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(
-        stored.iter().all(|(s,)| s != "ATTACKER.PWN"),
-        "a client-supplied provider symbol reached the identity table: {stored:?}"
+    assert_eq!(
+        stored, "VWCE.DE",
+        "the resolved provider symbol is what must be stored, not a client-supplied one"
+    );
+    assert_ne!(
+        stored, "ATTACKER.PWN",
+        "a client-supplied provider symbol reached the identity table: {stored}"
     );
 }

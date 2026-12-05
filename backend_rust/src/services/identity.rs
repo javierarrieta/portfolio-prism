@@ -146,6 +146,9 @@ pub enum Priceability {
 /// split between them is exactly the one this needs: `NoData` is what
 /// `classify_chart_failure` answers for a not-found envelope, `ProviderUnavailable` for a
 /// provider that could not be asked.
+///
+/// A successful probe is not read-only: `get_price`'s `Ok` path calls `cache_price`, so the
+/// close it fetched is stored and can answer the next pricing request.
 pub async fn priceability(
     svc: &crate::services::currency_service::CurrencyService,
     asset_id: i64,
