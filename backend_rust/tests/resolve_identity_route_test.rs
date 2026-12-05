@@ -31,6 +31,22 @@ async fn the_cap_answers_422_and_a_junk_mic_answers_400() {
     let json: serde_json::Value = resp.into_json().await.unwrap();
     assert_eq!(json["max"], 100, "the refusal names the cap");
 
+    // The same over-cap batch but every row carries a real ISIN must still be a 422, not a
+    // 429: the cap is charged before it is checked, and 101 ISINs cost 11 requests against
+    // a burst of 10, which the bucket refuses outright.
+    let too_many_with_isins: Vec<serde_json::Value> = (0..101)
+        .map(|i| serde_json::json!({ "client_ref": format!("r{i}"), "isin": "IE00BK5BZW84", "exchange": "" }))
+        .collect();
+    let resp = client
+        .post("/api/assets/resolve-identity")
+        .header(common::session_header())
+        .json(&body(serde_json::Value::Array(too_many_with_isins)))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), rocket::http::Status::UnprocessableEntity);
+    let json: serde_json::Value = resp.into_json().await.unwrap();
+    assert_eq!(json["max"], 100, "the refusal names the cap");
+
     let resp = client
         .post("/api/assets/resolve-identity")
         .header(common::session_header())

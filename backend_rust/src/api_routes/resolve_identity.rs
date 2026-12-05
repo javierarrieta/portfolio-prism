@@ -20,7 +20,7 @@ use crate::auth::guard::AuthedUser;
 use crate::rate_limit::RequestBudget;
 use crate::services::identity::{Candidate, IdentityResolver};
 use crate::services::identity_preview::{
-    BatchError, ItemOutcome, ItemRequest, ProviderStatus, provider_requests, resolve_batch,
+    BatchError, ItemOutcome, ItemRequest, ProviderStatus, MAX_ITEMS, provider_requests, resolve_batch,
 };
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -245,6 +245,17 @@ pub async fn resolve_identity(
             exchange: i.exchange.clone(),
         })
         .collect();
+
+    // The cap is answered before anything is charged: an over-cap file of 101 rows that all
+    // carry an ISIN must be a 422 naming the cap, not a 429 from a burst that cannot pay the
+    // 11-request charge. `resolve_batch` keeps its own check as the backstop for Task 6's
+    // direct service call.
+    if items.len() > MAX_ITEMS {
+        return Err(fail(
+            Status::UnprocessableEntity,
+            serde_json::json!({"error": "too_many_items", "given": items.len(), "max": MAX_ITEMS}),
+        ));
+    }
 
     // Charged before the work, and only for rows that will actually reach a provider: a file
     // of rows with no ISIN costs nothing and must not spend a budget another caller needs.
