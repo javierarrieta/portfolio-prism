@@ -44,10 +44,16 @@ pub(crate) fn fx_symbol(from: &str, to: &str) -> String {
 /// The currency pair a provider spelling names: `EURUSD=X` → `("EUR", "USD")`.
 ///
 /// `get_rate` keeps its signature and builds its URL from [`fx_symbol`], so `rate_from_db`
-/// still receives that spelling — but `fx_rates` is keyed by currency codes, and §6 demotes
-/// the provider dialect to a URL builder. This is the one place the spelling is turned back
-/// into a pair. It lives here rather than in a SQL `substr` so the demotion stays visible:
-/// the database is never asked about a provider ticker.
+/// receives that spelling — but `fx_rates` is keyed by currency codes, and §6 demotes the
+/// provider dialect to a URL builder. This is the one place the spelling is turned back into
+/// a pair. It lives here rather than in a SQL `substr` so the demotion stays visible: the
+/// database is never asked about a provider ticker.
+///
+/// Test-only today. `rate_from_db` reads `historical_prices` by the provider's spelling, and
+/// moves to `fx_rates` — through this function — in the same commit that moves `get_rate`'s
+/// provider tail to [`get_historical_rates`](CurrencyService::get_historical_rates), so both
+/// halves of the FX read path change store together.
+#[allow(dead_code)]
 fn pair_from_symbol(symbol: &str) -> Option<(String, String)> {
     let upper = symbol.to_uppercase();
     let codes = upper.strip_suffix("=X").unwrap_or(&upper);
@@ -166,8 +172,11 @@ pub(crate) async fn prices_from_db(
 /// Every stored rate for one pair inside a window, ascending by date.
 ///
 /// The pair is currency codes. `fx_symbol`'s spelling is the provider's, and it stops at the
-/// URL — so this is the same read `get_historical_rates` and `rate_from_db` make, in one
-/// place instead of two.
+/// URL — so this is the same read `get_historical_rates` makes, in one place instead of two.
+/// Both codes are upper-cased here rather than in every caller: the table holds the canonical
+/// form, and a caller passing `eur` should read the row the writer wrote, not a silently empty
+/// window. Upper-casing an upper-case pair changes nothing, so the normalisation is idempotent
+/// and cannot double-apply.
 async fn rates_from_db(
     currency_from: &str,
     currency_to: &str,
@@ -175,6 +184,7 @@ async fn rates_from_db(
     end_date: NaiveDate,
     pool: &DbPool,
 ) -> Result<Vec<(NaiveDate, Decimal)>> {
+    let (currency_from, currency_to) = (currency_from.to_uppercase(), currency_to.to_uppercase());
     let rows = sqlx::query!(
         "SELECT date, close_price FROM fx_rates
           WHERE currency_from = $1 AND currency_to = $2 AND date >= $3 AND date <= $4
@@ -577,17 +587,22 @@ impl CurrencyService {
     /// "A window that actually reaches `date`" is a real limit, not a figure of
     /// speech, and the two read paths enforce it differently. The cache records the
     /// window its fetch covered, so [`FxSeries::rate_at`](FxSeries::rate_at) rejects a
-    /// date outside those bounds exactly. `fx_rates` records no coverage, so the database
-    /// path uses a proxy: the newest stored row must be within `PRICE_WINDOW_FRESH_DAYS`
-    /// of `date`, or the window is treated as incomplete and the provider is asked for the
-    /// tail. A per-pair coverage record is the follow-up that would replace the proxy.
+    /// date outside those bounds exactly. `historical_prices` records no coverage, so the
+    /// database path uses a proxy: the newest stored row must be within
+    /// `PRICE_WINDOW_FRESH_DAYS` of `date`, or the window is treated as incomplete and the
+    /// provider is asked for the tail. A per-pair coverage record is the follow-up that
+    /// would replace the proxy.
     ///
     /// Read order is database first, provider second — the same order
     /// [`get_historical_prices_by_symbol`](Self::get_historical_prices_by_symbol) now uses,
     /// and for the same reason: it is what makes a past-dated conversion testable without a
-    /// network. Both of this function's read paths stay symbol-keyed until the call sites
-    /// move: `rate_from_db` reads `fx_rates` by the pair it derives from `fx_symbol`'s
-    /// spelling, and the provider tail is fetched through the symbol-keyed reader.
+    /// network. Both of this function's read paths stay on `historical_prices`, keyed by the
+    /// provider's pair spelling, until the call sites move: `rate_from_db` and this
+    /// function's provider tail switch to `fx_rates` together, in that one commit, so the
+    /// two halves of the FX path never read different tables. Switching one half alone
+    /// changes which close prices a date — a snapshot row wins forever, or a close up to
+    /// `PRICE_WINDOW_FRESH_DAYS` older than the old code's answers — which is why they move
+    /// as a pair.
     pub async fn get_rate(
         &self,
         from_curr: &str,
@@ -660,10 +675,13 @@ impl CurrencyService {
     /// cannot answer", which is not the same as "no rate exists" — only the provider
     /// can say that.
     ///
-    /// Reads `fx_rates` by currency codes. The signature still takes the provider's pair
-    /// spelling because [`get_rate`](Self::get_rate) builds it and keeps its contract;
-    /// [`pair_from_symbol`] is where that spelling becomes a pair, and a symbol that is not
-    /// one produces `None` rather than a guess.
+    /// Reads `historical_prices` by the provider's pair spelling, which is the table and the
+    /// key [`get_rate`](Self::get_rate)'s provider tail writes. It moves to `fx_rates` —
+    /// `pair_from_symbol` turning `EURUSD=X` into the codes `routes` holds — in the same
+    /// commit that moves that tail to [`get_historical_rates`](Self::get_historical_rates),
+    /// and not before: the two halves of one read path have to name the same store, or a
+    /// fetched close lands where the reader does not look while the reader serves the
+    /// snapshot the migration left behind.
     async fn rate_from_db(
         &self,
         symbol: &str,
@@ -671,10 +689,20 @@ impl CurrencyService {
         date: NaiveDate,
         pool: &DbPool,
     ) -> Result<Option<RateAt>> {
-        let Some((currency_from, currency_to)) = pair_from_symbol(symbol) else {
-            return Ok(None);
-        };
-        let series = rates_from_db(&currency_from, &currency_to, window_start, date, pool).await?;
+        let rows = sqlx::query!(
+            "SELECT date, close_price FROM historical_prices
+                 WHERE symbol = $1 AND date >= $2 AND date <= $3 ORDER BY date",
+            symbol,
+            window_start,
+            date
+        )
+        .fetch_all(pool)
+        .await?;
+
+        let series: Vec<(NaiveDate, Decimal)> = rows
+            .into_iter()
+            .map(|r| (r.date, crate::db_types::str_to_decimal(&r.close_price)))
+            .collect();
 
         // The same coverage rule `get_historical_prices_by_symbol` applies to its stored
         // window, and for the same reason: rows that stop short of `date` are an
@@ -1181,9 +1209,10 @@ impl CurrencyService {
         end_date: NaiveDate,
         pool: &DbPool,
     ) -> Result<Vec<(NaiveDate, Decimal)>, PricingError> {
-        // The pair is stored in the codes' canonical upper case — `fx_symbol` upper-cases
-        // what it is given and the backfill upper-cases its own — so a lower-case caller
-        // reads the row the writer wrote instead of missing it.
+        // Normalised once here because this function writes the pair into two places —
+        // `fx_symbol`'s URL and the `fx_rates` key. `rates_from_db` upper-cases its own
+        // arguments too, so a caller that skipped this would still read the right row; the
+        // write would not.
         let (currency_from, currency_to) = (from.to_uppercase(), to.to_uppercase());
 
         let mut db_rates = rates_from_db(
@@ -1811,35 +1840,74 @@ mod tests {
         );
     }
 
-    /// `EURUSD=X` is what the provider is asked for; `fx_rates` is keyed by the pair. Both
-    /// readers have to spell it the same way the writer does, or the row one of them stored
-    /// is a row the other never finds.
+    /// The asset-keyed window reader: the freshness gate, the write transaction and the merge
+    /// all run here, against a window the database can answer, so the provider — which the
+    /// offline service can only fail — is never reached. Two assets sharing a label is what
+    /// makes it a per-asset read rather than a per-label one.
+    #[tokio::test]
+    async fn a_stored_window_is_read_for_its_own_asset() {
+        let pool = priced_pool().await;
+        let (asset_a, asset_b) = seed_two_assets_same_symbol(&pool).await;
+        let svc = crate::offline_pricing_service();
+
+        let start = day("2024-02-26");
+        let end = day("2024-03-01");
+        svc.cache_price(asset_a, "AAA", day("2024-02-27"), dec("99"), &pool)
+            .await;
+        svc.cache_price(asset_a, "AAA", end, dec("100"), &pool).await;
+        svc.cache_price(asset_b, "AAA", end, dec("200"), &pool).await;
+
+        // The newest row sits on the window's end date, so `stored_window_is_fresh` answers
+        // from the database. Ascending, both of A's closes, none of B's.
+        assert_eq!(
+            svc.get_historical_prices(asset_a, "AAA", start, end, &pool)
+                .await
+                .unwrap(),
+            vec![(day("2024-02-27"), dec("99")), (end, dec("100"))]
+        );
+        assert_eq!(
+            svc.get_historical_prices(asset_b, "AAA", start, end, &pool)
+                .await
+                .unwrap(),
+            vec![(end, dec("200"))],
+            "the window is the asset's, not the label's"
+        );
+
+        // The raw reader agrees, and it is the one the dated report will call directly.
+        assert_eq!(
+            prices_from_db(asset_b, start, end, &pool).await.unwrap(),
+            vec![(end, dec("200"))]
+        );
+    }
+
+    /// `EURUSD=X` is what the provider is asked for; `fx_rates` is keyed by the pair. The
+    /// pair-keyed reader has to spell it the same way the writer does, or the row one of them
+    /// stored is a row the other never finds.
+    ///
+    /// `rate_from_db` is deliberately not in here: it reads `historical_prices` by the
+    /// provider's spelling until the commit that moves it and `get_rate`'s provider tail to
+    /// `fx_rates` together. Its coverage rule is pinned by
+    /// `rate_from_db_refuses_a_stored_window_that_stops_short_of_the_date`, seeded through the
+    /// table it actually reads.
     #[tokio::test]
     async fn a_pair_rate_is_keyed_by_currency_codes() {
         let pool = empty_pool().await;
         seed_rate(&pool, "EUR", "USD", day("2024-03-01"), dec("1.08")).await;
         let svc = crate::offline_pricing_service();
 
-        // The pair reader: a seeded window that reaches its end date answers without asking
-        // the provider, so this is hermetic.
+        // A seeded window that reaches its end date answers without asking the provider, so
+        // this is hermetic.
         let series = svc
             .get_historical_rates("EUR", "USD", day("2024-02-20"), day("2024-03-01"), &pool)
             .await
             .unwrap();
         assert_eq!(series, vec![(day("2024-03-01"), dec("1.08"))]);
 
-        // And the reader `get_rate` still calls, which is handed the provider's spelling and
-        // has to read the same row.
-        assert_eq!(
-            svc.rate_from_db("EURUSD=X", day("2024-02-20"), day("2024-03-01"), &pool)
-                .await
-                .unwrap(),
-            Some(RateAt { rate: dec("1.08"), date_used: day("2024-03-01") })
-        );
+        // The provider's spelling becomes a pair here and nowhere else: it is what the URL is
+        // built from, never what the table is keyed by.
         assert_eq!(
             pair_from_symbol(&fx_symbol("EUR", "USD")),
-            Some(("EUR".to_string(), "USD".to_string())),
-            "the provider's spelling becomes a pair at the read, and nowhere else"
+            Some(("EUR".to_string(), "USD".to_string()))
         );
 
         let spellings: Vec<String> =
@@ -1938,8 +2006,10 @@ mod tests {
     /// row here sits 10 days before the requested date — inside `FX_LOOKBACK_DAYS`,
     /// so `select_rate` alone serves it and the provider is never asked.
     ///
-    /// Seeded through `fx_rates`, because that is the table `rate_from_db` reads: the pair is
-    /// currency codes there, and `EURUSD=X` is only the provider's spelling of it.
+    /// Seeded through `historical_prices`, because that is the table `rate_from_db` reads. The
+    /// reader moves to `fx_rates` in the commit that moves `get_rate`'s provider tail, so that
+    /// the write path and both reads name one store; until then this test seeds the store the
+    /// reader actually reads.
     #[tokio::test]
     async fn rate_from_db_refuses_a_stored_window_that_stops_short_of_the_date() {
         let svc = crate::offline_pricing_service();
@@ -1949,7 +2019,8 @@ mod tests {
         // Incomplete coverage: the newest stored close is 10 days short of the date.
         let stale_pool = empty_pool().await;
         let stale = requested - chrono::Duration::days(10);
-        seed_rate(&stale_pool, "EUR", "USD", stale, dec("0.9125")).await;
+        let stale_str = stale.format("%Y-%m-%d").to_string();
+        seed_prices(&stale_pool, "EURUSD=X", &[(&stale_str, "0.9125")]).await;
         let incomplete = svc
             .rate_from_db("EURUSD=X", window_start, requested, &stale_pool)
             .await
@@ -1964,7 +2035,8 @@ mod tests {
         // within `PRICE_WINDOW_FRESH_DAYS` still answers, with its own date.
         let fresh_pool = empty_pool().await;
         let fresh = requested - chrono::Duration::days(PRICE_WINDOW_FRESH_DAYS);
-        seed_rate(&fresh_pool, "EUR", "USD", fresh, dec("1.0500")).await;
+        let fresh_str = fresh.format("%Y-%m-%d").to_string();
+        seed_prices(&fresh_pool, "EURUSD=X", &[(&fresh_str, "1.0500")]).await;
         let complete = svc
             .rate_from_db("EURUSD=X", window_start, requested, &fresh_pool)
             .await
