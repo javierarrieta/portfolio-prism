@@ -2,10 +2,13 @@
 # The migration is the schema. This checks a Postgres database against it, and it pins
 # four things, because each one has a different way of going wrong silently:
 #
-#   1. every column's type and NOT NULL-ness (all 70 columns of the eleven tables, 54 of
-#      them NOT NULL, not a sample — sqlx-postgres type-checks at run time, so a wrong
-#      column type is a request failing in production rather than a compile error, and a
-#      column made nullable is a `None` the Rust structs have no field for),
+#   1. every column's type and NOT NULL-ness (70 columns of the eleven app tables, 54 of
+#      them NOT NULL — sqlx-postgres type-checks at run time, so a wrong column type is a
+#      request failing in production rather than a compile error, and a column made
+#      nullable is a `None` the Rust structs have no field for). The per-column pins cannot
+#      see a column that was *added*, so the counts are checked too (`want_column_inventory`
+#      at the end): an extra column fails the gate rather than passing because nothing
+#      pinned, or unpinned, it.
 #   2. ids being GENERATED *ALWAYS* identity, so a supplied id is refused: the SQL form
 #      of the bundle rule that ids are never trusted from the file,
 #   3. every `ON CONFLICT` target — `split_sync.asset_id`, `historical_prices (symbol, date)`,
@@ -99,6 +102,32 @@ want_pk() { # table expected-primary-key
     || { echo "FAIL could not read the primary key of $1 from $DATABASE_URL"; exit 1; }
   [ "$d" = "$2" ] || { echo "FAIL $1 primary key is '$d', expected '$2'"; exit 1; }
   echo "ok   $1 primary key = $2"
+}
+
+# The inventory the per-column pins below add up to. Every `want`/`want_notnull` line pins
+# one column, and none of them notices a column that was added: a migration that ALTERs a
+# table to add a column the Rust structs do not know about passes all of them. So the two
+# counts the header quotes are checked as well, against the app tables the script pins —
+# `_sqlx_migrations` is excluded because it is the ledger, and its shape is
+# `want_migration_ledger`'s business, not this.
+want_column_inventory() { # tables columns
+  local t c
+  t=$(q "select count(*) from information_schema.tables
+          where table_schema = 'public' and table_type = 'BASE TABLE'
+            and table_name <> '_sqlx_migrations'") \
+    || { echo "FAIL could not count the tables of $DATABASE_URL"; exit 1; }
+  [ "$t" = "$1" ] \
+    || { echo "FAIL the schema has $t app tables, expected $1: one was added or removed, and the header count in this script is the only thing that would have said so"; exit 1; }
+  c=$(q "select count(*)
+           from information_schema.columns c
+           join information_schema.tables t
+             on t.table_schema = c.table_schema and t.table_name = c.table_name
+          where c.table_schema = 'public' and t.table_type = 'BASE TABLE'
+            and c.table_name <> '_sqlx_migrations'") \
+    || { echo "FAIL could not count the columns of $DATABASE_URL"; exit 1; }
+  [ "$c" = "$2" ] \
+    || { echo "FAIL the schema has $c app columns, expected $2: one was added or removed, and the per-column pins below cannot see an addition"; exit 1; }
+  echo "ok   $1 app tables and $2 columns across them"
 }
 
 # A named unique index, keyed on exactly the given columns. Every ON CONFLICT target in
@@ -533,6 +562,7 @@ want_asset_symbol_index
 want_assets_exchange_check
 want_type_check
 want_status_check
+want_column_inventory 11 70
 want_migration_ledger
 
 echo "schema shape ok"

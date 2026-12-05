@@ -24,35 +24,60 @@ CREATE TABLE fx_rates (
     PRIMARY KEY (currency_from, currency_to, date)
 );
 
--- FX first: it is the half that needs no asset, so a failure here cannot be confused
--- with a symbol that matched nothing.
-INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
-SELECT upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date, close_price
-FROM historical_prices
-WHERE upper(symbol) ~ '^[A-Z]{6}=X$'
-ON CONFLICT DO NOTHING;
-
--- Asset closes, and the one rule that decides them.
+-- Both backfills obey one rule: one distinct close per key, or a raise.
 --
--- Every spelling an asset claims is collected — its label, and every resolved provider
--- symbol it holds (one per provider) — and every `historical_prices` row any of them
--- reaches is a candidate for that (asset, date). Case is not part of a spelling: the join
--- is on `upper(symbol)`, so `SWDA` and `swda` are the same claim and both are candidates.
---
--- Exactly one distinct close per (asset, date) is the only thing the insert can honestly
--- write. More than one — the label against the provider (spec D3), a case variant against
--- its own spelling, or a formatting difference like '100' against '100.0' — is a choice
--- the migration is not entitled to make, so it raises, naming every value it saw rather
--- than letting row order pick. When the values agree there is nothing to choose, which is
--- why the provider spelling being the more trustworthy instrument identity costs nothing
--- here: it is what makes them one asset, and one value is all that is written.
+-- `historical_prices` is keyed `(symbol, date)` with `symbol TEXT`, and every lookup here
+-- folds case. So more than one of its rows can reach the same key in the new tables:
+-- `SWDA` and `swda`, `EURUSD=X` and `eurusd=x`, a label and a resolved provider symbol, a
+-- formatting difference like '100' against '100.0'. Picking one of those by row order is a
+-- wrong number on a tax statement with nothing to show a choice was made, so the migration
+-- collects the distinct values per key and raises, naming the key and every value it saw.
+-- When the values agree there is nothing to choose, and one value is all that is written.
 DO $$
 DECLARE
+    fx_mismatch record;
     mismatch record;
     unlanded record;
     stranded_fx bigint;
 BEGIN
-    -- The claim set, written out in each statement rather than cached in a temp table, so
+    -- FX first: it is the half that needs no asset, so a failure here cannot be confused
+    -- with a symbol that matched nothing. `EURUSD=X` and `eurusd=x` are one pair and both
+    -- reach fx_rates('EUR','USD',date), so an insert without this check would keep
+    -- whichever row the scan happened to reach first.
+    FOR fx_mismatch IN
+        SELECT upper(substr(symbol, 1, 3)) AS currency_from,
+               upper(substr(symbol, 4, 3)) AS currency_to,
+               date,
+               count(DISTINCT close_price) AS distinct_closes,
+               string_agg(DISTINCT quote_literal(close_price), ', '
+                          ORDER BY quote_literal(close_price)) AS closes
+        FROM historical_prices
+        WHERE upper(symbol) ~ '^[A-Z]{6}=X$'
+        GROUP BY currency_from, currency_to, date
+        HAVING count(DISTINCT close_price) > 1
+        ORDER BY currency_from, currency_to, date
+    LOOP
+        RAISE EXCEPTION 'fx pair %/% on %: % distinct closes: %',
+            fx_mismatch.currency_from, fx_mismatch.currency_to, fx_mismatch.date,
+            fx_mismatch.distinct_closes, fx_mismatch.closes;
+    END LOOP;
+
+    -- One value per pair-date. The check above proved this group has exactly one distinct
+    -- value, so `min` is how the statement says "that value".
+    INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
+    SELECT upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date, min(close_price)
+    FROM historical_prices
+    WHERE upper(symbol) ~ '^[A-Z]{6}=X$'
+    GROUP BY 1, 2, 3
+    ON CONFLICT DO NOTHING;
+
+    -- Asset closes. Every spelling an asset claims is collected — its label, and every
+    -- resolved provider symbol it holds (one per provider) — and every `historical_prices`
+    -- row any of them reaches is a candidate for that (asset, date). Case is not part of a
+    -- spelling: the join is on `upper(symbol)`, so `SWDA` and `swda` are the same claim and
+    -- both are candidates.
+    --
+    -- The claim set is written out in each statement rather than cached in a temp table, so
     -- this file behaves the same under `sqlx::migrate!` (one transaction for the file) and
     -- under `psql -f` (one transaction per statement).
     FOR mismatch IN
@@ -129,7 +154,10 @@ BEGIN
             unlanded.asset_id, unlanded.symbol, unlanded.date;
     END LOOP;
 
-    -- Guard: an FX-shaped row that produced no fx_rates row.
+    -- Guard: an FX-shaped row whose value is not the one fx_rates carries. Matching the
+    -- value as well as the key is what makes this a post-condition rather than an
+    -- existence check — the key alone is satisfied by the other spelling's row, which is
+    -- exactly the mistake the conflict check above exists to prevent.
     SELECT count(*) INTO stranded_fx
     FROM historical_prices hp
     WHERE upper(hp.symbol) ~ '^[A-Z]{6}=X$'
@@ -137,7 +165,8 @@ BEGIN
           SELECT 1 FROM fx_rates f
           WHERE f.currency_from = upper(substr(hp.symbol, 1, 3))
             AND f.currency_to   = upper(substr(hp.symbol, 4, 3))
-            AND f.date = hp.date);
+            AND f.date = hp.date
+            AND f.close_price = hp.close_price);
     IF stranded_fx > 0 THEN
         RAISE EXCEPTION 'fx backfill left % pair row(s) behind', stranded_fx;
     END IF;

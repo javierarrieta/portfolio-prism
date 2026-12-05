@@ -4,30 +4,35 @@
 # Why it exists: `sqlx::migrate!` runs at startup (`main.rs`), so a migration that raises
 # means the app does not boot — exit 1, crashloop, and the reason is in a container log
 # rather than in front of whoever is deploying. `0008_price_tables.sql` raises in exactly
-# one situation:
+# two situations, which are one rule seen from its two halves:
 #
-#   for one asset and one date, the close strings collected across every spelling that
-#   reaches the asset are not all identical.
+#   asset — for one asset and one date, the close strings collected across every spelling
+#           that reaches the asset are not all identical.
+#   pair  — for one currency pair and one date, the close strings collected from every
+#           FX-shaped spelling that maps to it are not all identical.
 #
-# A spelling is the asset's label (`assets.symbol`) and each resolved provider symbol it
-# holds (`asset_pricing_identity.provider_symbol`), matched case-insensitively — so the same
-# symbol stored as `SWDA` and `swda` is one spelling with two rows. A label against a
-# provider, a case variant against its own spelling, and a formatting difference like '100'
-# against '100.0' are all that same situation.
+# On the asset side a spelling is the label (`assets.symbol`) and each resolved provider
+# symbol the asset holds (`asset_pricing_identity.provider_symbol`), matched
+# case-insensitively — so the same symbol stored as `SWDA` and `swda` is one spelling with
+# two rows. A label against a provider, a case variant against its own spelling, and a
+# formatting difference like '100' against '100.0' are all that same situation. On the pair
+# side `EURUSD=X` and `eurusd=x` are one spelling in the same way.
 #
-# The migration refuses rather than picking a winner, because both rows claim to be the same
-# asset's close on the same day and one of them is going to disappear: choosing silently puts
-# a number on a tax statement with nothing to show a choice was made. This audit is the same
-# question asked while the answer is still "fix these rows" rather than "the site is down".
+# The migration refuses rather than picking a winner, because both rows claim to fill the
+# same key and one of them is going to disappear: choosing silently puts a number on a tax
+# statement with nothing to show a choice was made. This audit is the same question asked
+# while the answer is still "fix these rows" rather than "the site is down".
 #
 # The other two numbers are the ones that do NOT raise, so nobody is surprised after the fact:
 #
 #   orphans  — rows in `historical_prices` that no asset claims, by either spelling. They are
 #              dropped, not refused: a deleted asset's prices are legitimately orphaned, and
 #              raising on them would block every database where anything was ever deleted.
-#   fx       — rows shaped like a currency pair. These are NOT orphans: they are copied to
-#              `fx_rates` with the pair spelled in currency codes. The predicate is the one
-#              `currency_service` already uses to recognise a pair.
+#   fx       — rows shaped like a currency pair. These are NOT orphans: they become
+#              `fx_rates` rows with the pair spelled in currency codes. The predicate is the
+#              one `currency_service` already uses to recognise a pair. How many rows that
+#              produces is reported, not assumed: two spellings of one pair-date collapse
+#              onto one key, so it is not the row count.
 #
 # Spellings that AGREE are not a conflict and are not counted: one value is what gets
 # written, so nothing is decided and nothing is lost.
@@ -165,17 +170,24 @@ fi
 
 # --- 3. currency pairs ---------------------------------------------------------------
 # The shape check IS the parse: `^[A-Z]{6}=X$` gives exactly two three-letter codes and
-# `substr` reads them, so every FX-shaped row parses. Rows that look like a pair and do not
-# match the shape are the interesting number — those are dropped rather than migrated, and
-# they may be rate data someone cares about.
+# `substr` reads them, so every FX-shaped row parses. How many `fx_rates` rows those become
+# is a different question, and it is not the row count: `EURUSD=X` and `eurusd=x` on one
+# date are one key, so two rows become one. That is why the number below is a group count
+# rather than a claim about every row.
 fx=$(count "FX-shaped price rows" "
   select count(*) from historical_prices where upper(symbol) ~ '^[A-Z]{6}=X\$'")
 fx_pairs=$(count "distinct currency pairs" "
   select count(distinct (upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3))))
     from historical_prices
    where upper(symbol) ~ '^[A-Z]{6}=X\$'")
-echo "ok   $fx FX-shaped row(s), $fx_pairs distinct pair(s) — every one parses and is copied"
-echo "     to fx_rates with the pair in currency codes"
+fx_rows=$(count "fx_rates rows expected" "
+  select count(*) from (
+      select 1
+        from historical_prices
+       where upper(symbol) ~ '^[A-Z]{6}=X\$'
+       group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date) g")
+echo "ok   $fx FX-shaped row(s) over $fx_pairs distinct pair(s) become $fx_rows fx_rates row(s)"
+echo "     with the pair spelled in currency codes"
 
 near_misses=$(count "FX-like rows that do not parse" "
   select count(*)
@@ -195,5 +207,43 @@ else
   echo "ok   no row ends in '=X' without parsing as a pair"
 fi
 
-echo "AUDIT COMPLETE — 0008 will $([ "$conflicts" = "0" ] && echo apply || echo 'REFUSE to apply') on $DATABASE_URL"
+# --- 4. pair-dates priced more than one way ------------------------------------------
+# The check the pair half raises on before it inserts anything. Two spellings of one pair
+# that carry different closes reach one `fx_rates` key, so `INSERT ... ON CONFLICT DO
+# NOTHING` would keep whichever the scan reached first. The existence guard cannot see it —
+# a counterpart always exists, it is the other spelling's row — which is why the migration
+# compares values and why this is its own section rather than a note on the one above.
+fx_conflicts=$(count "conflicted pair-date groups" "
+  select count(*) from (
+      select 1
+        from historical_prices
+       where upper(symbol) ~ '^[A-Z]{6}=X\$'
+       group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date
+      having count(distinct close_price) > 1) g")
+if [ "$fx_conflicts" != "0" ]; then
+  echo "FOUND — $fx_conflicts pair-date(s) with more than one distinct close:"
+  q "select format('%s/%s %s: %s distinct closes: %s',
+                   upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date,
+                   count(distinct close_price),
+                   string_agg(distinct quote_literal(close_price), ', '
+                              order by quote_literal(close_price)))
+       from historical_prices
+      where upper(symbol) ~ '^[A-Z]{6}=X\$'
+      group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date
+     having count(distinct close_price) > 1
+      order by 1
+      limit 10" | sed 's/^/    /'
+  if [ "$fx_conflicts" -gt 10 ]; then
+    echo "    (first 10 of $fx_conflicts)"
+  fi
+  echo "    0008 will refuse to apply. Decide which close is real per pair and date and"
+  echo "    delete the other row by hand, or make them agree."
+else
+  echo "ok   every pair-date has a single close across its spellings"
+fi
+
+verdict="apply"
+[ "$conflicts" != "0" ] && verdict="REFUSE to apply"
+[ "$fx_conflicts" != "0" ] && verdict="REFUSE to apply"
+echo "AUDIT COMPLETE — 0008 will $verdict on $DATABASE_URL"
 exit 0
