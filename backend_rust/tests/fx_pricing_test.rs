@@ -146,7 +146,7 @@ async fn a_pair_rate_is_read_from_fx_rates_and_the_old_table_is_not_a_fallback()
 #[tokio::test]
 async fn the_window_get_rate_fetches_is_written_to_fx_rates_and_nowhere_else() {
     // The reader half is the test above; this is the writer half. Without it, putting
-    // `get_historical_prices_by_symbol` back into `get_rate`'s tail leaves the suite green —
+    // the symbol-keyed tail back into `get_rate` leaves the suite green —
     // the two halves of one read path pointing at different tables is exactly the defect this
     // commit exists to prevent, and a doc comment is not a guard.
     //
