@@ -25,6 +25,7 @@ pub mod api_routes {
     pub mod transactions;
     pub mod analytics;
     pub mod lookup;
+    pub mod resolve_identity;
     pub mod backup;
     pub mod staged_batches;
     pub mod tokens;
@@ -305,6 +306,7 @@ pub fn build_rocket(
         // would double the request rate against it, which is why this is an Arc and not a
         // second `CurrencyService::new`.
         .manage(std::sync::Arc::new(currency_service))
+        .manage(std::sync::Arc::new(crate::rate_limit::RequestBudget::new(10, 10, 20)))
         .manage(auth)
         .manage(backup_cfg)
         .manage(agent_cfg.clone())
@@ -347,6 +349,7 @@ pub fn build_rocket(
         ])
         .mount("/api", routes![
             api_routes::lookup::lookup_isin,
+            api_routes::resolve_identity::resolve_identity,
             api_routes::transactions::create_asset,
             api_routes::transactions::update_asset,
             api_routes::transactions::delete_asset,

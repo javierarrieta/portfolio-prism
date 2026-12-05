@@ -122,6 +122,48 @@
         }
       }
     },
+    "/api/assets/resolve-identity": {
+      "post": {
+        "tags": [
+          "crate::api_routes::resolve_identity"
+        ],
+        "operationId": "resolve_identity",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One outcome per row, in the order sent. A provider failure is per item: `provider_status` says whether any row is unverified and why",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A row's `exchange` is not a MIC; the body names the row"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "422": {
+            "description": "More than 100 items; the body names the cap"
+          },
+          "429": {
+            "description": "The caller's preview budget is spent; `Retry-After` says for how long"
+          }
+        }
+      }
+    },
     "/api/backup/capabilities": {
       "get": {
         "tags": [
@@ -1741,6 +1783,25 @@
           }
         }
       },
+      "CandidateDto": {
+        "type": "object",
+        "required": [
+          "provider_symbol",
+          "exch_code",
+          "name"
+        ],
+        "properties": {
+          "exch_code": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_symbol": {
+            "type": "string"
+          }
+        }
+      },
       "ErrorBody": {
         "type": "object",
         "description": "The one body every failure returns. Validation failures carry an empty pair of lists\nand name the offending parameter in `error`; a pricing failure populates them.",
@@ -1779,6 +1840,73 @@
           },
           "retryable": {
             "type": "boolean"
+          }
+        }
+      },
+      "ItemRequestDto": {
+        "type": "object",
+        "required": [
+          "client_ref"
+        ],
+        "properties": {
+          "client_ref": {
+            "type": "string",
+            "description": "The caller's own row label, echoed back verbatim. Opaque to the server."
+          },
+          "exchange": {
+            "type": "string",
+            "description": "ISO 10383 MIC. Empty means the statement did not say."
+          },
+          "isin": {
+            "type": "string"
+          }
+        }
+      },
+      "ItemResultDto": {
+        "type": "object",
+        "required": [
+          "client_ref",
+          "kind",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CandidateDto"
+            }
+          },
+          "client_ref": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "nullable": true
+          },
+          "provider_symbol": {
+            "type": "string",
+            "nullable": true
+          },
+          "retry_after_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "rule": {
+            "type": "string",
+            "nullable": true
+          },
+          "security_type": {
+            "type": "string",
+            "nullable": true
+          },
+          "ticker": {
+            "type": "string",
+            "nullable": true
           }
         }
       },
@@ -2241,6 +2369,48 @@
           },
           "unrealized_at_end": {
             "type": "string"
+          }
+        }
+      },
+      "ResolveRequest": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ItemRequestDto"
+            }
+          }
+        }
+      },
+      "ResolveResponse": {
+        "type": "object",
+        "required": [
+          "items",
+          "provider_status",
+          "resolved",
+          "unverified"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ItemResultDto"
+            }
+          },
+          "provider_status": {
+            "type": "string"
+          },
+          "resolved": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unverified": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
