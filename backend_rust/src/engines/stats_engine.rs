@@ -1,7 +1,7 @@
 use chrono::{Datelike, NaiveDate, Utc, TimeZone};
 use crate::db::DbPool;
 use crate::models::{Asset, Transaction};
-use crate::services::currency_service::CurrencyService;
+use crate::services::currency_service::{prices_from_db, CurrencyService};
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use anyhow::Result;
@@ -147,7 +147,7 @@ impl StatsEngine {
                 .get(&asset.id)
                 .map(String::as_str)
                 .unwrap_or(&asset.symbol);
-            match currency_service.get_historical_prices_by_symbol(fetch_as, start_date, end_date, pool).await {
+            match currency_service.get_historical_prices(asset.id, fetch_as, start_date, end_date, pool).await {
                 Ok(daily_prices) => {
                     for (date, price) in daily_prices {
                         price_map.insert((date, asset.symbol.clone()), price);
@@ -160,11 +160,10 @@ impl StatsEngine {
                     // it stays honest; this is the consumer's own rule, and it is what
                     // the pre-branch swallow used to do by accident — serve the stored
                     // window so the series degrades to its last known value instead of
-                    // collapsing to zero for every date. The fallback reads by the same
-                    // symbol the fetch asked for, or it would reintroduce the miss.
-                    if let Ok(stored) = currency_service
-                        .get_historical_prices_from_db_by_symbol(fetch_as, start_date, end_date, pool)
-                        .await
+                    // collapsing to zero for every date. The fallback reads the same asset's
+                    // history the fetch above reads, or it would reintroduce the miss.
+                    if let Ok(stored) =
+                        prices_from_db(asset.id, start_date, end_date, pool).await
                     {
                         for (date, price) in stored {
                             price_map.insert((date, asset.symbol.clone()), price);
@@ -215,7 +214,7 @@ impl StatsEngine {
                     .map(String::as_str)
                     .unwrap_or(&asset.symbol);
                 let isin = symbol_isin.get(symbol.as_str()).and_then(|&i| i);
-                let current_price = match currency_service.get_price_by_symbol(fetch_as, isin, pool).await {
+                let current_price = match currency_service.get_price(asset.id, fetch_as, isin, pool).await {
                     Ok(price) => price,
                     Err(e) => {
                         eprintln!("WARN: no price for {}: {}", symbol, e);
@@ -436,6 +435,43 @@ mod tests {
         assert_eq!(value, "0");
     }
 
+    /// A real portfolio holding one real asset, so a seeded close has an
+    /// `asset_prices.asset_id` to name. The foreign key is the point of the split: a close
+    /// belongs to an asset, and a fixture that fabricates `Asset { id: 1, .. }` has no row
+    /// for one to belong to.
+    async fn seed_asset(pool: &DbPool, symbol: &str) -> Asset {
+        let portfolio_id: i64 = sqlx::query_scalar!(
+            "INSERT INTO portfolios (name, currency, base_currency) \
+             VALUES ($1, 'USD', 'USD') RETURNING id",
+            symbol
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar!(
+            "INSERT INTO assets (portfolio_id, symbol, name, asset_type, currency) \
+             VALUES ($1, $2, $3, 'STOCK', 'USD') RETURNING id",
+            portfolio_id,
+            symbol,
+            symbol
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+
+        Asset {
+            id,
+            portfolio_id,
+            symbol: symbol.to_string(),
+            name: symbol.to_string(),
+            asset_type: "STOCK".to_string(),
+            sector: None,
+            currency: "USD".to_string(),
+            isin: None,
+            exchange: None,
+        }
+    }
+
     #[tokio::test]
     async fn test_split_adjusts_historical_quantity() {
         let pool = pool().await;
@@ -446,7 +482,7 @@ mod tests {
         let buy_date = split_date - chrono::Duration::days(30);
         let start_date = buy_date - chrono::Duration::days(365);
 
-        let symbol = "SPLITSTTEST";
+        let asset = seed_asset(&pool, "SPLITSTTEST").await;
         // Yahoo returns split-ADJUSTED close prices: the series is continuous
         // across a split (no price step). Real feed: constant 50.0 here, which
         // for the pre-split period represents the raw price divided by the ratio.
@@ -454,9 +490,9 @@ mod tests {
         let mut curr = start_date;
         while curr <= today {
             sqlx::query!(
-                "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3) \
-                 ON CONFLICT (symbol, date) DO UPDATE SET close_price = EXCLUDED.close_price",
-                symbol,
+                "INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3) \
+                 ON CONFLICT (asset_id, date) DO UPDATE SET close_price = EXCLUDED.close_price",
+                asset.id,
                 curr,
                 sjson
             )
@@ -469,20 +505,9 @@ mod tests {
             }
         }
 
-        let asset = Asset {
-            id: 1,
-            portfolio_id: 1,
-            symbol: symbol.to_string(),
-            name: "Split Test".to_string(),
-            asset_type: "STOCK".to_string(),
-            sector: None,
-            currency: "USD".to_string(),
-            isin: None,
-            exchange: None,
-        };
         let buy = Transaction {
             id: 1,
-            asset_id: 1,
+            asset_id: asset.id,
             r#type: "BUY".to_string(),
             quantity: "100.0".to_string(),
             price: "100.0".to_string(),
@@ -491,7 +516,7 @@ mod tests {
         };
         let split = Transaction {
             id: 2,
-            asset_id: 1,
+            asset_id: asset.id,
             r#type: "SPLIT".to_string(),
             quantity: "2.0".to_string(),
             price: "1.0".to_string(),
@@ -556,13 +581,14 @@ mod tests {
         let start_date = earlier - chrono::Duration::days(1);
 
         let symbol = "SAMESPLIT";
+        let asset = seed_asset(&pool, symbol).await;
         // Split-adjusted close: constant 1.0.
         let mut curr = start_date;
         while curr <= today {
             sqlx::query!(
-                "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3) \
-                 ON CONFLICT (symbol, date) DO UPDATE SET close_price = EXCLUDED.close_price",
-                symbol,
+                "INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3) \
+                 ON CONFLICT (asset_id, date) DO UPDATE SET close_price = EXCLUDED.close_price",
+                asset.id,
                 curr,
                 "1.0"
             )
@@ -575,20 +601,9 @@ mod tests {
             }
         }
 
-        let asset = Asset {
-            id: 1,
-            portfolio_id: 1,
-            symbol: symbol.to_string(),
-            name: "Split Test".to_string(),
-            asset_type: "STOCK".to_string(),
-            sector: None,
-            currency: "USD".to_string(),
-            isin: None,
-            exchange: None,
-        };
         let initial_buy = Transaction {
             id: 1,
-            asset_id: 1,
+            asset_id: asset.id,
             r#type: "BUY".to_string(),
             quantity: "100.0".to_string(),
             price: "1.0".to_string(),
@@ -597,7 +612,7 @@ mod tests {
         };
         let split = Transaction {
             id: 2,
-            asset_id: 1,
+            asset_id: asset.id,
             r#type: "SPLIT".to_string(),
             quantity: "2.0".to_string(),
             price: "1.0".to_string(),
@@ -606,7 +621,7 @@ mod tests {
         };
         let same_day_buy = Transaction {
             id: 3,
-            asset_id: 1,
+            asset_id: asset.id,
             r#type: "BUY".to_string(),
             quantity: "100.0".to_string(),
             price: "1.0".to_string(),

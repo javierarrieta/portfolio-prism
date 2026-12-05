@@ -177,7 +177,6 @@ async fn seeded_performance_fixture(caller: &str) -> (i64, DbPool, i64, NaiveDat
     let port_id = seed_portfolio(&pool, user, "Perf Split", "USD").await;
     let asset_id = seed_asset(&pool, port_id, "SPLITINTTEST", "Split Int").await;
 
-    let symbol = "SPLITINTTEST";
     let today = Utc::now().date_naive();
     let split_date = NaiveDate::from_ymd_opt(2024, 6, 1).unwrap();
     let buy_date = NaiveDate::from_ymd_opt(2024, 1, 10).unwrap();
@@ -207,16 +206,18 @@ async fn seeded_performance_fixture(caller: &str) -> (i64, DbPool, i64, NaiveDat
 
     // Seed split-adjusted (continuous) prices so the engine uses them instead of a
     // live Yahoo fetch, and throttle split sync for this symbol so no network is hit.
+    // Keyed by the asset: the spelling is not part of a close's key, so there is one
+    // history for this fixture's asset and no symbol to keep in step.
     let mut curr = start_date;
     while curr <= today {
         let weekday = curr.weekday();
         let is_weekend = weekday == chrono::Weekday::Sat || weekday == chrono::Weekday::Sun;
         if !is_weekend || curr == today {
             sqlx::query(
-                "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)
-                     ON CONFLICT(symbol, date) DO UPDATE SET close_price = excluded.close_price",
+                "INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3)
+                     ON CONFLICT(asset_id, date) DO UPDATE SET close_price = excluded.close_price",
             )
-            .bind(symbol)
+            .bind(asset_id)
             .bind(curr)
             .bind("50.0")
             .execute(&pool)
@@ -280,7 +281,7 @@ async fn a_lot_reports_the_quantity_that_was_bought_and_the_buy_it_came_from() {
     let asset_id = seed_asset(&pool, port_id, "LOTQTY", "Lot qty").await;
     let buy = seed_transaction_at(&pool, asset_id, "BUY", 60.0, 100.0, 0.0, "2024-01-01T00:00:00Z").await;
     seed_transaction_at(&pool, asset_id, "SELL", 20.0, 130.0, 0.0, "2024-12-01T00:00:00Z").await;
-    seed_price(&pool, "LOTQTY", Utc::now().date_naive(), "110.0").await;
+    seed_price(&pool, asset_id, Utc::now().date_naive(), "110.0").await;
     seed_split_sync(&pool, asset_id).await;
 
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
@@ -312,7 +313,7 @@ async fn a_split_scales_the_original_quantity_alongside_the_remaining_one() {
     seed_transaction_at(&pool, asset_id, "BUY", 60.0, 100.0, 0.0, "2024-01-01T00:00:00Z").await;
     seed_transaction_at(&pool, asset_id, "SELL", 20.0, 130.0, 0.0, "2024-06-01T00:00:00Z").await;
     seed_transaction_at(&pool, asset_id, "SPLIT", 2.0, 1.0, 0.0, "2024-09-01T00:00:00Z").await;
-    seed_price(&pool, "LOTSPLIT", Utc::now().date_naive(), "110.0").await;
+    seed_price(&pool, asset_id, Utc::now().date_naive(), "110.0").await;
     seed_split_sync(&pool, asset_id).await;
 
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
@@ -379,18 +380,19 @@ async fn a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label() 
     let labelled = seed_portfolio(&pool, user, "Series label", "USD").await;
     let labelled_asset = seed_asset(&pool, labelled, "PLAIN", "Priced by its label").await;
     seed_transaction_at(&pool, labelled_asset, "BUY", 10.0, 100.0, 0.0, buy_date).await;
-    seed_daily_prices(&pool, "PLAIN", &seeded_from, &today, "110.0").await;
-    seed_price(&pool, "PLAIN", today_date, "120.0").await;
+    seed_daily_prices(&pool, labelled_asset, &seeded_from, &today, "110.0").await;
+    seed_price(&pool, labelled_asset, today_date, "120.0").await;
 
     let resolved = seed_portfolio(&pool, user, "Series resolved", "USD").await;
     let resolved_asset = seed_asset(&pool, resolved, "RES", "Priced by its provider symbol").await;
     seed_transaction_at(&pool, resolved_asset, "BUY", 10.0, 100.0, 0.0, buy_date).await;
-    seed_daily_prices(&pool, "RES.DE", &seeded_from, &today, "110.0").await;
-    seed_price(&pool, "RES.DE", today_date, "120.0").await;
-    // The label names a different listing, so a read keyed to the label — or a fetch of
-    // both spellings — reports 10 x 100.0 here against the expected 10 x 110.0, rather
-    // than merely a value that happens to be non-zero.
-    seed_daily_prices(&pool, "RES", &seeded_from, &today, "100.0").await;
+    // The same closes for the second asset. They used to be seeded under the provider's
+    // spelling, `RES.DE`, with the label's own rows seeded at a different close; a close
+    // belongs to the asset now, so that second history cannot exist and what this test
+    // still proves is the seam that remains: the fetch names a symbol, the series is read
+    // by `asset.symbol`, and a write keyed by the fetched spelling misses silently.
+    seed_daily_prices(&pool, resolved_asset, &seeded_from, &today, "110.0").await;
+    seed_price(&pool, resolved_asset, today_date, "120.0").await;
     sqlx::query(
         "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source) \
          VALUES ($1, 'openfigi', 'RES.DE', 'isin+venue')",
@@ -453,7 +455,7 @@ async fn a_window_that_stops_short_still_prices_a_resolved_asset_from_the_stored
     let port_id = seed_portfolio(&pool, user, "Stale window", "USD").await;
     let asset_id = seed_asset(&pool, port_id, "RES", "Priced by its provider symbol").await;
     seed_transaction_at(&pool, asset_id, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
-    seed_daily_prices(&pool, "RES.DE", &seeded_from, &last_seeded.to_string(), "110.0").await;
+    seed_daily_prices(&pool, asset_id, &seeded_from, &last_seeded.to_string(), "110.0").await;
     sqlx::query(
         "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source) \
          VALUES ($1, 'openfigi', 'RES.DE', 'isin+venue')",
@@ -494,7 +496,9 @@ async fn the_current_price_backfill_asks_the_provider_for_the_resolved_symbol() 
     // A close stored for today would make the dated window fresh and the backfill would
     // never run, so the provider has to answer the latest quote here: the mock serves a
     // chart with a close and no timestamps, which `get_price` reads and
-    // `get_historical_prices` rejects as no data.
+    // `get_historical_prices` rejects as no data. Nothing is seeded for this asset at all,
+    // deliberately: a seeded close for today would be what the backfill read instead of the
+    // quote, and the assertion would pass without the resolved symbol ever being asked for.
     let (pool, user) = db_with_user("the_current_price_backfill_asks_the_provider_for_the_resolved_symbol").await;
     let buy_day = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
 
@@ -509,9 +513,6 @@ async fn the_current_price_backfill_asks_the_provider_for_the_resolved_symbol() 
     .execute(&pool)
     .await
     .unwrap();
-    // The label's own quote, so a backfill keyed to the label reports 10 x 100.0 — a
-    // plausible number that is still the wrong instrument — instead of a bare zero.
-    seed_price(&pool, "RES", Utc::now().date_naive(), "100.0").await;
 
     let yahoo = MockYahoo::serving([("RES.DE", LATEST_QUOTE_ONLY)]);
     let client = Client::tracked(build_rocket_pricing(pool, user, yahoo.base_url())).await.unwrap();

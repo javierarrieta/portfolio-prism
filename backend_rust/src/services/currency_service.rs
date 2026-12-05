@@ -49,11 +49,10 @@ pub(crate) fn fx_symbol(from: &str, to: &str) -> String {
 /// a pair. It lives here rather than in a SQL `substr` so the demotion stays visible: the
 /// database is never asked about a provider ticker.
 ///
-/// Test-only today. `rate_from_db` reads `historical_prices` by the provider's spelling, and
-/// moves to `fx_rates` — through this function — in the same commit that moves `get_rate`'s
-/// provider tail to [`get_historical_rates`](CurrencyService::get_historical_rates), so both
-/// halves of the FX read path change store together.
-#[allow(dead_code)]
+/// Called by [`rate_from_db`](CurrencyService::rate_from_db), which is the database half of
+/// the FX read path. A spelling that does not parse is `None`, not an error: the database
+/// cannot answer for it, which is exactly what `None` means there — the provider is still
+/// asked.
 fn pair_from_symbol(symbol: &str) -> Option<(String, String)> {
     let upper = symbol.to_uppercase();
     let codes = upper.strip_suffix("=X").unwrap_or(&upper);
@@ -587,22 +586,21 @@ impl CurrencyService {
     /// "A window that actually reaches `date`" is a real limit, not a figure of
     /// speech, and the two read paths enforce it differently. The cache records the
     /// window its fetch covered, so [`FxSeries::rate_at`](FxSeries::rate_at) rejects a
-    /// date outside those bounds exactly. `historical_prices` records no coverage, so the
+    /// date outside those bounds exactly. `fx_rates` records no coverage, so the
     /// database path uses a proxy: the newest stored row must be within
     /// `PRICE_WINDOW_FRESH_DAYS` of `date`, or the window is treated as incomplete and the
     /// provider is asked for the tail. A per-pair coverage record is the follow-up that
     /// would replace the proxy.
     ///
     /// Read order is database first, provider second — the same order
-    /// [`get_historical_prices_by_symbol`](Self::get_historical_prices_by_symbol) now uses,
-    /// and for the same reason: it is what makes a past-dated conversion testable without a
-    /// network. Both of this function's read paths stay on `historical_prices`, keyed by the
-    /// provider's pair spelling, until the call sites move: `rate_from_db` and this
-    /// function's provider tail switch to `fx_rates` together, in that one commit, so the
-    /// two halves of the FX path never read different tables. Switching one half alone
-    /// changes which close prices a date — a snapshot row wins forever, or a close up to
-    /// `PRICE_WINDOW_FRESH_DAYS` older than the old code's answers — which is why they move
-    /// as a pair.
+    /// [`get_historical_rates`](Self::get_historical_rates) uses, and for the same reason: it
+    /// is what makes a past-dated conversion testable without a network. Both of this
+    /// function's read paths name `fx_rates`, keyed by the pair: [`rate_from_db`](Self::rate_from_db)
+    /// reads it, and the provider tail writes it through `get_historical_rates`. They moved
+    /// store together and must stay that way — with the reader on `fx_rates` and the tail
+    /// writing `historical_prices`, a date within `PRICE_WINDOW_FRESH_DAYS` of the snapshot's
+    /// newest row is answered with the OLDER close and a restated close never reaches the
+    /// reader. Those are wrong numbers, not misses.
     pub async fn get_rate(
         &self,
         from_curr: &str,
@@ -637,15 +635,17 @@ impl CurrencyService {
             return Ok(hit);
         }
 
-        // get_historical_prices_by_symbol already builds the range URL, parses the chart
-        // response, persists the series through the upsert, and merges what it
-        // fetched over stored rows it found too stale to answer with. Reaching this
-        // line means `rate_from_db` found nothing it was allowed to answer with — no
-        // row inside `FX_LOOKBACK_DAYS`, or a newest row past
+        // `get_historical_rates` already builds the range URL from the same pair spelling,
+        // parses the chart response, persists the series into `fx_rates` through the upsert,
+        // and merges what it fetched over stored rows it found too stale to answer with.
+        // Reaching this line means `rate_from_db` found nothing it was allowed to answer with
+        // — no row inside `FX_LOOKBACK_DAYS`, or a newest row past
         // `PRICE_WINDOW_FRESH_DAYS` — so any stored row in the window is merged under
-        // whatever the provider returns. Reusing it is why this change is small.
+        // whatever the provider returns. Reusing it is why this change is small, and it is
+        // also why the reader above had to move in the same commit as this call: the write
+        // below lands in `fx_rates`, which is the table `rate_from_db` reads.
         let series = self
-            .get_historical_prices_by_symbol(&symbol, window_start, date_naive, pool)
+            .get_historical_rates(from_curr, to_curr, window_start, date_naive, pool)
             .await?;
 
         // An empty result is not a window. Caching one would spend a slot on a pair
@@ -675,13 +675,12 @@ impl CurrencyService {
     /// cannot answer", which is not the same as "no rate exists" — only the provider
     /// can say that.
     ///
-    /// Reads `historical_prices` by the provider's pair spelling, which is the table and the
-    /// key [`get_rate`](Self::get_rate)'s provider tail writes. It moves to `fx_rates` —
-    /// `pair_from_symbol` turning `EURUSD=X` into the codes `routes` holds — in the same
-    /// commit that moves that tail to [`get_historical_rates`](Self::get_historical_rates),
-    /// and not before: the two halves of one read path have to name the same store, or a
-    /// fetched close lands where the reader does not look while the reader serves the
-    /// snapshot the migration left behind.
+    /// Reads `fx_rates`, the table [`get_historical_rates`](Self::get_historical_rates) writes,
+    /// keyed by currency codes. The only spelling on this path is the provider's
+    /// (`fx_symbol`'s), so [`pair_from_symbol`] turns it back into the pair here, at the one
+    /// place where the provider dialect stops: the database is never asked about a ticker. A
+    /// spelling that does not parse is `None` — the database cannot answer for it, so the
+    /// provider is still asked, which is what `None` already means to the caller.
     async fn rate_from_db(
         &self,
         symbol: &str,
@@ -689,29 +688,20 @@ impl CurrencyService {
         date: NaiveDate,
         pool: &DbPool,
     ) -> Result<Option<RateAt>> {
-        let rows = sqlx::query!(
-            "SELECT date, close_price FROM historical_prices
-                 WHERE symbol = $1 AND date >= $2 AND date <= $3 ORDER BY date",
-            symbol,
-            window_start,
-            date
-        )
-        .fetch_all(pool)
-        .await?;
+        let Some((currency_from, currency_to)) = pair_from_symbol(symbol) else {
+            return Ok(None);
+        };
 
-        let series: Vec<(NaiveDate, Decimal)> = rows
-            .into_iter()
-            .map(|r| (r.date, crate::db_types::str_to_decimal(&r.close_price)))
-            .collect();
+        let series =
+            rates_from_db(&currency_from, &currency_to, window_start, date, pool).await?;
 
-        // The same coverage rule `get_historical_prices_by_symbol` applies to its stored
-        // window, and for the same reason: rows that stop short of `date` are an
-        // incomplete window, not an answer. Without this gate the two DB-first read
-        // paths disagree about the same database — the symbol-keyed reader asks the
-        // provider for the tail while this one serves a close from inside the
-        // lookback — and `replay` walks transactions ascending, so the first FX call
-        // pins the earliest transaction's rate over every later date within the
-        // lookback that has no stored close of its own.
+        // The same coverage rule `get_historical_rates` applies to its stored window, and
+        // for the same reason: rows that stop short of `date` are an incomplete window,
+        // not an answer. Without this gate the two DB-first read paths disagree about the
+        // same database — the provider tail asks the provider for the tail while this one
+        // serves a close from inside the lookback — and `replay` walks transactions
+        // ascending, so the first FX call pins the earliest transaction's rate over every
+        // later date within the lookback that has no stored close of its own.
         let newest = series.iter().map(|(d, _)| *d).max();
         if !stored_window_is_fresh(newest, date) {
             return Ok(None);
@@ -1884,9 +1874,7 @@ mod tests {
     /// pair-keyed reader has to spell it the same way the writer does, or the row one of them
     /// stored is a row the other never finds.
     ///
-    /// `rate_from_db` is deliberately not in here: it reads `historical_prices` by the
-    /// provider's spelling until the commit that moves it and `get_rate`'s provider tail to
-    /// `fx_rates` together. Its coverage rule is pinned by
+    /// `rate_from_db`'s own coverage rule is pinned separately by
     /// `rate_from_db_refuses_a_stored_window_that_stops_short_of_the_date`, seeded through the
     /// table it actually reads.
     #[tokio::test]
@@ -1981,7 +1969,8 @@ mod tests {
         // `CurrencyService` is Rocket managed state — the cache is shared across
         // requests for the whole process.
         let pool = empty_pool().await;
-        seed_prices(&pool, "EURUSD=X", &[("2024-03-08", "0.9125"), ("2024-03-22", "1.0500")]).await;
+        seed_rate(&pool, "EUR", "USD", date_of("2024-03-08"), dec("0.9125")).await;
+        seed_rate(&pool, "EUR", "USD", date_of("2024-03-22"), dec("1.0500")).await;
 
         let svc = crate::offline_pricing_service();
         // Exactly what a request for 2024-03-08 leaves behind.
@@ -2002,14 +1991,13 @@ mod tests {
     }
 
     /// C1: `rate_from_db` is the other DB-first read path `get_rate` takes, and it
-    /// must apply the same coverage rule `get_historical_prices_by_symbol` applies. The stale
+    /// must apply the same coverage rule `get_historical_rates` applies. The stale
     /// row here sits 10 days before the requested date — inside `FX_LOOKBACK_DAYS`,
     /// so `select_rate` alone serves it and the provider is never asked.
     ///
-    /// Seeded through `historical_prices`, because that is the table `rate_from_db` reads. The
-    /// reader moves to `fx_rates` in the commit that moves `get_rate`'s provider tail, so that
-    /// the write path and both reads name one store; until then this test seeds the store the
-    /// reader actually reads.
+    /// Seeded through `fx_rates`, because that is the table `rate_from_db` reads: it reads the
+    /// same store `get_rate`'s provider tail writes, and the two moved together so they cannot
+    /// disagree about which close priced a date.
     #[tokio::test]
     async fn rate_from_db_refuses_a_stored_window_that_stops_short_of_the_date() {
         let svc = crate::offline_pricing_service();
@@ -2019,8 +2007,7 @@ mod tests {
         // Incomplete coverage: the newest stored close is 10 days short of the date.
         let stale_pool = empty_pool().await;
         let stale = requested - chrono::Duration::days(10);
-        let stale_str = stale.format("%Y-%m-%d").to_string();
-        seed_prices(&stale_pool, "EURUSD=X", &[(&stale_str, "0.9125")]).await;
+        seed_rate(&stale_pool, "EUR", "USD", stale, dec("0.9125")).await;
         let incomplete = svc
             .rate_from_db("EURUSD=X", window_start, requested, &stale_pool)
             .await
@@ -2035,8 +2022,7 @@ mod tests {
         // within `PRICE_WINDOW_FRESH_DAYS` still answers, with its own date.
         let fresh_pool = empty_pool().await;
         let fresh = requested - chrono::Duration::days(PRICE_WINDOW_FRESH_DAYS);
-        let fresh_str = fresh.format("%Y-%m-%d").to_string();
-        seed_prices(&fresh_pool, "EURUSD=X", &[(&fresh_str, "1.0500")]).await;
+        seed_rate(&fresh_pool, "EUR", "USD", fresh, dec("1.0500")).await;
         let complete = svc
             .rate_from_db("EURUSD=X", window_start, requested, &fresh_pool)
             .await

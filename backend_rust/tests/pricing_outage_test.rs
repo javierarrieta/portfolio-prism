@@ -31,11 +31,47 @@ use rust_decimal::Decimal;
 use backend_rust::db::DbPool;
 use std::str::FromStr;
 
-/// A migrated database with an empty `historical_prices` table — what each moved
-/// test assumed when it was a unit test. The caller name keeps each test on its own
-/// database, so a close written by one cannot answer another's outage.
+/// A migrated database with empty price tables — what each moved test assumed when it was
+/// a unit test. The caller name keeps each test on its own database, so a close written by
+/// one cannot answer another's outage.
 async fn empty_price_table(caller: &str) -> DbPool {
     common::test_pool(caller).await
+}
+
+/// A real portfolio holding one real asset, so a close the code caches has an
+/// `asset_prices.asset_id` to name and a seeded one has a row to belong to. A fabricated
+/// `Asset { id: 1, .. }` still prices from the provider, but the cache write under it fails
+/// its foreign key silently (`cache_price` ignores the error), which is not a state a
+/// fixture should sit in.
+async fn seed_asset(pool: &DbPool, symbol: &str) -> Asset {
+    let portfolio_id: i64 = sqlx::query_scalar(
+        "INSERT INTO portfolios (name, currency, base_currency) VALUES ($1, 'USD', 'USD') RETURNING id",
+    )
+    .bind(symbol)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO assets (portfolio_id, symbol, name, asset_type, currency) \
+         VALUES ($1, $2, $2, 'STOCK', 'USD') RETURNING id",
+    )
+    .bind(portfolio_id)
+    .bind(symbol)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    Asset {
+        id,
+        portfolio_id,
+        symbol: symbol.to_string(),
+        name: symbol.to_string(),
+        asset_type: "STOCK".to_string(),
+        sector: None,
+        currency: "USD".to_string(),
+        isin: None,
+        exchange: None,
+    }
 }
 
 /// One close, in Yahoo's chart envelope. The service takes the last non-null entry
@@ -53,20 +89,10 @@ async fn a_mocked_close_prices_the_portfolio_so_the_success_path_is_hermetic_too
     let yahoo = MockYahoo::serving([("MOCKED", MOCKED_CHART)]);
     let svc = CurrencyService::with_base_url(yahoo.base_url());
 
-    let asset = Asset {
-        id: 1,
-        portfolio_id: 1,
-        symbol: "MOCKED".to_string(),
-        name: "Mocked".to_string(),
-        asset_type: "STOCK".to_string(),
-        sector: None,
-        currency: "USD".to_string(),
-        isin: None,
-        exchange: None,
-    };
+    let asset = seed_asset(&pool, "MOCKED").await;
     let buy = Transaction {
         id: 1,
-        asset_id: 1,
+        asset_id: asset.id,
         r#type: "BUY".to_string(),
         quantity: "10.0".to_string(),
         price: "100.0".to_string(),
@@ -184,12 +210,13 @@ async fn a_provider_outage_prices_from_the_stored_window_instead_of_zero() {
 
     let today = Utc::now().date_naive();
     let symbol = "NOSUCHSYMBOL-OUTAGE";
+    let asset = seed_asset(&pool, symbol).await;
     let newest = today
         - chrono::Duration::days(PRICE_WINDOW_FRESH_DAYS + 1);
     let mut date = newest - chrono::Duration::days(4);
     while date <= newest {
-        sqlx::query("INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)")
-            .bind(symbol)
+        sqlx::query("INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3)")
+            .bind(asset.id)
             .bind(date)
             .bind("3.00")
             .execute(&pool)
@@ -198,20 +225,9 @@ async fn a_provider_outage_prices_from_the_stored_window_instead_of_zero() {
         date = date.succ_opt().unwrap();
     }
 
-    let asset = Asset {
-        id: 1,
-        portfolio_id: 1,
-        symbol: symbol.to_string(),
-        name: "Outage".to_string(),
-        asset_type: "STOCK".to_string(),
-        sector: None,
-        currency: "USD".to_string(),
-        isin: None,
-        exchange: None,
-    };
     let buy = Transaction {
         id: 1,
-        asset_id: 1,
+        asset_id: asset.id,
         r#type: "BUY".to_string(),
         quantity: "100.0".to_string(),
         price: "100.0".to_string(),

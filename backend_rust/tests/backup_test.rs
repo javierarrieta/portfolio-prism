@@ -24,7 +24,6 @@ use common::{
     pool_options,
     seed_asset,
     seed_asset_currency,
-    seed_daily_prices,
     seed_portfolio,
     seed_transaction,
     test_pool_url,
@@ -284,8 +283,8 @@ async fn a_duplicate_id_is_exported_once() {
 /// selection. The unheld one is what makes "prices are for the selection, not for the
 /// whole `historical_prices` table" a checked claim rather than an assumption.
 async fn seed_two_symbols(pool: &DbPool) {
-    seed_daily_prices(pool, "AAPL", "2024-01-01", "2024-01-03", "150.00").await;
-    seed_daily_prices(pool, "MSFT", "2024-01-01", "2024-01-02", "90.00").await;
+    seed_historical_prices(pool, "AAPL", "2024-01-01", "2024-01-03", "150.00").await;
+    seed_historical_prices(pool, "MSFT", "2024-01-01", "2024-01-02", "90.00").await;
 }
 
 #[tokio::test]
@@ -798,7 +797,7 @@ async fn no_preview_writes_anything_whether_it_succeeds_or_refuses() {
     // been told the answer is "look at the plan first".
     let (pool, user) = db_with_user("no_preview_writes_anything_whether_it_succeeds_or_refuses").await;
     seed_two_portfolios(&pool, user).await;
-    seed_daily_prices(&pool, "AAPL", "2024-01-01", "2024-01-02", "150.00").await;
+    seed_historical_prices(&pool, "AAPL", "2024-01-01", "2024-01-02", "150.00").await;
     let before = snapshot(&pool).await;
     let c = client(pool.clone(), user).await;
 
@@ -2277,11 +2276,36 @@ async fn a_replace_that_asks_for_prices_while_the_flag_is_off_deletes_nothing() 
 // with a trigger, rather than assuming it.
 // ---------------------------------------------------------------------------
 
-/// `common::seed_price` with the date spelled the way `prices[].date` spells it.
-/// `seed_daily_prices` is the dense-range form, and a gap is the thing under test here.
+/// A close in `historical_prices`, one per day in `[start, end]`.
+///
+/// `historical_prices` and not `common::seed_price`, deliberately: the bundle's `prices[]`
+/// stays label-keyed (spec §7), so export and restore still read and write the old table,
+/// and these tests are about that table's rows. `common::seed_price` seeds `asset_prices`,
+/// which is the pricing layer's store — a different subject, and one nothing here reads.
+async fn seed_historical_prices(pool: &DbPool, symbol: &str, start: &str, end: &str, close: &str) {
+    let mut day = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").expect("a YYYY-MM-DD date");
+    let last = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d").expect("a YYYY-MM-DD date");
+    while day <= last {
+        seed_price_on(pool, symbol, &day.format("%Y-%m-%d").to_string(), close).await;
+        day = day.succ_opt().expect("a date has a successor");
+    }
+}
+
+/// One close in `historical_prices`, with the date spelled the way `prices[].date` spells
+/// it. `seed_historical_prices` is the dense-range form, and a gap is the thing under test
+/// in the restore tests.
 async fn seed_price_on(pool: &DbPool, symbol: &str, day: &str, close: &str) {
     let day = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").expect("a YYYY-MM-DD date");
-    common::seed_price(pool, symbol, day, close).await;
+    sqlx::query(
+        "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)
+             ON CONFLICT(symbol, date) DO UPDATE SET close_price = excluded.close_price",
+    )
+    .bind(symbol)
+    .bind(day)
+    .bind(close)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

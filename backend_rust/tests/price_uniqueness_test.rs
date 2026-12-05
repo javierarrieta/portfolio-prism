@@ -11,15 +11,39 @@
 //! really is rejected rather than that the code is careful, and that the upsert the
 //! pricing layer uses is an update and not an insert. The *shape* of the constraint is
 //! `scripts/check_migrations.sh`'s job; this file is about behaviour.
+//!
+//! `historical_prices`, and not `asset_prices`, because that is the table this file is
+//! about: it still exists and is still written by the symbol-keyed reader, so its key is
+//! load-bearing until the drop. Seeding it here is a local helper rather than
+//! `common::seed_price`, which now seeds the asset-keyed table — the subject of the split,
+//! not of this file. The asset-keyed twin of these two cases belongs here when the old
+//! table goes.
 
 mod common;
 
-use common::{db_with_user, seed_price, test_pool};
+use backend_rust::db::DbPool;
+use chrono::NaiveDate;
+use common::{db_with_user, test_pool};
+
+/// A close in `historical_prices`, with the upsert the pricing layer's symbol-keyed writer
+/// uses — so the second test below is the write path and not a paraphrase of it.
+async fn seed_historical_price(pool: &DbPool, symbol: &str, date: NaiveDate, close: &str) {
+    sqlx::query(
+        "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)
+             ON CONFLICT(symbol, date) DO UPDATE SET close_price = excluded.close_price",
+    )
+    .bind(symbol)
+    .bind(date)
+    .bind(close)
+    .execute(pool)
+    .await
+    .unwrap();
+}
 
 #[tokio::test]
 async fn a_duplicate_insert_is_rejected_by_the_schema() {
     let (pool, _) = db_with_user("a_duplicate_insert_is_rejected_by_the_schema").await;
-    seed_price(&pool, "AAPL", common::FULLY_COVERED, "100.0").await;
+    seed_historical_price(&pool, "AAPL", common::FULLY_COVERED, "100.0").await;
 
     let dup = sqlx::query(
         "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)",
@@ -48,11 +72,12 @@ async fn a_duplicate_insert_is_rejected_by_the_schema() {
 
 #[tokio::test]
 async fn the_upsert_the_pricing_layer_uses_replaces_rather_than_appends() {
-    // `seed_price` is the same `ON CONFLICT (symbol, date) DO UPDATE` the pricing
-    // layer writes with, so this is the write path and not a paraphrase of it.
+    // `seed_historical_price` is the same `ON CONFLICT (symbol, date) DO UPDATE` the
+    // pricing layer's symbol-keyed writer uses, so this is the write path and not a
+    // paraphrase of it.
     let pool = test_pool("the_upsert_the_pricing_layer_uses").await;
-    seed_price(&pool, "AAPL", common::FULLY_COVERED, "100.0").await;
-    seed_price(&pool, "AAPL", common::FULLY_COVERED, "101.5").await;
+    seed_historical_price(&pool, "AAPL", common::FULLY_COVERED, "100.0").await;
+    seed_historical_price(&pool, "AAPL", common::FULLY_COVERED, "101.5").await;
 
     let (rows, close): (i64, String) = sqlx::query_as(
         "SELECT COUNT(*), MAX(close_price) FROM historical_prices WHERE symbol = $1 AND date = $2",

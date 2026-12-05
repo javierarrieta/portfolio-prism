@@ -575,8 +575,9 @@ pub async fn seed_transaction_at(
     res.0
 }
 
-/// One stored close. The pricing layer reads `historical_prices` before the provider, so
-/// a seeded row is what makes a test hermetic. Which row is needed depends on the path:
+/// One stored close, for one asset. The pricing layer reads `asset_prices` before the
+/// provider, so a seeded row is what makes a test hermetic. Which row is needed depends on
+/// the path:
 ///
 /// * `get_price` answers only from a row whose `date`
 ///   equals the date asked for, and today's tax-summary route asks for
@@ -587,13 +588,18 @@ pub async fn seed_transaction_at(
 ///
 /// Do not assume the window rule covers a `get_price` call: a row two days old satisfies
 /// the window and still reaches Yahoo.
+///
+/// Keyed by the asset, not by a spelling. A fixture that seeded `"AAA"` and a report that
+/// asked the provider for `"AAA.DE"` used to describe two different histories for one
+/// instrument; here the spelling is not part of the key at all, which is the property the
+/// split exists to give.
 #[allow(dead_code)]
-pub async fn seed_price(pool: &DbPool, symbol: &str, date: NaiveDate, close: &str) {
+pub async fn seed_price(pool: &DbPool, asset_id: i64, date: NaiveDate, close: &str) {
     sqlx::query(
-        "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)
-             ON CONFLICT(symbol, date) DO UPDATE SET close_price = excluded.close_price",
+        "INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3)
+             ON CONFLICT (asset_id, date) DO UPDATE SET close_price = excluded.close_price",
     )
-    .bind(symbol)
+    .bind(asset_id)
     .bind(date)
     .bind(close)
     .execute(pool)
@@ -601,18 +607,38 @@ pub async fn seed_price(pool: &DbPool, symbol: &str, date: NaiveDate, close: &st
     .unwrap();
 }
 
-/// A close for `symbol` on every calendar day in `[start, end]`. Dense on purpose: the
+/// One stored pair rate, keyed the way `fx_rates` holds it: currency codes, never the
+/// provider's ticker. `get_rate` reads this table before the provider, so a seeded pair is
+/// what makes a conversion hermetic.
+#[allow(dead_code)]
+pub async fn seed_rate(pool: &DbPool, from: &str, to: &str, date: NaiveDate, close: &str) {
+    sqlx::query(
+        "INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
+         VALUES ($1, $2, $3, $4)
+             ON CONFLICT (currency_from, currency_to, date) DO UPDATE
+                 SET close_price = excluded.close_price",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(date)
+    .bind(close)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A close for one asset on every calendar day in `[start, end]`. Dense on purpose: the
 /// pricing layer answers from the database only when the newest stored row is within
 /// `PRICE_WINDOW_FRESH_DAYS` of the date asked for, so a sparse seed reaches the
 /// provider and the test is no longer hermetic. `analytics_test.rs`'s own fixture skips
 /// weekends for the opposite reason — to exercise the gap — and that is why this one is
 /// shared rather than copied.
 #[allow(dead_code)]
-pub async fn seed_daily_prices(pool: &DbPool, symbol: &str, start: &str, end: &str, close: &str) {
+pub async fn seed_daily_prices(pool: &DbPool, asset_id: i64, start: &str, end: &str, close: &str) {
     let mut day = NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap();
     let last = NaiveDate::parse_from_str(end, "%Y-%m-%d").unwrap();
     while day <= last {
-        seed_price(pool, symbol, day, close).await;
+        seed_price(pool, asset_id, day, close).await;
         day = day.succ_opt().expect("a date has a successor");
     }
 }

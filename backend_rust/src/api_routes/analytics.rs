@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{NaiveDate, Utc};
 use crate::models::{Portfolio, Asset, Transaction};
 use crate::services::currency_service::{
-    fx_symbol, select_rate, stored_window_is_fresh, CurrencyService, PricingError,
+    prices_from_db, select_rate, stored_window_is_fresh, CurrencyService, PricingError,
     FX_LOOKBACK_DAYS,
 };
 use crate::engines::tax_engine::TaxLotEngine;
@@ -197,7 +197,7 @@ pub(crate) async fn undated_summary(
         // response. This endpoint is undated, so the type change must not move a number
         // here; a dated report is where an `Err` becomes an error instead.
         let current_price = match currency_service
-            .get_price_by_symbol(price_symbol, asset.isin.as_deref(), pool)
+            .get_price(asset.id, price_symbol, asset.isin.as_deref(), pool)
             .await
         {
             Ok(price) => price,
@@ -892,8 +892,12 @@ enum CloseFailure {
     Database(String),
 }
 
-/// The close for `symbol` on or before `to`, with the date that actually priced it and
+/// The close for one asset on or before `to`, with the date that actually priced it and
 /// which source answered.
+///
+/// `asset_id` is the key and `symbol` is only what the provider is asked for: the read is
+/// the asset's own history, so two spellings of one instrument (or one label held by two
+/// portfolios) cannot be confused for each other.
 ///
 /// The read order is the pricing layer's, reused rather than re-invented:
 /// `stored_window_is_fresh` is the *same* predicate `get_historical_prices` applies, so
@@ -904,13 +908,13 @@ enum CloseFailure {
 async fn resolve_close(
     currency_service: &CurrencyService,
     pool: &DbPool,
+    asset_id: i64,
     symbol: &str,
     to: NaiveDate,
 ) -> Result<(Decimal, NaiveDate, PriceSource), CloseFailure> {
     let window_start = to - chrono::Duration::days(FX_LOOKBACK_DAYS);
 
-    let stored = currency_service
-        .get_historical_prices_from_db_by_symbol(symbol, window_start, to, pool)
+    let stored = prices_from_db(asset_id, window_start, to, pool)
         .await
         .map_err(|e| CloseFailure::Database(e.to_string()))?;
     let newest = stored.iter().map(|(date, _)| *date).max();
@@ -920,7 +924,10 @@ async fn resolve_close(
         return Ok((close, date_used, PriceSource::Database));
     }
 
-    match currency_service.get_historical_prices_by_symbol(symbol, window_start, to, pool).await {
+    match currency_service
+        .get_historical_prices(asset_id, symbol, window_start, to, pool)
+        .await
+    {
         Ok(series) => match select_rate(&series, to, FX_LOOKBACK_DAYS) {
             Some((date_used, close)) => Ok((close, date_used, PriceSource::Provider)),
             None => Err(CloseFailure::NoData),
@@ -1023,13 +1030,25 @@ pub async fn build_tax_report(
             if expired() {
                 return Err(ReportError::deadline());
             }
-            let pair = fx_symbol(&asset.currency, &portfolio.base_currency);
+            // The pair, not the provider's ticker: `fx_rates` is keyed by currency codes and
+            // `get_historical_rates` is the reader that names them. It writes what it fetches
+            // to the same table, so the prefetch below and `replay_at`'s per-date `get_rate`
+            // share one store.
             let earliest = txs.iter()
                 .map(|tx| tx.date.date_naive())
                 .min()
                 .expect("the asset has at least one transaction");
             let warm_start = earliest - chrono::Duration::days(FX_LOOKBACK_DAYS);
-            match currency_service.get_historical_prices_by_symbol(&pair, warm_start, window.to, pool).await {
+            match currency_service
+                .get_historical_rates(
+                    &asset.currency,
+                    &portfolio.base_currency,
+                    warm_start,
+                    window.to,
+                    pool,
+                )
+                .await
+            {
                 Ok(_) => {}
                 Err(PricingError::NoData) => {
                     missing.add_rate(&asset.currency, &portfolio.base_currency);
@@ -1045,24 +1064,11 @@ pub async fn build_tax_report(
             return Err(ReportError::deadline());
         }
         // `price_symbol`, not `asset.symbol`: the provider is asked for the spelling it
-        // knows the instrument under, and in this slice that string is the key on both
-        // halves of the price path. `resolve_close` reads `historical_prices` with
-        // `WHERE symbol = $1`, and on a miss `get_historical_prices` writes what it fetched
-        // back under the same string — so the stored row and the cached row both follow the
-        // provider spelling. Two consequences, neither of them a bug:
-        //
-        //   * an asset resolved in 1a stops reading the label-keyed closes cached before
-        //     1b, so its first report after the resolution refetches from the provider and
-        //     re-caches under the provider spelling;
-        //   * one instrument therefore accumulates two spellings in `historical_prices`
-        //     until slice 3 re-keys that table on `asset_id`.
-        //
-        // Do not "fix" that here. The key change is slice 3's, and a read that fell back to
-        // the label when the provider spelling missed would be a third spelling — one that
-        // exists only to paper over the other two, and that slice 3 would have to find and
-        // remove again.
+        // knows the instrument under. It is the only thing the spelling decides now — the
+        // stored close is keyed by the asset, so `resolve_close` reads this asset's own
+        // history whether the user's label or the provider's symbol filled the cache.
         let (mut price_date_used, mut price_source, replay) =
-            match resolve_close(currency_service, pool, price_symbol, window.to).await {
+            match resolve_close(currency_service, pool, asset.id, price_symbol, window.to).await {
                 Ok((close, date_used, source)) => {
                     let replay = match TaxLotEngine::replay_at(
                         txs, window.to, window.to, close, &asset.currency,

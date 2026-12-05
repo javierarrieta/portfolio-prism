@@ -70,10 +70,25 @@ cd "$(dirname "$0")/.." || exit 1
 
 # The calls that fetch market data: the `CurrencyService` methods the price and split-sync
 # paths use, plus the local helper that buffers two of them for the dated report, so a label
-# wrapped inside that helper is caught at the helper's own call site. `get_rate` is deliberately
-# absent: it takes a currency pair, FX is out of scope for this slice (spec §5.4) because a pair
-# of currency codes has no ISIN and so no resolved spelling to be handed.
-CALLS='get_price_by_symbol|get_historical_prices_by_symbol|get_historical_prices_from_db_by_symbol|resolve_close|sync_splits_for_asset'
+# wrapped inside that helper is caught at the helper's own call site.
+#
+# `get_price` and `get_historical_prices` take the **asset** first and a symbol second. The asset
+# is the cache key; the symbol is still what the provider is asked for, so it is still a symbol
+# and still must not be the label — which is why the rule reads the argument list rather than
+# the signature.
+#
+# The `_by_symbol` names are the pre-split API. They are listed because they still have call
+# sites in `src/` — the symbol-keyed functions calling each other, and their own tests — so
+# leaving them out now would be a silent exemption. The commit that deletes them removes them
+# here in the same edit.
+#
+# Three names are deliberately absent, for two different reasons:
+#   * `get_rate` and `get_historical_rates` take currency codes. A pair of codes has no ISIN and
+#     no resolved spelling, so a symbol cannot reach them and there is nothing here to read.
+#   * `prices_from_db` takes an `asset_id` and no symbol at all — that is the key change of the
+#     split, not an omission. A rule about a symbol argument cannot apply to a call that has
+#     none, and listing it would fail the per-name floor below for the wrong reason.
+CALLS='get_price|get_historical_prices|get_price_by_symbol|get_historical_prices_by_symbol|get_historical_prices_from_db_by_symbol|resolve_close|sync_splits_for_asset'
 
 # Where the resolver lives. Its own module defines it; the rule is about its consumers.
 RESOLVER_OWNER='src/services/identity.rs'
