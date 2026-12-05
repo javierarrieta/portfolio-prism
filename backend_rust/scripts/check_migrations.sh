@@ -2,7 +2,7 @@
 # The migration is the schema. This checks a Postgres database against it, and it pins
 # four things, because each one has a different way of going wrong silently:
 #
-#   1. every column's type and NOT NULL-ness (70 columns of the eleven app tables, 54 of
+#   1. every column's type and NOT NULL-ness (67 columns of the ten app tables, 51 of
 #      them NOT NULL — sqlx-postgres type-checks at run time, so a wrong column type is a
 #      request failing in production rather than a compile error, and a column made
 #      nullable is a `None` the Rust structs have no field for). The per-column pins cannot
@@ -11,10 +11,10 @@
 #      pinned, or unpinned, it.
 #   2. ids being GENERATED *ALWAYS* identity, so a supplied id is refused: the SQL form
 #      of the bundle rule that ids are never trusted from the file,
-#   3. every `ON CONFLICT` target — `split_sync.asset_id`, `historical_prices (symbol, date)`,
-#      the two price-table keys `0008` adds (its own backfill already relies on both for
-#      `ON CONFLICT DO NOTHING`) and `uq_users_issuer_subj` — plus the split-dedupe index,
-#      which is the #50 dedupe and is not a key at all,
+#   3. every `ON CONFLICT` target — `split_sync.asset_id`, the two price-table keys `0008`
+#      adds (its own backfill already relies on both for `ON CONFLICT DO NOTHING`) and
+#      `uq_users_issuer_subj` — plus the split-dedupe index, which is the #50 dedupe and is
+#      not a key at all,
 #   4. that the database being inspected was built from *these* files: the ledger must
 #      hold one successful row per `*.sql` on disk (at least one) and each row's stored
 #      checksum must equal the sha384 of its file. A bare count match would still
@@ -410,20 +410,11 @@ want_notnull transactions price
 want_notnull transactions fee
 want_notnull transactions date
 
-# --- historical_prices --------------------------------------------------------------
-# Still here in this commit: `0008` creates and backfills the two price tables and leaves
-# this one authoritative. `0009` drops it, and takes this block with it.
-want historical_prices symbol      text
-want historical_prices date        date
-want historical_prices close_price text
-want_notnull historical_prices symbol
-want_notnull historical_prices date
-want_notnull historical_prices close_price
-
 # --- asset_prices -------------------------------------------------------------------
 # The asset-owned half of the split: a close is keyed by the asset, so deleting the asset
 # takes its history with it (`ON DELETE CASCADE`, counted in tests/foreign_keys_test.rs).
-# `close_price` stays TEXT, matching historical_prices — NUMERIC is a separate decision.
+# `close_price` stays TEXT, the shape the table it replaced had — NUMERIC is a separate
+# decision, and nothing here depends on leaving it.
 want asset_prices asset_id    bigint
 want asset_prices date        date
 want asset_prices close_price text
@@ -540,10 +531,9 @@ want_identity portfolios   id
 want_identity assets       id
 want_identity transactions id
 
-# The two keys a query is written against rather than inferred: `split_sync` is upserted
-# and deleted by asset_id alone, and price restore upserts on (symbol, date).
-want_pk split_sync        "PRIMARY KEY (asset_id)"
-want_pk historical_prices "PRIMARY KEY (symbol, date)"
+# A key a query is written against rather than inferred: `split_sync` is upserted and
+# deleted by asset_id alone. The price keys are pinned above, beside their tables.
+want_pk split_sync "PRIMARY KEY (asset_id)"
 
 # The third ON CONFLICT target: provision_or_update inserts the user row with
 # `ON CONFLICT (issuer, subj) DO NOTHING` (auth/oidc.rs:304), so without this index every
@@ -562,7 +552,7 @@ want_asset_symbol_index
 want_assets_exchange_check
 want_type_check
 want_status_check
-want_column_inventory 11 70
+want_column_inventory 10 67
 want_migration_ledger
 
 echo "schema shape ok"

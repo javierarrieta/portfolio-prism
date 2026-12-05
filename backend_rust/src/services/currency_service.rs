@@ -598,10 +598,10 @@ impl CurrencyService {
     /// is what makes a past-dated conversion testable without a network. Both of this
     /// function's read paths name `fx_rates`, keyed by the pair: [`rate_from_db`](Self::rate_from_db)
     /// reads it, and the provider tail writes it through `get_historical_rates`. They moved
-    /// store together and must stay that way — with the reader on `fx_rates` and the tail
-    /// writing `historical_prices`, a date within `PRICE_WINDOW_FRESH_DAYS` of the snapshot's
-    /// newest row is answered with the OLDER close and a restated close never reaches the
-    /// reader. Those are wrong numbers, not misses.
+    /// store together and must stay that way — while the reader was on `fx_rates` and the
+    /// tail still wrote `historical_prices`, a date within `PRICE_WINDOW_FRESH_DAYS` of the
+    /// snapshot's newest row was answered with the OLDER close and a restated close never
+    /// reached the reader. Those were wrong numbers, not misses.
     pub async fn get_rate(
         &self,
         from_curr: &str,

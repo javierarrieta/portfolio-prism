@@ -107,7 +107,7 @@
           "type": "string"
         },
         "date": {
-          "description": "`YYYY-MM-DD`, matching `models::HistoricalPrice::date`.",
+          "description": "`YYYY-MM-DD`, matching the `DATE` column the close is stored in\n(`asset_prices.date`).",
           "type": "string"
         },
         "symbol": {
@@ -175,7 +175,7 @@
       "type": "array"
     },
     "prices": {
-      "description": "Absent unless requested at export time. Flat, because price rows are\nglobal and belong to no portfolio.",
+      "description": "Absent unless requested at export time. Flat, because a close is keyed by the\nasset's label rather than by a portfolio: one row per `(label, date)` is written to\nevery restored asset holding that label.",
       "items": {
         "$ref": "#/$defs/BundlePrice"
       },

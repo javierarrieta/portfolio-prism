@@ -555,7 +555,7 @@ async fn the_window_selects_the_sells_but_not_the_lots_behind_them() {
 /// so every rate lookup the dated route makes answers from the database.
 ///
 /// The rate rows are the load-bearing detail. `get_rate` answers from
-/// `historical_prices` only when the newest stored row is within `PRICE_WINDOW_FRESH_DAYS`
+/// `fx_rates` only when the newest stored row is within `PRICE_WINDOW_FRESH_DAYS`
 /// of the date asked for (`stored_window_is_fresh`), so every date that needs a
 /// rate — the buy's, the sell's and the valuation date — must have a row within four
 /// days of it, or the call reaches Yahoo and the test stops being hermetic. The newest
@@ -1361,7 +1361,7 @@ async fn an_asset_with_no_resolution_still_prices_by_its_label() {
 #[tokio::test]
 async fn a_close_cached_under_the_label_is_read_for_the_asset_that_fetched_it() {
     // Before the split, a close cached under one spelling was invisible to a report that
-    // asked for another: `historical_prices` is keyed by the string, 1b wrote some closes
+    // asked for another: `historical_prices` was keyed by the string, 1b wrote some closes
     // under the label and some under the resolved symbol, and one instrument carried two
     // histories. Keyed by the asset, the spelling stops mattering — the report asks the
     // provider for `AAA.DE` and reads the close the asset itself cached.
@@ -1369,15 +1369,7 @@ async fn a_close_cached_under_the_label_is_read_for_the_asset_that_fetched_it() 
     let port_id = common::seed_portfolio(&pool, user, "Split key", "EUR").await;
     let asset = common::seed_asset_currency(&pool, port_id, "AAA", "A", "EUR").await;
     common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
-    // Inline SQL, not a helper: `seed_price` writes `historical_prices` by symbol until
-    // Task 4 converts it, and a helper invented here would be a name the tree does not have.
-    sqlx::query("INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3)")
-        .bind(asset)
-        .bind(day("2024-03-29"))
-        .bind("120.0")
-        .execute(&pool)
-        .await
-        .unwrap();
+    common::seed_price(&pool, asset, day("2024-03-29"), "120.0").await;
     // A resolution to `AAA.DE`, so the provider is asked for a spelling the cached row never
     // mentions. The close above is keyed by the asset, which is why the two can still meet.
     sqlx::query(

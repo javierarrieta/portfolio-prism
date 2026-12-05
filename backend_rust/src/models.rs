@@ -1,5 +1,5 @@
 use sqlx::FromRow;
-use chrono::{DateTime, Utc, NaiveDate};
+use chrono::{DateTime, Utc};
 use serde::{Serialize, Deserialize};
 use utoipa::ToSchema;
 
@@ -103,17 +103,10 @@ pub struct Transaction {
     pub date: DateTime<Utc>,
 }
 
-#[derive(Debug, FromRow, Serialize, Deserialize, ToSchema)]
-pub struct HistoricalPrice {
-    pub symbol: String,
-    pub date: NaiveDate,
-    pub close_price: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc, NaiveDate};
+    use chrono::{DateTime, Utc};
 
     fn sample_dt() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2025-01-15T10:30:00Z").unwrap().with_timezone(&Utc)
@@ -168,18 +161,5 @@ mod tests {
         let deserialized: Transaction = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.r#type, "BUY");
         assert_eq!(deserialized.quantity, "50.0");
-    }
-
-    #[test]
-    fn test_historical_price_roundtrip() {
-        let hp = HistoricalPrice {
-            symbol: "SPY".to_string(),
-            date: NaiveDate::from_ymd_opt(2025, 1, 15).unwrap(),
-            close_price: "480.5".to_string(),
-        };
-        let json = serde_json::to_string(&hp).unwrap();
-        let deserialized: HistoricalPrice = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.symbol, "SPY");
-        assert_eq!(deserialized.close_price, "480.5");
     }
 }

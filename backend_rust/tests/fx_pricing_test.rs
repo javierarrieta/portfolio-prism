@@ -93,9 +93,9 @@ async fn get_rate_does_not_return_todays_rate_for_a_past_date() {
 }
 
 #[tokio::test]
-async fn a_pair_rate_is_read_from_fx_rates_and_the_old_table_is_not_a_fallback() {
+async fn a_pair_rate_is_read_from_fx_rates_and_asset_prices_is_not_a_fallback() {
     // The two halves of the FX read path move together or not at all. With `rate_from_db` on
-    // `fx_rates` and `get_rate`'s provider tail still writing `historical_prices`, a date
+    // `fx_rates` and `get_rate`'s provider tail still writing the symbol-keyed table, a date
     // within `PRICE_WINDOW_FRESH_DAYS` of the snapshot's newest row was answered with the
     // OLDER close, and a restated close never reached the reader — wrong numbers, not misses.
     //
@@ -117,29 +117,25 @@ async fn a_pair_rate_is_read_from_fx_rates_and_the_old_table_is_not_a_fallback()
     assert_eq!(got.rate, dec("1.0842"), "the pair close, read by currency codes");
     assert_eq!(got.date_used, day("2024-03-29"), "a Sunday resolves to Friday's close");
 
-    // The same close in the table the reader left behind. It must NOT answer: `fx_rates` is
-    // the store now, and a fallback to `historical_prices` would put the reader and the
-    // provider tail back on different tables. A fresh service, because the call above cached
-    // the pair and the cache would answer this date without touching either table.
-    let (old_pool, _) = db_with_user("a_pair_rate_ignores_historical_prices").await;
-    sqlx::query(
-        "INSERT INTO historical_prices (symbol, date, close_price) VALUES ('EURUSD=X', $1, $2)",
-    )
-    .bind(day("2024-03-29"))
-    .bind("1.0842")
-    .execute(&old_pool)
-    .await
-    .unwrap();
+    // The neighbouring price table, holding the same number under an asset labelled like
+    // the pair. It must NOT answer: `fx_rates` is the pair's store, and a fallback to
+    // `asset_prices` (or to the symbol-keyed table `0009` dropped) would put the reader and
+    // the provider tail back on different tables. A fresh service, because the call above
+    // cached the pair and the cache would answer this date without touching any table.
+    let (asset_pool, user) = db_with_user("a_pair_rate_ignores_a_close_in_asset_prices").await;
+    let portfolio = seed_portfolio(&asset_pool, user, "pair", "USD").await;
+    let asset = seed_asset(&asset_pool, portfolio, "EURUSD=X", "a pair-shaped label").await;
+    seed_price(&asset_pool, asset, day("2024-03-29"), "1.0842").await;
 
     let svc = offline_pricing_service();
     let err = svc
-        .get_rate("EUR", "USD", ts("2024-03-31"), &old_pool)
+        .get_rate("EUR", "USD", ts("2024-03-31"), &asset_pool)
         .await
-        .expect_err("a row in historical_prices is not a rate any more");
+        .expect_err("a close in asset_prices is not a rate");
     assert_eq!(
         err.downcast_ref::<PricingError>(),
         Some(&PricingError::NoData),
-        "the store moved: nothing reads the symbol-keyed table now, got {err}"
+        "the pair's store is fx_rates: no price table stands in for it, got {err}"
     );
 }
 
@@ -151,8 +147,9 @@ async fn the_window_get_rate_fetches_is_written_to_fx_rates_and_nowhere_else() {
     // commit exists to prevent, and a doc comment is not a guard.
     //
     // The provider is the only possible source here: the database is empty, so `rate_from_db`
-    // cannot answer and the tail runs. What the tail fetches must land in `fx_rates`; a table
-    // nothing reads for a pair any more must stay untouched.
+    // cannot answer and the tail runs. What the tail fetches must land in `fx_rates`; no price
+    // table may be written for a pair — `asset_prices` has no row to hang a pair rate on, and
+    // the symbol-keyed table this used to check is gone (`0009`).
     let (pool, _) = db_with_user("the_window_get_rate_fetches_is_written_to_fx_rates").await;
     let date = day("2024-03-29");
     let stamp = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
@@ -183,14 +180,13 @@ async fn the_window_get_rate_fetches_is_written_to_fx_rates_and_nowhere_else() {
     .unwrap();
     assert_eq!(written, 1, "the fetched pair window lands in fx_rates, keyed by the codes");
 
-    let old_table: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM historical_prices WHERE symbol = 'EURUSD=X'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let asset_closes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM asset_prices")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(
-        old_table, 0,
-        "the provider's ticker is a URL, not a row: the tail must not write it to a table"
+        asset_closes, 0,
+        "the provider's ticker is a URL, not an asset: the tail must not invent a close for a pair"
     );
 }
 

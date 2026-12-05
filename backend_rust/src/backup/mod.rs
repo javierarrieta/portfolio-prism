@@ -128,13 +128,9 @@ pub struct Bundle {
     /// RFC 3339 UTC, informational. Excluded from the round-trip equality test.
     pub created_at: String,
     pub portfolios: Vec<BundlePortfolio>,
-    /// Absent unless requested at export time. Flat, because price rows are
-    /// global and belong to no portfolio.
-    // (Deliberately still a doc comment carrying the pre-split sentence: schemars writes
-    // every `///` on this struct into `docs/backup-schema/v2.json`, and that published
-    // schema is not this change's subject. What the sentence no longer means: a close does
-    // belong to an asset now, so one row per `(label, date)` is written to every restored
-    // asset holding that label — see `export::prices_for` and `restore::apply`.)
+    /// Absent unless requested at export time. Flat, because a close is keyed by the
+    /// asset's label rather than by a portfolio: one row per `(label, date)` is written to
+    /// every restored asset holding that label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prices: Vec<BundlePrice>,
 }
@@ -200,10 +196,11 @@ pub struct BundlePrice {
     // The asset's label, not a database id and not necessarily the spelling the provider
     // was asked for: export writes the label of the asset the close belongs to, and
     // restore looks that label up among the assets it is creating. A plain comment and
-    // not a doc comment, because schemars writes `///` into the published schema and
-    // `docs/backup-schema/v2.json` must not move for this change.
+    // not a doc comment, because schemars writes `///` into the published schema and this
+    // field's wording is not worth moving `docs/backup-schema/v2.json` for.
     pub symbol: String,
-    /// `YYYY-MM-DD`, matching `models::HistoricalPrice::date`.
+    /// `YYYY-MM-DD`, matching the `DATE` column the close is stored in
+    /// (`asset_prices.date`).
     pub date: String,
     pub close_price: String,
 }

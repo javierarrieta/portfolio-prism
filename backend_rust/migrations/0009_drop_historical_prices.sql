@@ -1,0 +1,14 @@
+-- 0009: the old table's job is done, so it goes.
+--
+-- `0008` created `asset_prices` and `fx_rates`, filled them from this table, and refused a
+-- backfill it could not make honest. Every reader and writer moved to the new tables in the
+-- commits that followed, so nothing reads this one any more. Dropping it here rather than in
+-- `0008` is what keeps every commit between the two green: `sqlx::migrate!` runs the whole
+-- directory at boot, so a single file that created, filled and dropped would have forced the
+-- schema change and every call site into one commit.
+--
+-- Both files still run in the same startup, so the deployment sees one irreversible step —
+-- which is what its rollback assumes. There is no undo for this statement: the recovery path
+-- is "drop the database, deploy, reimport the last bundle", and the bundle is the only copy of
+-- anything that is not in `asset_prices` or `fx_rates`.
+DROP TABLE historical_prices;

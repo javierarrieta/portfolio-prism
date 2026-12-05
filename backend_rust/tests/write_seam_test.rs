@@ -536,8 +536,7 @@ async fn a_successful_resolution_writes_the_identity_row() {
 /// `asset_pricing_identity.provider_symbol`. For a Xetra listing those are `VWCE` and
 /// `VWCE.DE`, and this test exists to keep them from collapsing into one another: a route
 /// that answered the suffixed spelling puts a provider dialect in a user's label, and a
-/// write path that stored the label would key `historical_prices` by a string no provider
-/// serves.
+/// write path that stored the label would ask the provider for a string it does not serve.
 #[tokio::test]
 async fn the_label_prefilled_and_the_provider_symbol_stored_are_the_two_d1_values() {
     let (pool, user) = db_with_user("d1_two_values").await;

@@ -157,8 +157,8 @@ as "clean".
 ### Rolling back past `0006` is not a clean operation
 
 `0006_asset_symbol_unique.sql` deliberately does **not** rewrite `assets.symbol`, because
-`historical_prices` is keyed by the symbol string and a rewrite would silently detach price
-history. The write path changed to match: `main` looked an asset up case-sensitively
+`historical_prices` was keyed by the symbol string and a rewrite would have silently detached
+price history. The write path changed to match: `main` looked an asset up case-sensitively
 (`api_routes/transactions.rs`, `AND symbol = $2`) and the branch looks it up with
 `upper(symbol) = $2` (`services/assets.rs`).
 
@@ -540,13 +540,14 @@ Two baselines, and they are not the same thing:
   a defect.
 
 ```bash
-# what landed in Postgres. `users` and `split_sync` are printed for the record and are
-# deliberately left out of the comparison below — see what they mean.
+# what landed in Postgres. `users`, `split_sync` and the price tables are printed for the
+# record and are deliberately left out of the comparison below — see what they mean.
 psql "$DATABASE_URL" -c "
 select 'portfolios'   t, count(*) from portfolios
 union all select 'assets',       count(*) from assets
 union all select 'transactions', count(*) from transactions
-union all select 'historical_prices', count(*) from historical_prices
+union all select 'asset_prices', count(*) from asset_prices
+union all select 'fx_rates',     count(*) from fx_rates
 union all select 'users',        count(*) from users
 union all select 'split_sync',   count(*) from split_sync"
 
@@ -561,7 +562,7 @@ print('prices      :', len(b.get('prices', [])))
 PY
 ```
 
-Only those four lines are comparable. The other two are not, and comparing them to a step-1
+Only those three lines are comparable. The rest are not, and comparing them to a step-1
 baseline is a mistake — the step-1 audit counted rows in a database the bundle never
 transports:
 
@@ -583,6 +584,9 @@ transports:
   the restore's own `prices_inserted` (step 5). It is only *equal* if nothing fetched a new
   bar for those assets in between, which is exactly why the restore reports the number it
   wrote rather than the number the table holds.
+- `fx_rates` is never written by a restore. A bundle has no section for a pair rate — the
+  rate cache is repopulated by the app as reports ask for conversions — so the whole-table
+  count above is a record of what the new instance has fetched, not of what came across.
 - Then compare a report, not just a count: `GET /api/portfolios/<id>/tax-summary` for one
   portfolio must reproduce the pre-cutover realized-P&L figure. `docs/walkthrough.md` §6
   covers the performance endpoint, and says plainly which of its four figures are

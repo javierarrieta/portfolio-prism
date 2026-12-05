@@ -7,7 +7,7 @@ We have successfully built and verified the full-stack **Portfolio Prism**. The 
 ## 🛠️ What Was Built
 
 ### 1. Backend Service (Rust + Rocket)
-- **Database Schema**: Postgres via SQLx, and only Postgres — there is no engine flag and no SQLite support in the crate. `DATABASE_URL` is required with no default; the schema comes from `backend_rust/migrations/`, applied by `sqlx::migrate!` at startup. The database caches daily price bars (`historical_prices`) for offline capabilities and rapid computations.
+- **Database Schema**: Postgres via SQLx, and only Postgres — there is no engine flag and no SQLite support in the crate. `DATABASE_URL` is required with no default; the schema comes from `backend_rust/migrations/`, applied by `sqlx::migrate!` at startup. The database caches daily price bars (`asset_prices`, one series per asset, and `fx_rates`, one per currency pair) for offline capabilities and rapid computations.
 - **Tax Lot Accounting Engine (`tax_engine.rs`)**:
   - Implements **FIFO** (First-In, First-Out) matching.
   - Implements **LIFO** (Last-In, First-Out) matching.
@@ -153,8 +153,8 @@ Then open **http://localhost:5173**. Expected: the backend prints no `startup re
 line and binds `:8000` (a `startup refused: DATABASE_URL is required` line means the
 export above did not reach the `cargo run` process); if you exported
 `BACKUP_ALLOW_PRICE_RESTORE=1` it prints
-`WARN: BACKUP_ALLOW_PRICE_RESTORE is on; a restore may write shared historical_prices
-rows`, and that warning is the flag working, not a problem.
+`WARN: BACKUP_ALLOW_PRICE_RESTORE is on; a restore may write asset_prices rows`, and that
+warning is the flag working, not a problem.
 
 `OIDC_REDIRECT_URI` must be the `:5173` origin you browse on, not `:8000`: logout's
 post-logout redirect is derived from it, and Authentik matches redirect URIs strictly.
@@ -417,8 +417,8 @@ instance to restore into.
       headless run the same rows can be inserted per asset — `insert into asset_prices
       (asset_id, date, close_price) select id, date '2024-01-02', '150.00' from assets where
       symbol = 'AAPL'` — which is what the executed run of this section had to do, because
-      the provider answered the live quote and rate-limited the history request. A row in
-      `historical_prices` is invisible to the export.)
+      the provider answered the live quote and rate-limited the history request. A row keyed
+      to an asset the ticked portfolios do not hold is invisible to the export.)
 
       Then restart the backend with `export BACKUP_ALLOW_PRICE_RESTORE=1`, tick **Include
       price history** on the export card — tick the same portfolio you opened — download,
@@ -621,7 +621,7 @@ that the tax engine answers identically on the restored rows
 (`a_restored_portfolio_produces_the_same_tax_result`); no test calls
 `StatsEngine::calculate_portfolio_performance` on a restored database and compares it
 with the source. It stays manual because the engine reads live provider prices and the
-shared `historical_prices` cache, so an automated version would need a provider stub and a
+per-asset `asset_prices` cache, so an automated version would need a provider stub and a
 frozen clock — a different piece of work, not a missing assertion.
 
 **Read this before you compare anything.** Three of the four figures the Risk & Analytics

@@ -359,9 +359,9 @@ mod tests {
     use super::*;
     use chrono::DateTime;
 
-    /// The migrated schema, in a database this test owns alone. `historical_prices`
-    /// is already there with its `(symbol, date)` primary key, so the fixture is a
-    /// connection and not a `CREATE TABLE`.
+    /// The migrated schema, in a database this test owns alone. The two price tables are
+    /// already there with their primary keys, so the fixture is a connection and not a
+    /// `CREATE TABLE`.
     async fn pool() -> DbPool {
         crate::test_db::test_pool(&crate::test_db::next_caller("stats_engine")).await
     }

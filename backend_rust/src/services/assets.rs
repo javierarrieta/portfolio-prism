@@ -78,9 +78,10 @@ pub async fn insert(
 /// would have allowed.
 ///
 /// A note for whoever adds the ISIN one: do not normalize symbols in a migration to make the
-/// data match a constraint. `historical_prices` is keyed by the symbol string, not by
-/// `asset_id`, so rewriting an asset's symbol silently detaches its price history. Step (2)
-/// of `0006` says all this at length; the fix there was to change the lookup, not the rows.
+/// data match a constraint. `historical_prices` was keyed by the symbol string, not by
+/// `asset_id`, so rewriting an asset's symbol silently detached its price history; closes hang
+/// off the asset id now, but step (2) of `0006` says all this at length, and the fix there was
+/// to change the lookup, not the rows.
 pub async fn insert_with_identity(
     conn: &mut PgConnection,
     portfolio_id: i64,

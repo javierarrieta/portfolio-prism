@@ -472,8 +472,8 @@ fn candidate_for(record: &FigiRecord) -> Candidate {
 
 /// The listing's symbol in the provider's dialect: its ticker plus the suffix Yahoo spells
 /// that exchange with. `None` when the venue is one this table does not know, which is what
-/// stops a foreign listing being written under a bare ticker — `historical_prices` is keyed
-/// by this string, so a symbol that names no venue is a series nobody can read back.
+/// stops a foreign listing being written under a bare ticker — `historical_prices` was keyed
+/// by this string, so a symbol that named no venue was a series nobody could read back.
 fn provider_symbol_for(record: &FigiRecord) -> Option<String> {
     let ticker = record.ticker.as_deref()?;
     let suffix = yahoo_suffix_for_exch_code(record.exch_code.as_deref()?)?;
