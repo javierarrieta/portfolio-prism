@@ -6,9 +6,14 @@
 # rather than in front of whoever is deploying. `0008_price_tables.sql` raises in exactly
 # one situation:
 #
-#   one asset has a close under its label (`assets.symbol`) and a close under its resolved
-#   provider symbol (`asset_pricing_identity.provider_symbol`) on the SAME date, and the two
-#   values differ.
+#   for one asset and one date, the close strings collected across every spelling that
+#   reaches the asset are not all identical.
+#
+# A spelling is the asset's label (`assets.symbol`) and each resolved provider symbol it
+# holds (`asset_pricing_identity.provider_symbol`), matched case-insensitively — so the same
+# symbol stored as `SWDA` and `swda` is one spelling with two rows. A label against a
+# provider, a case variant against its own spelling, and a formatting difference like '100'
+# against '100.0' are all that same situation.
 #
 # The migration refuses rather than picking a winner, because both rows claim to be the same
 # asset's close on the same day and one of them is going to disappear: choosing silently puts
@@ -24,8 +29,8 @@
 #              `fx_rates` with the pair spelled in currency codes. The predicate is the one
 #              `currency_service` already uses to recognise a pair.
 #
-# Two spellings that AGREE are not a conflict and are not counted: the backfill keeps the
-# provider row and drops the label row, and the value is identical, so nothing is decided.
+# Spellings that AGREE are not a conflict and are not counted: one value is what gets
+# written, so nothing is decided and nothing is lost.
 #
 # Exit codes, in the order a caller should read them:
 #   0  the report is complete, whatever it found. This is a preview, not a gate — a
@@ -74,30 +79,46 @@ count() { # label sql
   echo "$out"
 }
 
-# --- 1. asset-date pairs priced two ways, disagreeing -------------------------------
-# The same predicate the migration raises on, character for character: the migration compares
-# the two TEXT values with `<>`, so this does too. A group printed here is exactly a future
-# `RAISE`, and the two cannot disagree about what a conflict is.
+# --- 1. asset-date pairs priced more than one way ------------------------------------
+# The same rule the migration raises on, evaluated the same way: group the rows every claimed
+# spelling reaches by (asset, date) and count the distinct TEXT closes. A group printed here
+# is exactly a future `RAISE`, and the two cannot disagree about what a conflict is.
 conflicts=$(count "conflicted asset-date pairs" "
-  select count(*)
-    from assets a
-    join asset_pricing_identity i on i.asset_id = a.id
-    join historical_prices lp on upper(lp.symbol) = upper(a.symbol)
-    join historical_prices pp
-      on upper(pp.symbol) = upper(i.provider_symbol) and pp.date = lp.date
-   where lp.close_price <> pp.close_price")
+  with claimed as (
+      select a.id as asset_id, upper(a.symbol) as spelling from assets a
+      union
+      select i.asset_id, upper(i.provider_symbol) from asset_pricing_identity i
+  ), matched as (
+      select c.asset_id, hp.date, hp.close_price
+        from claimed c
+        join historical_prices hp on upper(hp.symbol) = c.spelling
+  )
+  select count(*) from (
+      select asset_id, date
+        from matched
+       group by asset_id, date
+      having count(distinct close_price) > 1) g")
 if [ "$conflicts" != "0" ]; then
-  echo "FOUND — $conflicts asset-date pair(s) with a label close and a provider close that disagree:"
-  q "select format('asset %s (%s, provider %s) %s: label %s vs provider %s',
-                   a.id, a.symbol, i.provider_symbol, lp.date,
-                   quote_literal(lp.close_price), quote_literal(pp.close_price))
-       from assets a
-       join asset_pricing_identity i on i.asset_id = a.id
-       join historical_prices lp on upper(lp.symbol) = upper(a.symbol)
-       join historical_prices pp
-         on upper(pp.symbol) = upper(i.provider_symbol) and pp.date = lp.date
-      where lp.close_price <> pp.close_price
-      order by a.id, lp.date
+  echo "FOUND — $conflicts asset-date pair(s) with more than one distinct close:"
+  q "with claimed as (
+         select a.id as asset_id, upper(a.symbol) as spelling from assets a
+         union
+         select i.asset_id, upper(i.provider_symbol) from asset_pricing_identity i
+     ), matched as (
+         select c.asset_id, hp.date, hp.close_price
+           from claimed c
+           join historical_prices hp on upper(hp.symbol) = c.spelling
+     )
+     select format('asset %s (%s) %s: %s distinct closes: %s',
+                   m.asset_id, a.symbol, m.date,
+                   count(distinct m.close_price),
+                   string_agg(distinct quote_literal(m.close_price), ', '
+                              order by quote_literal(m.close_price)))
+       from matched m
+       join assets a on a.id = m.asset_id
+      group by m.asset_id, a.symbol, m.date
+     having count(distinct m.close_price) > 1
+      order by m.asset_id, m.date
       limit 10" | sed 's/^/    /'
   if [ "$conflicts" -gt 10 ]; then
     echo "    (first 10 of $conflicts)"
@@ -105,7 +126,7 @@ if [ "$conflicts" != "0" ]; then
   echo "    0008 will refuse to apply. Decide which close is real per asset and date and"
   echo "    delete the other row by hand, or make them agree. Do not disable the check."
 else
-  echo "ok   no asset is priced two ways on one date"
+  echo "ok   every asset-date has a single close across its spellings"
 fi
 
 # --- 2. rows no asset claims ---------------------------------------------------------

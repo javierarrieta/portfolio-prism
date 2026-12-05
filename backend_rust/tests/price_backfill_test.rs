@@ -1,9 +1,12 @@
 //! `0008`'s backfill: what it copies, what it drops, and what it refuses.
 //!
-//! The four claims, one per test:
+//! One claim per test:
 //! - a symbol two assets share fans out into one row per asset, not one row per spelling;
 //! - a label close and a provider-symbol close that disagree on a date abort the migration,
 //!   and the error names the asset, the date and both values;
+//! - two case variants of one spelling that disagree abort too — same rule, and the one a
+//!   label-vs-provider comparison cannot see;
+//! - two case variants of one spelling that agree collapse to one row;
 //! - a symbol no asset claims is dropped silently — a deleted asset's prices are
 //!   legitimately orphaned, and raising on them would block every database where anything
 //!   was ever deleted;
@@ -274,6 +277,57 @@ async fn a_label_and_a_provider_spelling_that_disagree_refuse_the_migration() {
         .await
         .unwrap();
     assert_eq!(old, 2, "the refused rows are still there, unchanged");
+
+    drop(conn);
+    cleanup(&name).await;
+}
+
+#[tokio::test]
+async fn case_variants_of_one_spelling_that_disagree_refuse_the_migration() {
+    // No provider symbol here: both rows are the *same* spelling differing only in case, so
+    // a label-against-provider comparison would see one row and pick it by row order — the
+    // same silent choice as the test above, in a dress it cannot see. The rule is "one
+    // distinct close per asset-date, whatever spelling reached it", so this refuses too.
+    let (name, mut conn) = db_at_0007("case_disagree").await;
+    let user = seed_user(&mut conn).await;
+    let pid = seed_portfolio(&mut conn, user, "book").await;
+    let asset = seed_asset(&mut conn, pid, "SWDA").await;
+    seed_price(&mut conn, "SWDA", "2024-01-02", "100").await;
+    seed_price(&mut conn, "swda", "2024-01-02", "120").await;
+
+    let err = apply_0008(&mut conn)
+        .await
+        .expect_err("two closes for one asset on one date must refuse, however they are spelled");
+    let msg = err.to_string();
+    for needle in [&asset.to_string(), "SWDA", "100", "120", "2024-01-02"] {
+        assert!(
+            msg.contains(needle),
+            "the error has to name {needle:?} or the operator cannot find the row; got: {msg}"
+        );
+    }
+
+    drop(conn);
+    cleanup(&name).await;
+}
+
+#[tokio::test]
+async fn case_variants_of_one_spelling_that_agree_become_one_row() {
+    let (name, mut conn) = db_at_0007("case_agree").await;
+    let user = seed_user(&mut conn).await;
+    let pid = seed_portfolio(&mut conn, user, "book").await;
+    let asset = seed_asset(&mut conn, pid, "SWDA").await;
+    seed_price(&mut conn, "SWDA", "2024-01-02", "100").await;
+    seed_price(&mut conn, "swda", "2024-01-02", "100").await;
+
+    apply_0008(&mut conn)
+        .await
+        .expect("one value under two spellings is not a choice");
+
+    assert_eq!(
+        asset_prices(&mut conn).await,
+        vec![(asset, "2024-01-02".to_string(), "100".to_string())],
+        "two spellings of one value collapse to one row, not two"
+    );
 
     drop(conn);
     cleanup(&name).await;

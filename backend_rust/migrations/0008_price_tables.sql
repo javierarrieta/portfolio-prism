@@ -32,46 +32,105 @@ FROM historical_prices
 WHERE upper(symbol) ~ '^[A-Z]{6}=X$'
 ON CONFLICT DO NOTHING;
 
--- Asset closes. An asset accepts two spellings: its label, and its resolved provider
--- symbol when it has one. The provider spelling wins where both exist (spec D3); where
--- they DISAGREE the migration raises, because a silent choice here is a wrong number on
--- a tax document.
+-- Asset closes, and the one rule that decides them.
+--
+-- Every spelling an asset claims is collected — its label, and every resolved provider
+-- symbol it holds (one per provider) — and every `historical_prices` row any of them
+-- reaches is a candidate for that (asset, date). Case is not part of a spelling: the join
+-- is on `upper(symbol)`, so `SWDA` and `swda` are the same claim and both are candidates.
+--
+-- Exactly one distinct close per (asset, date) is the only thing the insert can honestly
+-- write. More than one — the label against the provider (spec D3), a case variant against
+-- its own spelling, or a formatting difference like '100' against '100.0' — is a choice
+-- the migration is not entitled to make, so it raises, naming every value it saw rather
+-- than letting row order pick. When the values agree there is nothing to choose, which is
+-- why the provider spelling being the more trustworthy instrument identity costs nothing
+-- here: it is what makes them one asset, and one value is all that is written.
 DO $$
 DECLARE
-    conflict record;
-    stranded bigint;
+    mismatch record;
+    unlanded record;
+    stranded_fx bigint;
 BEGIN
-    FOR conflict IN
-        SELECT a.id, a.symbol, i.provider_symbol, lp.date, lp.close_price AS label_close,
-               pp.close_price AS provider_close
-        FROM assets a
-        JOIN asset_pricing_identity i ON i.asset_id = a.id
-        JOIN historical_prices lp
-          ON upper(lp.symbol) = upper(a.symbol)
-        JOIN historical_prices pp
-          ON upper(pp.symbol) = upper(i.provider_symbol) AND pp.date = lp.date
-        WHERE lp.close_price <> pp.close_price
-        ORDER BY a.id, lp.date
+    -- The claim set, written out in each statement rather than cached in a temp table, so
+    -- this file behaves the same under `sqlx::migrate!` (one transaction for the file) and
+    -- under `psql -f` (one transaction per statement).
+    FOR mismatch IN
+        WITH claimed AS (
+            SELECT a.id AS asset_id, upper(a.symbol) AS spelling
+            FROM assets a
+            UNION
+            SELECT i.asset_id, upper(i.provider_symbol)
+            FROM asset_pricing_identity i
+        ), matched AS (
+            SELECT c.asset_id, hp.date, hp.close_price
+            FROM claimed c
+            JOIN historical_prices hp ON upper(hp.symbol) = c.spelling
+        )
+        SELECT m.asset_id, a.symbol, m.date,
+               count(DISTINCT m.close_price) AS distinct_closes,
+               string_agg(DISTINCT quote_literal(m.close_price), ', '
+                          ORDER BY quote_literal(m.close_price)) AS closes
+        FROM matched m
+        JOIN assets a ON a.id = m.asset_id
+        GROUP BY m.asset_id, a.symbol, m.date
+        HAVING count(DISTINCT m.close_price) > 1
+        ORDER BY m.asset_id, m.date
     LOOP
-        RAISE EXCEPTION 'asset % (%): label close % and provider close % disagree on %',
-            conflict.id, conflict.symbol, conflict.label_close, conflict.provider_close,
-            conflict.date;
+        RAISE EXCEPTION 'asset % (%): % distinct closes on %: %',
+            mismatch.asset_id, mismatch.symbol, mismatch.distinct_closes, mismatch.date,
+            mismatch.closes;
     END LOOP;
 
-    -- Provider spelling where there is one, the label otherwise. `DISTINCT ON` picks one
-    -- row per (asset, date) deterministically: the provider spelling sorts first.
+    -- One value per (asset, date). The check above proved this group has exactly one
+    -- distinct value, so `min` is how the statement says "that value".
     INSERT INTO asset_prices (asset_id, date, close_price)
-    SELECT DISTINCT ON (a.id, hp.date) a.id, hp.date, hp.close_price
-    FROM assets a
-    LEFT JOIN asset_pricing_identity i ON i.asset_id = a.id
-    JOIN historical_prices hp
-      ON upper(hp.symbol) = upper(COALESCE(i.provider_symbol, a.symbol))
-      OR (i.provider_symbol IS NULL AND upper(hp.symbol) = upper(a.symbol))
-    ORDER BY a.id, hp.date, (upper(hp.symbol) = upper(COALESCE(i.provider_symbol, ''))) DESC
+    SELECT m.asset_id, m.date, min(m.close_price)
+    FROM (
+        WITH claimed AS (
+            SELECT a.id AS asset_id, upper(a.symbol) AS spelling
+            FROM assets a
+            UNION
+            SELECT i.asset_id, upper(i.provider_symbol)
+            FROM asset_pricing_identity i
+        )
+        SELECT c.asset_id, hp.date, hp.close_price
+        FROM claimed c
+        JOIN historical_prices hp ON upper(hp.symbol) = c.spelling
+    ) AS m
+    GROUP BY m.asset_id, m.date
     ON CONFLICT DO NOTHING;
 
+    -- Guard: a claimed row that produced no asset_prices row. Every case the insert can
+    -- currently produce lands as nothing here, and that is the argument for keeping it: a
+    -- guard that cannot fire is cheap, and a claimed close that went missing silently is
+    -- the bug this file exists to prevent.
+    FOR unlanded IN
+        WITH claimed AS (
+            SELECT a.id AS asset_id, upper(a.symbol) AS spelling
+            FROM assets a
+            UNION
+            SELECT i.asset_id, upper(i.provider_symbol)
+            FROM asset_pricing_identity i
+        ), matched AS (
+            SELECT c.asset_id, hp.date
+            FROM claimed c
+            JOIN historical_prices hp ON upper(hp.symbol) = c.spelling
+        )
+        SELECT DISTINCT m.asset_id, a.symbol, m.date
+        FROM matched m
+        JOIN assets a ON a.id = m.asset_id
+        WHERE NOT EXISTS (
+            SELECT 1 FROM asset_prices ap
+            WHERE ap.asset_id = m.asset_id AND ap.date = m.date)
+        ORDER BY m.asset_id, m.date
+    LOOP
+        RAISE EXCEPTION 'asset % (%): claimed close on % produced no asset_prices row',
+            unlanded.asset_id, unlanded.symbol, unlanded.date;
+    END LOOP;
+
     -- Guard: an FX-shaped row that produced no fx_rates row.
-    SELECT count(*) INTO stranded
+    SELECT count(*) INTO stranded_fx
     FROM historical_prices hp
     WHERE upper(hp.symbol) ~ '^[A-Z]{6}=X$'
       AND NOT EXISTS (
@@ -79,7 +138,7 @@ BEGIN
           WHERE f.currency_from = upper(substr(hp.symbol, 1, 3))
             AND f.currency_to   = upper(substr(hp.symbol, 4, 3))
             AND f.date = hp.date);
-    IF stranded > 0 THEN
-        RAISE EXCEPTION 'fx backfill left % pair row(s) behind', stranded;
+    IF stranded_fx > 0 THEN
+        RAISE EXCEPTION 'fx backfill left % pair row(s) behind', stranded_fx;
     END IF;
 END $$;
