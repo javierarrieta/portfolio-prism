@@ -1195,6 +1195,40 @@ async fn a_replace_plan_names_the_split_sync_rows_it_clears() {
 }
 
 #[tokio::test]
+async fn a_replace_plan_names_the_price_history_it_cascades_away() {
+    // The same obligation as the test above, for a table the counts cannot even see:
+    // `asset_prices` hangs off the asset with `ON DELETE CASCADE`, so `replace`'s
+    // `DELETE FROM assets` takes every cached close the caller owned and writes back only
+    // what the bundle carries — which for an ordinary bundle is nothing. Without this line
+    // a user is told their portfolios go and never told their charts do.
+    let (pool, user) = db_with_user("a_replace_plan_names_the_price_history_it_cascades_away").await;
+    let one = seed_portfolio(&pool, user, "One", "USD").await;
+    let asset = seed_asset(&pool, one, "AAPL", "Apple").await;
+    common::seed_price(&pool, asset, chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(), "150.00")
+        .await;
+    let c = client(pool, user).await;
+
+    let res = c.post("/api/backup/preview?mode=replace").header(session())
+        .header(rocket::http::ContentType::JSON).body(bundle_json("Restored")).dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    let warnings: Value = res.into_json().await.unwrap();
+    let warnings = warnings["warnings"].as_array().unwrap().clone();
+    assert!(
+        warnings.iter().any(|w| w.as_str().unwrap().contains("cached close")),
+        "the plan must say the cached closes go too: {warnings:?}"
+    );
+
+    // `mode=copy` deletes nothing, so it says nothing: the same bundle through the other
+    // mode is an empty list, which is what keeps this a fact about `replace` rather than
+    // a line every preview prints.
+    let res = c.post("/api/backup/preview?mode=copy").header(session())
+        .header(rocket::http::ContentType::JSON).body(bundle_json("Restored")).dispatch().await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: Value = res.into_json().await.unwrap();
+    assert_eq!(body["warnings"], json!([]), "{body}");
+}
+
+#[tokio::test]
 async fn a_preview_describes_only_the_caller_s_own_rows() {
     // Cross-tenant: a bundle names portfolios by bundle-local refs, which are labels
     // and never database ids, so a bundle cannot address another user's rows — and

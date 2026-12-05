@@ -284,6 +284,14 @@ record of a portfolio, an orphan found later has no baseline left to compare aga
    Expected: the browser saves `portfolio-prism-backup-YYYY-MM-DD.json` — that name comes
    from the server's `Content-Disposition`, not from the URL, and the response also
    carries `Cache-Control: no-store`.
+
+   **If this file is the copy you would reimport after a database loss, it has to carry the
+   closes.** A bundle exported without **Include price history** has no `prices[]`, and a
+   reimport from it leaves every chart empty — for a symbol the provider can no longer
+   serve, permanently. The tick only appears when the server sets
+   `BACKUP_ALLOW_PRICE_RESTORE`, and the restore side needs
+   `apply_prices=1` with that same flag on. `docs/postgres-cutover.md` step 2 is this
+   instruction with the cutover's consequences written out.
 3. Open the file. Confirm: the unselected portfolios are absent; `quantity`, `price` and
    `fee` are quoted strings, not numbers; transaction `date` values carry a time and a UTC
    offset; there is no `prices` array unless you asked for it. In one command, with the

@@ -103,6 +103,18 @@ pub async fn plan_for(
         // caller with nothing to clear is not told about rows they have none of.
         warnings
             .push("replace also clears the split-sync throttle rows for your assets".to_string());
+        // And a table the counts cannot see at all: `asset_prices` hangs off the asset
+        // with `ON DELETE CASCADE`, so the same `DELETE FROM assets` takes every cached
+        // close the caller owned — and only what this bundle carries is written back.
+        // The common bundle carries none (export omits `prices[]` unless it is asked
+        // for), so a `replace` can empty every chart the caller has, silently, which is
+        // the under-report this list exists to prevent. Same gate as the throttle rows:
+        // no assets, no closes to lose.
+        warnings.push(
+            "replace also deletes every cached close for the assets you own; only the \
+             closes this bundle carries are written back"
+                .to_string(),
+        );
     }
     if !bundle.prices.is_empty() {
         // What `apply` does with the section, in the user's terms: a `prices[]` row names

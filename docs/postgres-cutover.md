@@ -317,6 +317,14 @@ Two things the script tells you and the runbook has to act on:
 For each owner, with `include_prices=1`, and store the file **outside the cluster**. It is
 the only copy that matters.
 
+**`include_prices=1` is the difference between a recovery bundle and one that loses the
+charts.** A bundle exported without it carries no `prices[]`, and a reimport from it writes
+no closes at all — so the rollback ("drop the database, deploy, reimport the last bundle")
+comes back with every chart empty. For a symbol the provider still serves that is a wait;
+for a delisted one it is permanent, because no provider will ever answer for it again and
+no other copy exists. The restore side is the other half of the same fact, and it is in
+step 5: the closes only land if the target has `BACKUP_ALLOW_PRICE_RESTORE` set as well.
+
 **Say this out loud before you do it: a write that commits after the export's snapshot is
 taken and before step 3 stops writes is in no bundle, and nothing will ever report it.** A
 trade saved in that window is gone from the migrated data, the user will notice it gone, and
@@ -466,6 +474,13 @@ caller.
 Preview again here if anything changed since step 2b — the preview is free, and it is the
 same call. Then restore with `apply_prices=true` and `BACKUP_ALLOW_PRICE_RESTORE=1`.
 
+**Both halves are needed, and they fail differently.** With `apply_prices=1` and the flag
+off, the restore is a `422` (`PricesDisabled`) and writes nothing — loud, and the bundle is
+still good. Omitting `apply_prices` is the quiet one: the restore answers `200`, writes
+every portfolio, asset and transaction, and writes **no closes at all**, which is the step-2
+mistake surfacing at the end of the window instead of at the start. A bundle that carried
+prices restores none of them if either half is missing.
+
 The flag is off by default because a restore that writes closes writes the restored
 portfolio's price history: `asset_prices` is keyed by `asset_id`, so those rows are the
 caller's own, but they are still history the caller did not record — whatever closes the
@@ -609,6 +624,10 @@ step-2 bundle after the cutover is live therefore rolls back every write made si
 export — it is a rewind to the export's snapshot, not an undo of the last hour. If you do
 roll back, the SQLite file is still the authority, the Postgres rows are the ones being
 discarded, and the flag from step 5 goes back off.
+
+The price history comes back only from a bundle that carried it and a target that allows it:
+a reimport from a `prices[]`-less bundle leaves every chart empty, and a delisted symbol's
+history is then unrecoverable. That is step 2's warning, and this is where it is paid for.
 
 ## What changed in the manifests, and in which order
 

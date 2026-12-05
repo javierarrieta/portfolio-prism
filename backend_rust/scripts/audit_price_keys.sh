@@ -35,9 +35,10 @@
 #              raising on them would block every database where anything was ever deleted.
 #   fx       — rows shaped like a currency pair. These are NOT orphans: they become
 #              `fx_rates` rows with the pair spelled in currency codes. The predicate is the
-#              one `currency_service` already uses to recognise a pair. How many rows that
-#              produces is reported, not assumed: two spellings of one pair-date collapse
-#              onto one key, so it is not the row count.
+#              six-letter `=X` shape `currency_service`'s `pair_from_symbol` parses — stricter
+#              than that function, which also accepts the six letters with no suffix. How many
+#              rows that produces is reported, not assumed: two spellings of one pair-date
+#              collapse onto one key, so it is not the row count.
 #
 # Spellings that AGREE are not a conflict and are not counted: one value is what gets
 # written, so nothing is decided and nothing is lost.
