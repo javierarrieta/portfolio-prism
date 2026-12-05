@@ -610,6 +610,11 @@ pub async fn seed_price(pool: &DbPool, asset_id: i64, date: NaiveDate, close: &s
 /// One stored pair rate, keyed the way `fx_rates` holds it: currency codes, never the
 /// provider's ticker. `get_rate` reads this table before the provider, so a seeded pair is
 /// what makes a conversion hermetic.
+///
+/// Both codes are upper-cased here, because every reader upper-cases them (`rates_from_db`
+/// does it itself so the writer's canonical form is the one read back). A lower-case seed
+/// would land a row no reader asks for — a fixture that keeps compiling and seeds nothing,
+/// which is the failure this normalisation exists to prevent.
 #[allow(dead_code)]
 pub async fn seed_rate(pool: &DbPool, from: &str, to: &str, date: NaiveDate, close: &str) {
     sqlx::query(
@@ -618,8 +623,8 @@ pub async fn seed_rate(pool: &DbPool, from: &str, to: &str, date: NaiveDate, clo
              ON CONFLICT (currency_from, currency_to, date) DO UPDATE
                  SET close_price = excluded.close_price",
     )
-    .bind(from)
-    .bind(to)
+    .bind(from.to_uppercase())
+    .bind(to.to_uppercase())
     .bind(date)
     .bind(close)
     .execute(pool)

@@ -354,18 +354,18 @@ async fn weekly_series(client: &Client, portfolio_id: i64) -> Vec<(NaiveDate, De
 
 #[tokio::test]
 async fn a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label() {
-    // The failure this exists for: `symbols` was both the argument handed to
-    // `get_historical_prices` and the key `price_map` was written under, while the
-    // series is *read* with `asset.symbol`. Fetch the resolved instrument but leave the
-    // write key on the fetched spelling and every lookup misses; the miss is
-    // `.unwrap_or(Decimal::ZERO)`. Nothing warns: `has_prices` still sees the symbol in
-    // the map, and the current-price backfill then fills the series from today's quote —
-    // which is why the seed below moves today's close up, so a recovered series is a flat
-    // 1200 against this portfolio's 1100-then-1200 instead of an indistinguishable match.
+    // The failure this exists for: the argument handed to the price read and the key
+    // `price_map` is written under were once one variable, while the series is *read* with
+    // `asset.symbol`. Hoist that join again and the write lands under a spelling the read
+    // never asks for, so every lookup misses; the miss is `.unwrap_or(Decimal::ZERO)`.
+    // Nothing warns: `has_prices` still sees the symbol in the map, and the current-price
+    // backfill then fills the series from today's quote — which is why the seed below moves
+    // today's close up, so a recovered series is a flat 1200 against this portfolio's
+    // 1100-then-1200 instead of an indistinguishable match.
     //
-    // Two portfolios, identical except that one asset is resolved — its closes are
-    // stored under the provider's spelling, `RES.DE` — and the other is priced by its
-    // own label. Same instrument, same closes, so the two series must agree.
+    // Two portfolios, identical except that one asset is resolved (its fetch is for `RES.DE`)
+    // and the other is not (its fetch is for its own label). Same instrument, same closes, so
+    // the two series must agree.
     let (pool, user) = db_with_user("a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label").await;
     let buy_day = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
     let buy_date = "2024-01-02T00:00:00Z";
@@ -388,9 +388,12 @@ async fn a_resolved_asset_produces_the_same_series_as_one_priced_by_its_label() 
     seed_transaction_at(&pool, resolved_asset, "BUY", 10.0, 100.0, 0.0, buy_date).await;
     // The same closes for the second asset. They used to be seeded under the provider's
     // spelling, `RES.DE`, with the label's own rows seeded at a different close; a close
-    // belongs to the asset now, so that second history cannot exist and what this test
-    // still proves is the seam that remains: the fetch names a symbol, the series is read
-    // by `asset.symbol`, and a write keyed by the fetched spelling misses silently.
+    // belongs to the asset now, so that second history cannot exist. What is left to pin is
+    // the map's key: `price_map` is written under `asset.symbol` and read under
+    // `asset.symbol`, and a write keyed by the spelling the fetch asked for (`RES.DE`) misses
+    // silently. The window seeded here is fresh at its end, so the read is answered from the
+    // database: no provider call happens, and nothing here writes a row under a spelling —
+    // that seam is the provider tail's, and it is pinned in `fx_pricing_test.rs`.
     seed_daily_prices(&pool, resolved_asset, &seeded_from, &today, "110.0").await;
     seed_price(&pool, resolved_asset, today_date, "120.0").await;
     sqlx::query(

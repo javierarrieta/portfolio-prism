@@ -321,9 +321,11 @@ pub struct CurrencyService {
 /// outbound call, and the value was never the date it claimed.
 ///
 /// The cache is process-local and dies with the process, so it needs no key version:
-/// entries written by the old buggy code cannot outlive a deploy. The persistent store
-/// is `historical_prices`, and it is versioned by symbology — `EURUSD=X` rows cannot
-/// have been written by the `EUR=USD` code path.
+/// entries written by the old buggy code cannot outlive a deploy. The persistent store is
+/// `fx_rates`, keyed by the two currency codes; the provider's ticker (`EURUSD=X`) is the URL
+/// a fetch is built from and never a table or a key. That is what retires the old two-symbology
+/// problem: `EUR=USD` and `EURUSD=X` were two row shapes for one pair, and a stored rate is now
+/// identified by the pair itself.
 struct FxSeries {
     /// First date of the fetched window. A request earlier than this needs a new
     /// fetch rather than a wrong answer from a window that never covered it.

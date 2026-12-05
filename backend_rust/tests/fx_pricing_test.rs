@@ -18,13 +18,14 @@ use common::{
     seed_price,
     seed_rate,
     seed_transaction_at,
+    MockYahoo,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use backend_rust::db::DbPool;
 use std::str::FromStr;
 
-use backend_rust::services::currency_service::{no_rate_error, PricingError};
+use backend_rust::services::currency_service::{no_rate_error, CurrencyService, PricingError};
 
 /// A pair's closes, seeded the way `fx_rates` holds them: currency codes on the key,
 /// never the provider's ticker.
@@ -139,6 +140,57 @@ async fn a_pair_rate_is_read_from_fx_rates_and_the_old_table_is_not_a_fallback()
         err.downcast_ref::<PricingError>(),
         Some(&PricingError::NoData),
         "the store moved: nothing reads the symbol-keyed table now, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn the_window_get_rate_fetches_is_written_to_fx_rates_and_nowhere_else() {
+    // The reader half is the test above; this is the writer half. Without it, putting
+    // `get_historical_prices_by_symbol` back into `get_rate`'s tail leaves the suite green —
+    // the two halves of one read path pointing at different tables is exactly the defect this
+    // commit exists to prevent, and a doc comment is not a guard.
+    //
+    // The provider is the only possible source here: the database is empty, so `rate_from_db`
+    // cannot answer and the tail runs. What the tail fetches must land in `fx_rates`; a table
+    // nothing reads for a pair any more must stay untouched.
+    let (pool, _) = db_with_user("the_window_get_rate_fetches_is_written_to_fx_rates").await;
+    let date = day("2024-03-29");
+    let stamp = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    // One timestamp and one close: a chart window with a single row, which the tail parses
+    // and upserts exactly as it would a year of them.
+    let chart = serde_json::json!({
+        "chart": {
+            "result": [{
+                "timestamp": [stamp],
+                "indicators": { "quote": [{ "close": [0.9125] }] }
+            }],
+            "error": serde_json::Value::Null
+        }
+    })
+    .to_string();
+    let yahoo = MockYahoo::serving([("EURUSD=X", chart.as_str())]);
+
+    let svc = CurrencyService::with_base_url(yahoo.base_url());
+    let got = svc.get_rate("EUR", "USD", ts("2024-03-29"), &pool).await.unwrap();
+    assert_eq!(got.rate, dec("0.9125"), "the fetched close answers");
+    assert_eq!(got.date_used, date, "dated by the close's own day");
+
+    let written: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fx_rates WHERE currency_from = 'EUR' AND currency_to = 'USD'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(written, 1, "the fetched pair window lands in fx_rates, keyed by the codes");
+
+    let old_table: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM historical_prices WHERE symbol = 'EURUSD=X'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        old_table, 0,
+        "the provider's ticker is a URL, not a row: the tail must not write it to a table"
     );
 }
 

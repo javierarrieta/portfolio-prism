@@ -1,11 +1,12 @@
 //! The dated tax report: the payload's typing, the three reconciliation equalities and
 //! the failure contract.
 //!
-//! Hermetic by construction, like `fx_pricing_test.rs`: every price and rate a test here
-//! needs is seeded into `historical_prices`, and the pricing layer reads the database
-//! before the provider. The two payload tests below need no price and no rate at all —
-//! they never open a database; `mod common` arrived with the first test that seeds one
-//! (Task 4), which is also what retires the dead-code warnings on its helpers.
+//! Hermetic by construction, like `fx_pricing_test.rs`: every close a test here needs is
+//! seeded into `asset_prices` for the asset that holds it, and every rate into `fx_rates` by
+//! currency pair, and the pricing layer reads the database before the provider. The two
+//! payload tests below need no price and no rate at all — they never open a database;
+//! `mod common` arrived with the first test that seeds one (Task 4), which is also what retires
+//! the dead-code warnings on its helpers.
 
 mod common;
 
@@ -1267,14 +1268,21 @@ async fn a_probe_that_meets_an_outage_is_still_a_503() {
 // The price call site asks for the resolved symbol (slice 1b, §5.4)
 // ---------------------------------------------------------------------------
 //
-// `historical_prices` is still keyed by a symbol string rather than by `asset_id` in this
-// slice: re-keying it is a later slice with its own rollback. So an asset's close is both
-// looked up and cached under the provider's spelling when it has a resolution, and under
-// the label when it does not — which is why one instrument can sit in the table under two
-// spellings until slice 3. These three tests keep that honest: the resolved case pins which
-// key is read, the unresolved one is the fallback, and the undated one is the same rule on
-// the other endpoint. Until slice 2 gives an asset an ISIN, an asset with no identity row is
-// every CSV-imported asset, so the fallback is the ordinary path, not an edge case.
+// The *stored* close belongs to the asset: `asset_prices` is keyed by `asset_id`, so an
+// instrument has one history however many spellings name it, and the report reads it without
+// looking at a symbol at all. The *provider* is still asked for a spelling — the resolved one
+// when the asset has an identity row, the label when it does not — and that is the only place
+// a symbol still decides anything. So the three tests here keep the pair apart rather than a
+// key: the resolved one pins that a resolution does not change what the response names (and
+// that the asset's own close is the one read), the unresolved one is the fallback, and the
+// undated one is the same rule on the other endpoint. Until slice 2 gives an asset an ISIN, an
+// asset with no identity row is every CSV-imported asset, so the fallback is the ordinary
+// path, not an edge case.
+//
+// Which spelling is handed *to the provider* is asserted elsewhere, because no fixture can
+// show it any more: `scripts/check_no_symbol_pricing.sh` reads the argument at every call site
+// in `src/`, and `analytics_test::the_current_price_backfill_asks_the_provider_for_the_resolved_symbol`
+// fails if the label is asked for.
 
 #[tokio::test]
 async fn a_resolved_asset_prices_from_its_provider_symbol_and_echoes_the_label() {
@@ -1291,6 +1299,11 @@ async fn a_resolved_asset_prices_from_its_provider_symbol_and_echoes_the_label()
     // rows used to make (`VWCE` at 100 against `VWCE.DE` at 120) is now structural. What
     // this pins is the pair that is still two things — the *provider's* spelling is asked
     // for, and the *user's* label is what the response names.
+    //
+    // The spelling itself is asserted by `check_no_symbol_pricing.sh` and by
+    // `analytics_test::the_current_price_backfill_asks_the_provider_for_the_resolved_symbol`;
+    // the name promises it because it is the invariant, but a fixture cannot show it when
+    // there is only one row per asset-date.
     common::seed_price(&pool, asset, day("2024-03-29"), "120.0").await;
     sqlx::query(
         "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
@@ -1400,6 +1413,11 @@ async fn an_undated_summary_prices_a_resolved_asset_from_its_provider_symbol() {
     // (`undated_summary`, `analytics.rs`). It cannot be left to the dated tests: this path
     // returns a zero and a 200 for a price it cannot get, so a regression here shows up as a
     // plausible-looking -100% position rather than as an error.
+    //
+    // The name promises the provider's spelling; the spelling is asserted by
+    // `check_no_symbol_pricing.sh` and by
+    // `analytics_test::the_current_price_backfill_asks_the_provider_for_the_resolved_symbol`.
+    // What this pins is that the undated read finds the asset's own row at all.
     let (pool, user) = db_with_user("undated_prices_by_provider_symbol").await;
     let port_id = common::seed_portfolio(&pool, user, "Undated resolved", "EUR").await;
     let asset = common::seed_asset_currency(&pool, port_id, "VWCE", "Vanguard", "EUR").await;
