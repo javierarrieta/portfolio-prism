@@ -476,6 +476,41 @@ pub async fn seed_asset(pool: &DbPool, portfolio_id: i64, symbol: &str, name: &s
     res.0
 }
 
+/// An asset carrying the identity columns 1a added, for tests that resolve rather than price.
+#[allow(dead_code)]
+pub async fn seed_asset_identity(
+    pool: &DbPool,
+    portfolio_id: i64,
+    symbol: &str,
+    name: &str,
+    isin: Option<&str>,
+    exchange: Option<&str>,
+) -> i64 {
+    let res = sqlx::query_as::<_, (i64,)>(
+        "INSERT INTO assets (portfolio_id, symbol, name, asset_type, currency, isin, exchange)
+         VALUES ($1, $2, $3, 'STOCK', 'USD', $4, $5) RETURNING id",
+    )
+    .bind(portfolio_id).bind(symbol).bind(name).bind(isin).bind(exchange)
+    .fetch_one(pool).await.unwrap();
+    res.0
+}
+
+/// One identity row. `source` is the column's own vocabulary (`isin+venue`, `isin-unique`,
+/// `human`) — the CHECK in 0007 refuses anything else, which is the point of passing it here.
+#[allow(dead_code)]
+pub async fn seed_identity(
+    pool: &DbPool, asset_id: i64, provider: &str, provider_symbol: &str, source: &str,
+) {
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (asset_id, provider) DO UPDATE
+           SET provider_symbol = EXCLUDED.provider_symbol, source = EXCLUDED.source",
+    )
+    .bind(asset_id).bind(provider).bind(provider_symbol).bind(source)
+    .execute(pool).await.unwrap();
+}
+
 /// `seed_asset` hardcodes `'USD'`, which is why no fixture in the suite could tell a
 /// correct dated-FX implementation from the broken one: the asset currency and the
 /// portfolio base currency were always the same string, so every conversion was a

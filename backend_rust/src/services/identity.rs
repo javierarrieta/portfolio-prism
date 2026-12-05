@@ -196,6 +196,10 @@ pub struct FakeResolver {
     /// What an ISIN with no scripted row answers. `UnknownSymbol` unless
     /// [`FakeResolver::always`] said otherwise — a catch-all, not a literal `"*"` ISIN.
     fallback: ResolveOutcome,
+    /// How many times `resolve_many` has been called. Tests use it to prove the table
+    /// answered a row before the provider was asked: a resolver that was never called
+    /// cannot have answered the row.
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(debug_assertions)]
@@ -210,6 +214,7 @@ impl FakeResolver {
         Self {
             scripted,
             fallback: ResolveOutcome::UnknownSymbol,
+            calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -218,7 +223,14 @@ impl FakeResolver {
         Self {
             scripted: Default::default(),
             fallback: outcome,
+            calls: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// How many times [`IdentityResolver::resolve_many`] has been asked, so a test can
+    /// assert that a row answered from the table never reached the provider.
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -226,6 +238,7 @@ impl FakeResolver {
 #[async_trait::async_trait]
 impl IdentityResolver for FakeResolver {
     async fn resolve_many(&self, batch: &[ResolveQuery<'_>]) -> Vec<ResolveOutcome> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         batch
             .iter()
             .map(|q| {
