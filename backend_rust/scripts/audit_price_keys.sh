@@ -173,7 +173,8 @@ fi
 # `substr` reads them, so every FX-shaped row parses. How many `fx_rates` rows those become
 # is a different question, and it is not the row count: `EURUSD=X` and `eurusd=x` on one
 # date are one key, so two rows become one. That is why the number below is a group count
-# rather than a claim about every row.
+# rather than a claim about every row — and why it is only printed when the pair-dates agree:
+# on a database 0008 refuses, none of those rows is written at all.
 fx=$(count "FX-shaped price rows" "
   select count(*) from historical_prices where upper(symbol) ~ '^[A-Z]{6}=X\$'")
 fx_pairs=$(count "distinct currency pairs" "
@@ -186,8 +187,24 @@ fx_rows=$(count "fx_rates rows expected" "
         from historical_prices
        where upper(symbol) ~ '^[A-Z]{6}=X\$'
        group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date) g")
-echo "ok   $fx FX-shaped row(s) over $fx_pairs distinct pair(s) become $fx_rows fx_rates row(s)"
-echo "     with the pair spelled in currency codes"
+# Counted here rather than in the section below, because what this section says depends on
+# it: on a database with a pair-date conflict the migration refuses before writing anything,
+# so a row count and an `ok` would both be false. The detail of which pair-dates disagree is
+# the next section's job.
+fx_conflicts=$(count "conflicted pair-date groups" "
+  select count(*) from (
+      select 1
+        from historical_prices
+       where upper(symbol) ~ '^[A-Z]{6}=X\$'
+       group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date
+      having count(distinct close_price) > 1) g")
+if [ "$fx_conflicts" = "0" ]; then
+  echo "ok   $fx FX-shaped row(s) over $fx_pairs distinct pair(s) become $fx_rows fx_rates row(s)"
+  echo "     with the pair spelled in currency codes"
+else
+  echo "NOTE — $fx FX-shaped row(s) over $fx_pairs distinct pair(s), and no fx_rates row will be"
+  echo "       written: the pair-date conflicts below make 0008 refuse."
+fi
 
 near_misses=$(count "FX-like rows that do not parse" "
   select count(*)
@@ -213,13 +230,6 @@ fi
 # NOTHING` would keep whichever the scan reached first. The existence guard cannot see it —
 # a counterpart always exists, it is the other spelling's row — which is why the migration
 # compares values and why this is its own section rather than a note on the one above.
-fx_conflicts=$(count "conflicted pair-date groups" "
-  select count(*) from (
-      select 1
-        from historical_prices
-       where upper(symbol) ~ '^[A-Z]{6}=X\$'
-       group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date
-      having count(distinct close_price) > 1) g")
 if [ "$fx_conflicts" != "0" ]; then
   echo "FOUND — $fx_conflicts pair-date(s) with more than one distinct close:"
   q "select format('%s/%s %s: %s distinct closes: %s',
