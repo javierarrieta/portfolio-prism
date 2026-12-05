@@ -73,7 +73,7 @@ cd "$(dirname "$0")/.." || exit 1
 # wrapped inside that helper is caught at the helper's own call site. `get_rate` is deliberately
 # absent: it takes a currency pair, FX is out of scope for this slice (spec §5.4) because a pair
 # of currency codes has no ISIN and so no resolved spelling to be handed.
-CALLS='get_price|get_historical_prices|get_historical_prices_from_db|resolve_close|sync_splits_for_asset'
+CALLS='get_price_by_symbol|get_historical_prices_by_symbol|get_historical_prices_from_db_by_symbol|resolve_close|sync_splits_for_asset'
 
 # Where the resolver lives. Its own module defines it; the rule is about its consumers.
 RESOLVER_OWNER='src/services/identity.rs'

@@ -265,7 +265,7 @@ async fn a_provider_503_is_an_outage_rather_than_missing_data() {
     let svc = CurrencyService::with_base_url(yahoo.base_url());
     let to = Utc::now().date_naive();
 
-    match svc.get_price("NOSUCHSYMBOL-503", None, &pool).await {
+    match svc.get_price_by_symbol("NOSUCHSYMBOL-503", None, &pool).await {
         Err(PricingError::ProviderUnavailable(detail)) => assert!(
             detail.contains("503"),
             "the outage must say what the provider answered; got {detail}"
@@ -274,7 +274,7 @@ async fn a_provider_503_is_an_outage_rather_than_missing_data() {
     }
 
     match svc
-        .get_historical_prices("NOSUCHSYMBOL-503", to - chrono::Duration::days(30), to, &pool)
+        .get_historical_prices_by_symbol("NOSUCHSYMBOL-503", to - chrono::Duration::days(30), to, &pool)
         .await
     {
         Err(PricingError::ProviderUnavailable(detail)) => assert!(

@@ -24,12 +24,12 @@ async fn a_provider_404_is_no_data_rather_than_an_outage() {
     let to = chrono::Utc::now().date_naive();
 
     assert_eq!(
-        svc.get_price("GTQ1", None, &pool).await.unwrap_err(),
+        svc.get_price_by_symbol("GTQ1", None, &pool).await.unwrap_err(),
         PricingError::NoData,
         "an unknown symbol is a data answer, not a retryable outage"
     );
     assert_eq!(
-        svc.get_historical_prices("GTQ1", to - chrono::Duration::days(30), to, &pool)
+        svc.get_historical_prices_by_symbol("GTQ1", to - chrono::Duration::days(30), to, &pool)
             .await
             .unwrap_err(),
         PricingError::NoData,

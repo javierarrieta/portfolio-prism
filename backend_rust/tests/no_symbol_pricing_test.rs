@@ -22,7 +22,7 @@ const SCRIPT: &str = concat!(
 
 /// A price call handed the label the way a copy-paste regression would do it.
 const LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
-    let _ = svc.get_price(&asset.symbol, asset.isin.as_deref(), pool).await;
+    let _ = svc.get_price_by_symbol(&asset.symbol, asset.isin.as_deref(), pool).await;
 }
 "#;
 
@@ -31,7 +31,7 @@ const LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc: &Curren
 /// the difference between a gate and a gate that a wrapped call walks past.
 const WRAPPED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
     let _ = svc
-        .get_price(
+        .get_price_by_symbol(
             &asset.symbol,
             asset.isin.as_deref(),
             pool,
@@ -47,7 +47,7 @@ const WRAPPED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc:
 /// spelling of the rule reads.
 const HOISTED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
     let s = &asset.symbol;
-    let _ = svc.get_price(s, None, pool).await;
+    let _ = svc.get_price_by_symbol(s, None, pool).await;
 }
 "#;
 
@@ -55,7 +55,7 @@ const HOISTED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc:
 /// required `=` immediately after the name walked past it.
 const TYPED_HOISTED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
     let s: &str = &asset.symbol;
-    let _ = svc.get_price(s, None, pool).await;
+    let _ = svc.get_price_by_symbol(s, None, pool).await;
 }
 "#;
 
@@ -63,14 +63,14 @@ const TYPED_HOISTED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset
 /// edit will, and a rule that requires the declaration to be on an *earlier* line passes it.
 const SAME_LINE_HOISTED_LABEL_CALL: &str =
     r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
-    let s = &asset.symbol; let _ = svc.get_price(s, None, pool).await;
+    let s = &asset.symbol; let _ = svc.get_price_by_symbol(s, None, pool).await;
 }
 "#;
 
 /// A tree with a price call and no resolution behind it: rule 1 holds vacuously, which is
 /// exactly what rule 3 exists to refuse.
 const UNRESOLVED_CALL: &str = r#"pub async fn price_asset(svc: &CurrencyService, pool: &PgPool) {
-    let _ = svc.get_price("AAPL", None, pool).await;
+    let _ = svc.get_price_by_symbol("AAPL", None, pool).await;
 }
 "#;
 
@@ -188,9 +188,9 @@ fn the_real_tree_passes_the_gate() {
     // the floor only catches a name that matched nothing at all. The numbers are read, not
     // pinned — they move with the price layer, which is why this asserts `> 0`.
     for name in [
-        "get_price",
-        "get_historical_prices",
-        "get_historical_prices_from_db",
+        "get_price_by_symbol",
+        "get_historical_prices_by_symbol",
+        "get_historical_prices_from_db_by_symbol",
         "resolve_close",
         "sync_splits_for_asset",
     ] {
@@ -339,7 +339,7 @@ fn a_gated_name_that_matches_nothing_fails() {
     // say so. A name that matches no call site is that name ungated, and the other names keep
     // the file and call-site counts up, so only this check can see it.
     let script = fs::read_to_string(SCRIPT).unwrap();
-    let misspelt = script.replacen("CALLS='get_price|", "CALLS='get_prrice|", 1);
+    let misspelt = script.replacen("CALLS='get_price_by_symbol|", "CALLS='get_prrice_by_symbol|", 1);
     assert!(
         misspelt != script,
         "the name list moved; this test edits it by its first entry"
@@ -352,7 +352,7 @@ fn a_gated_name_that_matches_nothing_fails() {
 
     assert_eq!(code, 1, "a misspelt call name must fail the gate:\n{text}");
     assert!(
-        text.contains("no call site was inspected for: get_prrice"),
+        text.contains("no call site was inspected for: get_prrice_by_symbol"),
         "the gate did not name the ungated name:\n{text}"
     );
     assert!(

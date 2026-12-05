@@ -147,7 +147,7 @@ impl StatsEngine {
                 .get(&asset.id)
                 .map(String::as_str)
                 .unwrap_or(&asset.symbol);
-            match currency_service.get_historical_prices(fetch_as, start_date, end_date, pool).await {
+            match currency_service.get_historical_prices_by_symbol(fetch_as, start_date, end_date, pool).await {
                 Ok(daily_prices) => {
                     for (date, price) in daily_prices {
                         price_map.insert((date, asset.symbol.clone()), price);
@@ -163,7 +163,7 @@ impl StatsEngine {
                     // collapsing to zero for every date. The fallback reads by the same
                     // symbol the fetch asked for, or it would reintroduce the miss.
                     if let Ok(stored) = currency_service
-                        .get_historical_prices_from_db(fetch_as, start_date, end_date, pool)
+                        .get_historical_prices_from_db_by_symbol(fetch_as, start_date, end_date, pool)
                         .await
                     {
                         for (date, price) in stored {
@@ -215,7 +215,7 @@ impl StatsEngine {
                     .map(String::as_str)
                     .unwrap_or(&asset.symbol);
                 let isin = symbol_isin.get(symbol.as_str()).and_then(|&i| i);
-                let current_price = match currency_service.get_price(fetch_as, isin, pool).await {
+                let current_price = match currency_service.get_price_by_symbol(fetch_as, isin, pool).await {
                     Ok(price) => price,
                     Err(e) => {
                         eprintln!("WARN: no price for {}: {}", symbol, e);

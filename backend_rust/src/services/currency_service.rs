@@ -41,6 +41,24 @@ pub(crate) fn fx_symbol(from: &str, to: &str) -> String {
     format!("{}{}=X", from.to_uppercase(), to.to_uppercase())
 }
 
+/// The currency pair a provider spelling names: `EURUSD=X` → `("EUR", "USD")`.
+///
+/// `get_rate` keeps its signature and builds its URL from [`fx_symbol`], so `rate_from_db`
+/// still receives that spelling — but `fx_rates` is keyed by currency codes, and §6 demotes
+/// the provider dialect to a URL builder. This is the one place the spelling is turned back
+/// into a pair. It lives here rather than in a SQL `substr` so the demotion stays visible:
+/// the database is never asked about a provider ticker.
+fn pair_from_symbol(symbol: &str) -> Option<(String, String)> {
+    let upper = symbol.to_uppercase();
+    let codes = upper.strip_suffix("=X").unwrap_or(&upper);
+    let from = codes.get(..3)?;
+    let to = codes.get(3..)?;
+    if to.len() != 3 {
+        return None;
+    }
+    Some((from.to_string(), to.to_string()))
+}
+
 /// The last close on or before `date`, within `lookback_days`. Returns the date
 /// actually used alongside the value: a caller that reports a figure "as of" a
 /// date must be able to say which date priced it, and silent substitution is the
@@ -95,6 +113,84 @@ fn merge_series(
     }
     merged.sort_by_key(|(date, _)| *date);
     merged
+}
+
+/// A close for one asset on one date, from the cache only.
+///
+/// A free function rather than a method: it needs no client, no base URL and no cache — only
+/// the database — and the two readers that use it (the asset's own close and the asset's
+/// window) should not have to hold a service to ask a table a question.
+async fn price_from_db(
+    asset_id: i64,
+    date: NaiveDate,
+    pool: &DbPool,
+) -> Result<Option<Decimal>, PricingError> {
+    let stored: Option<String> = sqlx::query_scalar!(
+        "SELECT close_price FROM asset_prices WHERE asset_id = $1 AND date = $2",
+        asset_id,
+        date
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| PricingError::ProviderUnavailable(e.to_string()))?;
+
+    Ok(stored.map(|price| crate::db_types::str_to_decimal(&price)))
+}
+
+/// Every stored close for one asset inside a window, ascending by date.
+///
+/// `pub(crate)` because the dated tax report resolves one close per asset before replaying,
+/// and that read belongs here rather than in a second copy of this query.
+pub(crate) async fn prices_from_db(
+    asset_id: i64,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    pool: &DbPool,
+) -> Result<Vec<(NaiveDate, Decimal)>> {
+    let rows = sqlx::query!(
+        "SELECT date, close_price FROM asset_prices
+          WHERE asset_id = $1 AND date >= $2 AND date <= $3 ORDER BY date",
+        asset_id,
+        start_date,
+        end_date
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.date, crate::db_types::str_to_decimal(&row.close_price)))
+        .collect())
+}
+
+/// Every stored rate for one pair inside a window, ascending by date.
+///
+/// The pair is currency codes. `fx_symbol`'s spelling is the provider's, and it stops at the
+/// URL — so this is the same read `get_historical_rates` and `rate_from_db` make, in one
+/// place instead of two.
+async fn rates_from_db(
+    currency_from: &str,
+    currency_to: &str,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    pool: &DbPool,
+) -> Result<Vec<(NaiveDate, Decimal)>> {
+    let rows = sqlx::query!(
+        "SELECT date, close_price FROM fx_rates
+          WHERE currency_from = $1 AND currency_to = $2 AND date >= $3 AND date <= $4
+          ORDER BY date",
+        currency_from,
+        currency_to,
+        start_date,
+        end_date
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.date, crate::db_types::str_to_decimal(&row.close_price)))
+        .collect())
 }
 
 fn f64_to_decimal(v: f64) -> Decimal {
@@ -481,15 +577,17 @@ impl CurrencyService {
     /// "A window that actually reaches `date`" is a real limit, not a figure of
     /// speech, and the two read paths enforce it differently. The cache records the
     /// window its fetch covered, so [`FxSeries::rate_at`](FxSeries::rate_at) rejects a
-    /// date outside those bounds exactly. `historical_prices` records no coverage, so
-    /// the database path uses a proxy: the newest stored row must be within
-    /// `PRICE_WINDOW_FRESH_DAYS` of `date`, or the window is treated as incomplete and
-    /// the provider is asked for the tail. A per-symbol coverage record is the
-    /// follow-up that would replace the proxy.
+    /// date outside those bounds exactly. `fx_rates` records no coverage, so the database
+    /// path uses a proxy: the newest stored row must be within `PRICE_WINDOW_FRESH_DAYS`
+    /// of `date`, or the window is treated as incomplete and the provider is asked for the
+    /// tail. A per-pair coverage record is the follow-up that would replace the proxy.
     ///
     /// Read order is database first, provider second — the same order
-    /// [`get_historical_prices`](Self::get_historical_prices) now uses, and for the same
-    /// reason: it is what makes a past-dated conversion testable without a network.
+    /// [`get_historical_prices_by_symbol`](Self::get_historical_prices_by_symbol) now uses,
+    /// and for the same reason: it is what makes a past-dated conversion testable without a
+    /// network. Both of this function's read paths stay symbol-keyed until the call sites
+    /// move: `rate_from_db` reads `fx_rates` by the pair it derives from `fx_symbol`'s
+    /// spelling, and the provider tail is fetched through the symbol-keyed reader.
     pub async fn get_rate(
         &self,
         from_curr: &str,
@@ -524,7 +622,7 @@ impl CurrencyService {
             return Ok(hit);
         }
 
-        // get_historical_prices already builds the range URL, parses the chart
+        // get_historical_prices_by_symbol already builds the range URL, parses the chart
         // response, persists the series through the upsert, and merges what it
         // fetched over stored rows it found too stale to answer with. Reaching this
         // line means `rate_from_db` found nothing it was allowed to answer with — no
@@ -532,7 +630,7 @@ impl CurrencyService {
         // `PRICE_WINDOW_FRESH_DAYS` — so any stored row in the window is merged under
         // whatever the provider returns. Reusing it is why this change is small.
         let series = self
-            .get_historical_prices(&symbol, window_start, date_naive, pool)
+            .get_historical_prices_by_symbol(&symbol, window_start, date_naive, pool)
             .await?;
 
         // An empty result is not a window. Caching one would spend a slot on a pair
@@ -561,6 +659,11 @@ impl CurrencyService {
     /// `select_rate` and `stored_window_is_fresh` apply. `None` means "the database
     /// cannot answer", which is not the same as "no rate exists" — only the provider
     /// can say that.
+    ///
+    /// Reads `fx_rates` by currency codes. The signature still takes the provider's pair
+    /// spelling because [`get_rate`](Self::get_rate) builds it and keeps its contract;
+    /// [`pair_from_symbol`] is where that spelling becomes a pair, and a symbol that is not
+    /// one produces `None` rather than a guess.
     async fn rate_from_db(
         &self,
         symbol: &str,
@@ -568,25 +671,15 @@ impl CurrencyService {
         date: NaiveDate,
         pool: &DbPool,
     ) -> Result<Option<RateAt>> {
-        let rows = sqlx::query!(
-            "SELECT date, close_price FROM historical_prices
-                 WHERE symbol = $1 AND date >= $2 AND date <= $3 ORDER BY date",
-            symbol,
-            window_start,
-            date
-        )
-        .fetch_all(pool)
-        .await?;
+        let Some((currency_from, currency_to)) = pair_from_symbol(symbol) else {
+            return Ok(None);
+        };
+        let series = rates_from_db(&currency_from, &currency_to, window_start, date, pool).await?;
 
-        let series: Vec<(NaiveDate, Decimal)> = rows
-            .into_iter()
-            .map(|r| (r.date, crate::db_types::str_to_decimal(&r.close_price)))
-            .collect();
-
-        // The same coverage rule `get_historical_prices` applies to its stored
+        // The same coverage rule `get_historical_prices_by_symbol` applies to its stored
         // window, and for the same reason: rows that stop short of `date` are an
         // incomplete window, not an answer. Without this gate the two DB-first read
-        // paths disagree about the same database — `get_historical_prices` asks the
+        // paths disagree about the same database — the symbol-keyed reader asks the
         // provider for the tail while this one serves a close from inside the
         // lookback — and `replay` walks transactions ascending, so the first FX call
         // pins the earliest transaction's rate over every later date within the
@@ -609,7 +702,10 @@ impl CurrencyService {
     ///
     /// `Err(ProviderUnavailable)` means we could not ask. `Err(NoData)` means we asked
     /// and there is no close for this symbol.
-    pub async fn get_price(
+    ///
+    /// Keyed by the symbol string, which is why [`get_price`](Self::get_price) exists beside
+    /// it: two assets can share a label and `historical_prices` cannot tell them apart.
+    pub async fn get_price_by_symbol(
         &self,
         symbol: &str,
         isin: Option<&str>,
@@ -637,7 +733,7 @@ impl CurrencyService {
         let mut outage = None;
         match self.fetch_yahoo_price(symbol).await {
             Ok(price) => {
-                self.cache_price(symbol, today, price, pool).await;
+                self.cache_price_by_symbol(symbol, today, price, pool).await;
                 return Ok(price);
             }
             Err(e @ PricingError::ProviderUnavailable(_)) => outage = Some(e),
@@ -649,7 +745,7 @@ impl CurrencyService {
                 if let Some(eodhd_key) = &self.eodhd_api_key {
                     let price = self.fetch_eodhd_price(isin, eodhd_key).await;
                     if price > Decimal::ZERO {
-                        self.cache_price(symbol, today, price, pool).await;
+                        self.cache_price_by_symbol(symbol, today, price, pool).await;
                         return Ok(price);
                     }
                 }
@@ -660,8 +756,8 @@ impl CurrencyService {
     }
 
     /// Yahoo's latest close for `symbol`. A request failure and an unknown symbol are
-    /// reported apart from each other, because `get_price` decides what to tell the
-    /// user from that difference.
+    /// reported apart from each other, because `get_price_by_symbol` decides what to tell
+    /// the user from that difference.
     async fn fetch_yahoo_price(&self, symbol: &str) -> Result<Decimal, PricingError> {
         let url = format!("{}/v8/finance/chart/{}", self.base_url, symbol);
         let response = match self.fetch_with_retry(&url).await {
@@ -720,7 +816,7 @@ impl CurrencyService {
         };
 
         // A close of zero is not a price, it is a hole in the series: the same answer
-        // the old `price > Decimal::ZERO` test in `get_price` gave, now named.
+        // the old `price > Decimal::ZERO` test in `get_price_by_symbol` gave, now named.
         close_prices
             .iter()
             .rev()
@@ -762,7 +858,15 @@ impl CurrencyService {
             .unwrap_or(Decimal::ZERO)
     }
 
-    async fn cache_price(&self, symbol: &str, date: NaiveDate, price: Decimal, pool: &DbPool) {
+    /// Write one close for one symbol. Keyed by the symbol string, which is why
+    /// [`cache_price`](Self::cache_price) exists beside it.
+    async fn cache_price_by_symbol(
+        &self,
+        symbol: &str,
+        date: NaiveDate,
+        price: Decimal,
+        pool: &DbPool,
+    ) {
         let _ = sqlx::query!(
             "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)
                  ON CONFLICT(symbol, date) DO UPDATE SET close_price = excluded.close_price",
@@ -800,7 +904,11 @@ impl CurrencyService {
     ///
     /// Either way the returned series is in ascending date order, which `get_rate`
     /// depends on when it records the window a fetch covered.
-    pub async fn get_historical_prices(
+    ///
+    /// Keyed by `symbol` and reading `historical_prices`, because the call sites have not
+    /// moved yet: [`get_historical_prices`](Self::get_historical_prices) is the asset-keyed
+    /// reader that replaces it.
+    pub async fn get_historical_prices_by_symbol(
         &self,
         symbol: &str,
         start_date: NaiveDate,
@@ -808,7 +916,7 @@ impl CurrencyService {
         pool: &DbPool,
     ) -> Result<Vec<(NaiveDate, Decimal)>, PricingError> {
         let mut db_prices = self
-            .get_historical_prices_from_db(symbol, start_date, end_date, pool)
+            .get_historical_prices_from_db_by_symbol(symbol, start_date, end_date, pool)
             .await
             .map_err(|e| PricingError::ProviderUnavailable(e.to_string()))?;
 
@@ -931,7 +1039,9 @@ impl CurrencyService {
     /// freshness rule and no provider. `pub(crate)` so
     /// [`calculate_portfolio_performance`](crate::engines::stats_engine::StatsEngine::calculate_portfolio_performance)
     /// can serve them when the provider is down.
-    pub(crate) async fn get_historical_prices_from_db(
+    ///
+    /// Symbol-keyed like the rest of this set; [`prices_from_db`] is the asset-keyed read.
+    pub(crate) async fn get_historical_prices_from_db_by_symbol(
         &self,
         symbol: &str,
         start_date: NaiveDate,
@@ -949,6 +1059,290 @@ impl CurrencyService {
         .await?;
 
         Ok(prices.into_iter().map(|p| (p.date, crate::db_types::str_to_decimal(&p.close_price))).collect())
+    }
+
+    /// The close for one asset as of today, or why there is none.
+    ///
+    /// The same read order and the same two failures as
+    /// [`get_price_by_symbol`](Self::get_price_by_symbol) — the database answers when it holds
+    /// today's row, the provider is asked only on a miss — with the cache keyed by
+    /// `asset_id`. `symbol` is what the *provider* is asked for and nothing else: slice 1b's
+    /// separation, unchanged. `isin` is the EODHD fallback's key, and it is still the
+    /// instrument's, not the asset's.
+    pub async fn get_price(
+        &self,
+        asset_id: i64,
+        symbol: &str,
+        isin: Option<&str>,
+        pool: &DbPool,
+    ) -> Result<Decimal, PricingError> {
+        let today = chrono::Utc::now().date_naive();
+
+        if let Some(price) = price_from_db(asset_id, today, pool).await? {
+            return Ok(price);
+        }
+
+        // A provider outage is remembered rather than swallowed: the EODHD fallback below
+        // still gets its turn, but if neither source answers the caller is told we could not
+        // ask rather than that no such price exists.
+        let mut outage = None;
+        match self.fetch_yahoo_price(symbol).await {
+            Ok(price) => {
+                self.cache_price(asset_id, symbol, today, price, pool).await;
+                return Ok(price);
+            }
+            Err(e @ PricingError::ProviderUnavailable(_)) => outage = Some(e),
+            Err(PricingError::NoData) => {}
+        }
+
+        // Written as one let-chain rather than the old body's three nested `if`s so this
+        // copy does not add clippy's collapsible-if warning on top of the one the old body
+        // already carries; the conditions and the order are the same.
+        if let Some(isin) = isin.filter(|isin| !isin.is_empty())
+            && let Some(eodhd_key) = &self.eodhd_api_key
+        {
+            let price = self.fetch_eodhd_price(isin, eodhd_key).await;
+            if price > Decimal::ZERO {
+                self.cache_price(asset_id, symbol, today, price, pool).await;
+                return Ok(price);
+            }
+        }
+
+        Err(outage.unwrap_or(PricingError::NoData))
+    }
+
+    /// Daily closes for one asset in `[start_date, end_date]`.
+    ///
+    /// The same read order, freshness rule and two failures as
+    /// [`get_historical_prices_by_symbol`](Self::get_historical_prices_by_symbol); the stored
+    /// half is `asset_prices` keyed by `asset_id`, and `symbol` is only what the provider is
+    /// asked for. The key is the asset precisely because a symbol is not one: two spellings
+    /// of one instrument, or one label held by two portfolios, cannot share a row here.
+    ///
+    /// Either way the returned series is in ascending date order.
+    pub async fn get_historical_prices(
+        &self,
+        asset_id: i64,
+        symbol: &str,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        pool: &DbPool,
+    ) -> Result<Vec<(NaiveDate, Decimal)>, PricingError> {
+        let mut db_prices = prices_from_db(asset_id, start_date, end_date, pool)
+            .await
+            .map_err(|e| PricingError::ProviderUnavailable(e.to_string()))?;
+
+        // The freshness rule. It lives in `stored_window_is_fresh` so the predicate under
+        // test is the predicate that runs; no stored row at all falls through too.
+        let newest = db_prices.iter().map(|(date, _)| *date).max();
+        if stored_window_is_fresh(newest, end_date) {
+            db_prices.sort_by_key(|(date, _)| *date);
+            return Ok(db_prices);
+        }
+
+        let daily_prices = self.fetch_chart_series(symbol, start_date, end_date).await?;
+
+        // One transaction for the whole tail, so a half-written window is not observable.
+        // The conflict clause is the key: the asset and the date, never `symbol`.
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| PricingError::ProviderUnavailable(e.to_string()))?;
+        for (date, price) in &daily_prices {
+            let _ = sqlx::query!(
+                "INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3)
+                     ON CONFLICT(asset_id, date) DO UPDATE SET close_price = excluded.close_price",
+                asset_id,
+                *date,
+                crate::db_types::decimal_to_str(price)
+            )
+            .execute(&mut *tx)
+            .await;
+        }
+        let _ = tx.commit().await;
+
+        Ok(merge_series(daily_prices, db_prices))
+    }
+
+    /// Daily closes for one currency pair in `[start_date, end_date]`, keyed as `fx_rates`
+    /// holds them: currency codes, never the provider's ticker.
+    ///
+    /// A separate function rather than a mode of the asset-keyed reader, because a pair has
+    /// no asset: an `asset_id` in a rate position should be a compile error, not a runtime
+    /// bug. The provider is asked for `fx_symbol(from, to)` and that spelling stops at the
+    /// URL — it is not a key here, and it does not reach the table.
+    ///
+    /// Same read order, freshness rule and failures as the asset-keyed reader.
+    pub async fn get_historical_rates(
+        &self,
+        from: &str,
+        to: &str,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        pool: &DbPool,
+    ) -> Result<Vec<(NaiveDate, Decimal)>, PricingError> {
+        // The pair is stored in the codes' canonical upper case — `fx_symbol` upper-cases
+        // what it is given and the backfill upper-cases its own — so a lower-case caller
+        // reads the row the writer wrote instead of missing it.
+        let (currency_from, currency_to) = (from.to_uppercase(), to.to_uppercase());
+
+        let mut db_rates = rates_from_db(
+            &currency_from,
+            &currency_to,
+            start_date,
+            end_date,
+            pool,
+        )
+        .await
+        .map_err(|e| PricingError::ProviderUnavailable(e.to_string()))?;
+
+        let newest = db_rates.iter().map(|(date, _)| *date).max();
+        if stored_window_is_fresh(newest, end_date) {
+            db_rates.sort_by_key(|(date, _)| *date);
+            return Ok(db_rates);
+        }
+
+        let symbol = fx_symbol(&currency_from, &currency_to);
+        let daily_rates = self.fetch_chart_series(&symbol, start_date, end_date).await?;
+
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| PricingError::ProviderUnavailable(e.to_string()))?;
+        for (date, price) in &daily_rates {
+            let _ = sqlx::query!(
+                "INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT(currency_from, currency_to, date) DO UPDATE
+                     SET close_price = excluded.close_price",
+                currency_from,
+                currency_to,
+                *date,
+                crate::db_types::decimal_to_str(price)
+            )
+            .execute(&mut *tx)
+            .await;
+        }
+        let _ = tx.commit().await;
+
+        Ok(merge_series(daily_rates, db_rates))
+    }
+
+    /// The provider's daily closes for `symbol` in `[start_date, end_date]`, filtered to
+    /// positive prices.
+    ///
+    /// The provider half of the old symbol-keyed reader, lifted so the asset-keyed and
+    /// pair-keyed readers share one parse instead of carrying two copies of it. Not shared
+    /// with [`get_historical_prices_by_symbol`](Self::get_historical_prices_by_symbol): that
+    /// function keeps its own copy unchanged until the call sites move and it is deleted.
+    ///
+    /// `Err(ProviderUnavailable)` means we could not ask. `Err(NoData)` means we asked and
+    /// the provider held no close in the window.
+    async fn fetch_chart_series(
+        &self,
+        symbol: &str,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> Result<Vec<(NaiveDate, Decimal)>, PricingError> {
+        let start_ts = start_date
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let end_ts = end_date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+
+        let url = format!(
+            "{}/v8/finance/chart/{}?period1={}&period2={}&interval=1d&includePrePost=false",
+            self.base_url, symbol, start_ts, end_ts
+        );
+
+        let response = match self.fetch_with_retry(&url).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                eprintln!("WARN: Failed to fetch historical prices for {}: {}", symbol, e);
+                return Err(PricingError::ProviderUnavailable(e.to_string()));
+            }
+        };
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            eprintln!(
+                "WARN: Yahoo Finance returned status {} for symbol {}. Body: {}",
+                status,
+                symbol,
+                body_preview(&body)
+            );
+            return Err(classify_chart_failure(status, &body));
+        }
+
+        let yahoo_resp: YahooChartResponse = match response.json().await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("WARN: Failed to parse historical Yahoo response for {}: {}", symbol, e);
+                return Err(PricingError::ProviderUnavailable(e.to_string()));
+            }
+        };
+
+        let result = yahoo_resp.chart.result.into_iter().next();
+        let (timestamps, close_prices) = match result {
+            Some(r) => {
+                let ts = r.timestamp;
+                let cp = r
+                    .indicators
+                    .quote
+                    .first()
+                    .map(|q| q.close.clone())
+                    .unwrap_or_default();
+                (ts, cp)
+            }
+            None => {
+                eprintln!("WARN: No chart result for symbol: {}", symbol);
+                return Err(PricingError::NoData);
+            }
+        };
+
+        let mut daily_prices = Vec::new();
+        for (i, ts) in timestamps.iter().enumerate() {
+            let Some(Some(close)) = close_prices.get(i) else {
+                continue;
+            };
+            let price = f64_to_decimal(*close);
+            if price > Decimal::ZERO {
+                let date = DateTime::from_timestamp(*ts, 0)
+                    .map(|dt| dt.date_naive())
+                    .unwrap_or_default();
+                daily_prices.push((date, price));
+            }
+        }
+
+        if daily_prices.is_empty() {
+            return Err(PricingError::NoData);
+        }
+        Ok(daily_prices)
+    }
+
+    /// Write one close for one asset. `symbol` is the spelling the row was fetched under and
+    /// is deliberately not part of the key: the key is the asset, which is why two spellings
+    /// of one instrument can no longer accumulate two histories.
+    async fn cache_price(
+        &self,
+        asset_id: i64,
+        symbol: &str,
+        date: NaiveDate,
+        price: Decimal,
+        pool: &DbPool,
+    ) {
+        let _ = symbol;
+        let _ = sqlx::query!(
+            "INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3)
+                 ON CONFLICT(asset_id, date) DO UPDATE SET close_price = excluded.close_price",
+            asset_id,
+            date,
+            crate::db_types::decimal_to_str(&price)
+        )
+        .execute(pool)
+        .await;
     }
 
     /// Fetch Yahoo Finance split history for an asset and insert any splits not
@@ -1292,6 +1686,174 @@ mod tests {
         }
     }
 
+    /// A portfolio plus an asset in it. The asset is not decoration: `asset_prices.asset_id`
+    /// is a foreign key, so a close has to name a row that exists — the rule
+    /// `historical_prices` never had, where a row could be keyed by a symbol no asset held.
+    async fn seed_asset(pool: &DbPool, portfolio: &str, symbol: &str) -> i64 {
+        let portfolio_id: i64 = sqlx::query_scalar!(
+            "INSERT INTO portfolios (name, currency, base_currency) \
+             VALUES ($1, 'USD', 'USD') RETURNING id",
+            portfolio
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query_scalar!(
+            "INSERT INTO assets (portfolio_id, symbol, name, asset_type, currency) \
+             VALUES ($1, $2, $3, 'STOCK', 'USD') RETURNING id",
+            portfolio_id,
+            symbol,
+            symbol
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Two assets carrying one label in two portfolios. `uq_assets_portfolio_symbol` allows
+    /// this, and a cache keyed by the symbol cannot tell the two rows apart — which is the
+    /// isolation `asset_prices` gained by keying on the asset.
+    async fn seed_two_assets_same_symbol(pool: &DbPool) -> (i64, i64) {
+        let first = seed_asset(pool, "first portfolio", "AAA").await;
+        let second = seed_asset(pool, "second portfolio", "AAA").await;
+        (first, second)
+    }
+
+    /// One asset holding a label and the provider's resolved spelling for the same
+    /// instrument: the two names 1b let accumulate two histories.
+    async fn seed_asset_with_identity(pool: &DbPool, symbol: &str, provider_symbol: &str) -> i64 {
+        let asset_id = seed_asset(pool, "identity portfolio", symbol).await;
+        sqlx::query!(
+            "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source) \
+             VALUES ($1, 'yahoo', $2, 'isin+venue')",
+            asset_id,
+            provider_symbol
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        asset_id
+    }
+
+    /// How many closes the asset's history holds, whatever spelling wrote them.
+    async fn cached_row_count(pool: &DbPool, asset_id: i64) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count!" FROM asset_prices WHERE asset_id = $1"#,
+            asset_id
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// A pair rate as `fx_rates` holds it: currency codes, never the provider's ticker.
+    async fn seed_rate(pool: &DbPool, from: &str, to: &str, date: NaiveDate, rate: Decimal) {
+        sqlx::query!(
+            "INSERT INTO fx_rates (currency_from, currency_to, date, close_price) \
+             VALUES ($1, $2, $3, $4)",
+            from,
+            to,
+            date,
+            rate.to_string()
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// A close written for one asset is found for that asset and for no other. Two assets
+    /// sharing a label is the case `historical_prices` could not express: both wrote
+    /// `AAA`/2024-03-01 and the row belonged to whichever portfolio asked first.
+    #[tokio::test]
+    async fn a_cached_close_is_found_by_asset_not_by_symbol() {
+        let pool = priced_pool().await;
+        let (asset_a, asset_b) = seed_two_assets_same_symbol(&pool).await;
+        let svc = crate::offline_pricing_service();
+
+        svc.cache_price(asset_a, "AAA", day("2024-03-01"), dec("100"), &pool)
+            .await;
+
+        assert_eq!(
+            price_from_db(asset_a, day("2024-03-01"), &pool).await.unwrap(),
+            Some(dec("100"))
+        );
+        assert_eq!(
+            price_from_db(asset_b, day("2024-03-01"), &pool).await.unwrap(),
+            None,
+            "one asset's cache row is not another's"
+        );
+    }
+
+    /// The defect this split exists to end: 1b wrote some closes under the label and some
+    /// under the resolved provider symbol, and `(symbol, date)` kept both — so one instrument
+    /// carried two histories and which one priced a report depended on which spelling asked.
+    /// Keyed by asset, the second write for a date replaces the first.
+    #[tokio::test]
+    async fn one_instrument_stops_accumulating_two_histories() {
+        let pool = priced_pool().await;
+        let asset = seed_asset_with_identity(&pool, "AAA", "AAA.DE").await;
+        let svc = crate::offline_pricing_service();
+
+        svc.cache_price(asset, "AAA", day("2024-03-01"), dec("100"), &pool)
+            .await;
+        svc.cache_price(asset, "AAA.DE", day("2024-03-01"), dec("101"), &pool)
+            .await;
+
+        assert_eq!(
+            cached_row_count(&pool, asset).await,
+            1,
+            "one row per asset-date, whatever the spelling"
+        );
+        assert_eq!(
+            price_from_db(asset, day("2024-03-01"), &pool).await.unwrap(),
+            Some(dec("101")),
+            "the later write wins"
+        );
+    }
+
+    /// `EURUSD=X` is what the provider is asked for; `fx_rates` is keyed by the pair. Both
+    /// readers have to spell it the same way the writer does, or the row one of them stored
+    /// is a row the other never finds.
+    #[tokio::test]
+    async fn a_pair_rate_is_keyed_by_currency_codes() {
+        let pool = empty_pool().await;
+        seed_rate(&pool, "EUR", "USD", day("2024-03-01"), dec("1.08")).await;
+        let svc = crate::offline_pricing_service();
+
+        // The pair reader: a seeded window that reaches its end date answers without asking
+        // the provider, so this is hermetic.
+        let series = svc
+            .get_historical_rates("EUR", "USD", day("2024-02-20"), day("2024-03-01"), &pool)
+            .await
+            .unwrap();
+        assert_eq!(series, vec![(day("2024-03-01"), dec("1.08"))]);
+
+        // And the reader `get_rate` still calls, which is handed the provider's spelling and
+        // has to read the same row.
+        assert_eq!(
+            svc.rate_from_db("EURUSD=X", day("2024-02-20"), day("2024-03-01"), &pool)
+                .await
+                .unwrap(),
+            Some(RateAt { rate: dec("1.08"), date_used: day("2024-03-01") })
+        );
+        assert_eq!(
+            pair_from_symbol(&fx_symbol("EUR", "USD")),
+            Some(("EUR".to_string(), "USD".to_string())),
+            "the provider's spelling becomes a pair at the read, and nowhere else"
+        );
+
+        let spellings: Vec<String> =
+            sqlx::query_scalar!(r#"SELECT currency_from || currency_to AS "pair!" FROM fx_rates"#)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            spellings,
+            vec!["EURUSD".to_string()],
+            "the pair, not the provider's ticker"
+        );
+    }
+
     #[test]
     fn fx_series_answers_only_dates_its_window_covered() {
         // The shape a request for Saturday 2024-03-09 leaves behind: the window ends
@@ -1337,7 +1899,7 @@ mod tests {
         let fresh_newest_str = fresh_newest.format("%Y-%m-%d").to_string();
         seed_prices(&pool, "FRESHWINDOW", &[(&fresh_newest_str, "1.0500")]).await;
         let fresh = svc
-            .get_historical_prices("FRESHWINDOW", window_start, end, &pool)
+            .get_historical_prices_by_symbol("FRESHWINDOW", window_start, end, &pool)
             .await
             .expect("a window whose newest row is PRICE_WINDOW_FRESH_DAYS old answers from the database");
         assert_eq!(fresh, vec![(fresh_newest, dec("1.0500"))]);
@@ -1372,9 +1934,12 @@ mod tests {
     }
 
     /// C1: `rate_from_db` is the other DB-first read path `get_rate` takes, and it
-    /// must apply the same coverage rule `get_historical_prices` applies. The stale
+    /// must apply the same coverage rule `get_historical_prices_by_symbol` applies. The stale
     /// row here sits 10 days before the requested date — inside `FX_LOOKBACK_DAYS`,
     /// so `select_rate` alone serves it and the provider is never asked.
+    ///
+    /// Seeded through `fx_rates`, because that is the table `rate_from_db` reads: the pair is
+    /// currency codes there, and `EURUSD=X` is only the provider's spelling of it.
     #[tokio::test]
     async fn rate_from_db_refuses_a_stored_window_that_stops_short_of_the_date() {
         let svc = crate::offline_pricing_service();
@@ -1384,8 +1949,7 @@ mod tests {
         // Incomplete coverage: the newest stored close is 10 days short of the date.
         let stale_pool = empty_pool().await;
         let stale = requested - chrono::Duration::days(10);
-        let stale_str = stale.format("%Y-%m-%d").to_string();
-        seed_prices(&stale_pool, "EURUSD=X", &[(&stale_str, "0.9125")]).await;
+        seed_rate(&stale_pool, "EUR", "USD", stale, dec("0.9125")).await;
         let incomplete = svc
             .rate_from_db("EURUSD=X", window_start, requested, &stale_pool)
             .await
@@ -1400,8 +1964,7 @@ mod tests {
         // within `PRICE_WINDOW_FRESH_DAYS` still answers, with its own date.
         let fresh_pool = empty_pool().await;
         let fresh = requested - chrono::Duration::days(PRICE_WINDOW_FRESH_DAYS);
-        let fresh_str = fresh.format("%Y-%m-%d").to_string();
-        seed_prices(&fresh_pool, "EURUSD=X", &[(&fresh_str, "1.0500")]).await;
+        seed_rate(&fresh_pool, "EUR", "USD", fresh, dec("1.0500")).await;
         let complete = svc
             .rate_from_db("EURUSD=X", window_start, requested, &fresh_pool)
             .await
@@ -1428,7 +1991,7 @@ mod tests {
         .await;
 
         let svc = crate::offline_pricing_service();
-        let price = svc.get_price("TEST", None, &pool).await.unwrap();
+        let price = svc.get_price_by_symbol("TEST", None, &pool).await.unwrap();
         assert_eq!(price, Decimal::from_str("42.0").unwrap());
     }
 
@@ -1451,7 +2014,7 @@ mod tests {
         // for `TEST`; what this pins is that the 2020 close is not the answer. It
         // used to be the live provider that had no price for `TEST`, which made a
         // network call the load-bearing part of a cache test.
-        let price = svc.get_price("TEST", None, &pool).await;
+        let price = svc.get_price_by_symbol("TEST", None, &pool).await;
         assert_ne!(price.ok(), Some(Decimal::from_str("99.0").unwrap()));
     }
 
@@ -1766,7 +2329,7 @@ mod tests {
             "no stored row at all is the most incomplete window there is"
         );
         // A newest row *after* `end_date` is not reachable at the only call site:
-        // `get_historical_prices_from_db` reads `date >= start_date AND date <=
+        // `get_historical_prices_from_db_by_symbol` reads `date >= start_date AND date <=
         // end_date`, so the newest row it can hand back never passes `end_date`. Said
         // rather than tested, because inventing the case would test a shape that
         // cannot occur.

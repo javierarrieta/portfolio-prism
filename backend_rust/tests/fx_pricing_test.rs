@@ -279,7 +279,7 @@ async fn get_price_answers_from_the_database_without_the_provider() {
     let today = chrono::Utc::now().date_naive();
     seed_pair(&pool, "SEEDED", &[(today.format("%Y-%m-%d").to_string().as_str(), "42.0")]).await;
     let svc = offline_pricing_service();
-    assert_eq!(svc.get_price("SEEDED", None, &pool).await.unwrap(), dec("42.0"));
+    assert_eq!(svc.get_price_by_symbol("SEEDED", None, &pool).await.unwrap(), dec("42.0"));
 }
 
 #[test]

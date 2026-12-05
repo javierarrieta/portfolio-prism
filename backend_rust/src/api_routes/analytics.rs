@@ -197,7 +197,7 @@ pub(crate) async fn undated_summary(
         // response. This endpoint is undated, so the type change must not move a number
         // here; a dated report is where an `Err` becomes an error instead.
         let current_price = match currency_service
-            .get_price(price_symbol, asset.isin.as_deref(), pool)
+            .get_price_by_symbol(price_symbol, asset.isin.as_deref(), pool)
             .await
         {
             Ok(price) => price,
@@ -910,7 +910,7 @@ async fn resolve_close(
     let window_start = to - chrono::Duration::days(FX_LOOKBACK_DAYS);
 
     let stored = currency_service
-        .get_historical_prices_from_db(symbol, window_start, to, pool)
+        .get_historical_prices_from_db_by_symbol(symbol, window_start, to, pool)
         .await
         .map_err(|e| CloseFailure::Database(e.to_string()))?;
     let newest = stored.iter().map(|(date, _)| *date).max();
@@ -920,7 +920,7 @@ async fn resolve_close(
         return Ok((close, date_used, PriceSource::Database));
     }
 
-    match currency_service.get_historical_prices(symbol, window_start, to, pool).await {
+    match currency_service.get_historical_prices_by_symbol(symbol, window_start, to, pool).await {
         Ok(series) => match select_rate(&series, to, FX_LOOKBACK_DAYS) {
             Some((date_used, close)) => Ok((close, date_used, PriceSource::Provider)),
             None => Err(CloseFailure::NoData),
@@ -1029,7 +1029,7 @@ pub async fn build_tax_report(
                 .min()
                 .expect("the asset has at least one transaction");
             let warm_start = earliest - chrono::Duration::days(FX_LOOKBACK_DAYS);
-            match currency_service.get_historical_prices(&pair, warm_start, window.to, pool).await {
+            match currency_service.get_historical_prices_by_symbol(&pair, warm_start, window.to, pool).await {
                 Ok(_) => {}
                 Err(PricingError::NoData) => {
                     missing.add_rate(&asset.currency, &portfolio.base_currency);
