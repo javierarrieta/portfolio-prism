@@ -71,6 +71,10 @@ pub enum BatchError {
     TooManyItems { given: usize, max: usize },
     /// The venue is not a MIC. Named by `client_ref` so a CSV can point at the cell.
     InvalidExchange { client_ref: String },
+    /// The identity table could not be read. A failed read is not "nothing known": the
+    /// table is the required first consult, and degrading to an empty map would silently
+    /// drop a `source='human'` row's precedence while reporting `provider_status: ok`.
+    Database,
 }
 
 /// How many provider requests this batch will cost, so the caller can charge its budget
@@ -101,7 +105,7 @@ pub async fn resolve_batch(
     // D6: the table first. Keyed by (isin, exchange) because at preview time the asset may
     // not exist, and ordered by resolved_at DESC so a human's row wins over a derived one
     // when both exist for the same pair.
-    let known = known_identities(pool).await;
+    let known = known_identities(pool).await?;
 
     let mut results: Vec<Option<ItemResult>> = vec![None; items.len()];
     // Distinct (isin, mic) pairs still to ask about, each remembering where it appears, so
@@ -202,7 +206,7 @@ fn item_outcome(outcome: ResolveOutcome, provider: &'static str, had_venue: bool
 /// paid for. Nothing caller-specific crosses the boundary — no symbol, no name, no portfolio.
 async fn known_identities(
     pool: &PgPool,
-) -> HashMap<(String, Option<String>), (String, &'static str, Option<String>, Option<String>, Option<String>)> {
+) -> Result<HashMap<(String, Option<String>), (String, &'static str, Option<String>, Option<String>, Option<String>)>, BatchError> {
     let rows: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
         "SELECT upper(a.isin), a.exchange, i.provider_symbol, i.source
            FROM asset_pricing_identity i
@@ -212,7 +216,7 @@ async fn known_identities(
     )
     .fetch_all(pool)
     .await
-    .unwrap_or_default();
+    .map_err(|_| BatchError::Database)?;
 
     let mut out = HashMap::new();
     for (isin, exchange, provider_symbol, source) in rows {
@@ -223,5 +227,5 @@ async fn known_identities(
         };
         out.entry((isin, exchange)).or_insert((provider_symbol, rule, None, None, None));
     }
-    out
+    Ok(out)
 }

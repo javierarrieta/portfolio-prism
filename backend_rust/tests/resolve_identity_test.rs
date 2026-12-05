@@ -108,3 +108,20 @@ async fn a_junk_venue_is_named_rather_than_stored() {
         other => panic!("expected InvalidExchange, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_database_failure_is_not_an_empty_table() {
+    // The table is the required first consult. A read that fails must surface as an error,
+    // not degrade to "nothing known": an empty map would discard a `source='human'` row's
+    // precedence and report `provider_status: ok` while the read never happened.
+    let (pool, _uid) = db_with_user("resolve-db-failure").await;
+    sqlx::query("DROP TABLE asset_pricing_identity")
+        .execute(&pool)
+        .await
+        .expect("the test owns this database, so it can break the table");
+    let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
+    match resolve_batch(&pool, &resolver, &[item("row-1", "US0378331005", "XNAS")]).await {
+        Err(BatchError::Database) => {}
+        other => panic!("expected BatchError::Database, got {other:?}"),
+    }
+}
