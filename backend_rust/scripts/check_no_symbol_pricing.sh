@@ -77,10 +77,9 @@ cd "$(dirname "$0")/.." || exit 1
 # and still must not be the label — which is why the rule reads the argument list rather than
 # the signature.
 #
-# The `_by_symbol` names are the pre-split API. They are listed because they still have call
-# sites in `src/` — the symbol-keyed functions calling each other, and their own tests — so
-# leaving them out now would be a silent exemption. The commit that deletes them removes them
-# here in the same edit.
+# The `_by_symbol` names were the pre-split API. They are deleted from `src/`, so they are
+# deleted from this list too: the per-name floor below fails on a name with no call site, and a
+# rule about an API that no longer exists is a rule that cannot apply.
 #
 # Three names are deliberately absent, for two different reasons:
 #   * `get_rate` and `get_historical_rates` take currency codes. A pair of codes has no ISIN and
@@ -88,7 +87,7 @@ cd "$(dirname "$0")/.." || exit 1
 #   * `prices_from_db` takes an `asset_id` and no symbol at all — that is the key change of the
 #     split, not an omission. A rule about a symbol argument cannot apply to a call that has
 #     none, and listing it would fail the per-name floor below for the wrong reason.
-CALLS='get_price|get_historical_prices|get_price_by_symbol|get_historical_prices_by_symbol|get_historical_prices_from_db_by_symbol|resolve_close|sync_splits_for_asset'
+CALLS='get_price|get_historical_prices|resolve_close|sync_splits_for_asset'
 
 # Where the resolver lives. Its own module defines it; the rule is about its consumers.
 RESOLVER_OWNER='src/services/identity.rs'

@@ -193,9 +193,6 @@ fn the_real_tree_passes_the_gate() {
     for name in [
         "get_price",
         "get_historical_prices",
-        "get_price_by_symbol",
-        "get_historical_prices_by_symbol",
-        "get_historical_prices_from_db_by_symbol",
         "resolve_close",
         "sync_splits_for_asset",
     ] {

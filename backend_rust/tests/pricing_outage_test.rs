@@ -276,12 +276,17 @@ async fn a_provider_503_is_an_outage_rather_than_missing_data() {
     // never heard of the symbol. Pinned at the service layer because the tax report maps
     // the two to different statuses, and while the mock could answer only 404 or 200
     // there was no hermetic way to make a provider outage an answer at all.
+    //
+    // The asset row is seeded and no price is: the lookup is keyed by the asset, and the
+    // answer under test is the provider's about the symbol it is asked for.
     let pool = empty_price_table("provider_503_is_an_outage").await;
     let yahoo = MockYahoo::unavailable();
     let svc = CurrencyService::with_base_url(yahoo.base_url());
     let to = Utc::now().date_naive();
+    let symbol = "NOSUCHSYMBOL-503";
+    let asset = seed_asset(&pool, symbol).await;
 
-    match svc.get_price_by_symbol("NOSUCHSYMBOL-503", None, &pool).await {
+    match svc.get_price(asset.id, symbol, None, &pool).await {
         Err(PricingError::ProviderUnavailable(detail)) => assert!(
             detail.contains("503"),
             "the outage must say what the provider answered; got {detail}"
@@ -290,7 +295,7 @@ async fn a_provider_503_is_an_outage_rather_than_missing_data() {
     }
 
     match svc
-        .get_historical_prices_by_symbol("NOSUCHSYMBOL-503", to - chrono::Duration::days(30), to, &pool)
+        .get_historical_prices(asset.id, symbol, to - chrono::Duration::days(30), to, &pool)
         .await
     {
         Err(PricingError::ProviderUnavailable(detail)) => assert!(
