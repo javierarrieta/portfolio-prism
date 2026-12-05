@@ -523,7 +523,7 @@ async fn a_successful_resolution_writes_the_identity_row() {
             asset_id,
             "openfigi".to_string(),
             "VWCE.DE".to_string(),
-            "isin+venue".to_string(),
+            "human".to_string(),
         )
     );
 }

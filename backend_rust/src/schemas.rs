@@ -76,6 +76,11 @@ pub struct AssetOut {
     pub currency: String,
     pub isin: Option<String>,
     pub transactions: Vec<TransactionOut>,
+    /// Advisory notes the write path collected (for example, "the provider does not
+    /// know this symbol"). Never an error: an import proceeds when a third party is
+    /// having a bad minute, so the warning is the whole output.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 // --- Portfolio ---
@@ -840,6 +845,7 @@ mod tests {
             currency: "USD".to_string(),
             isin: Some("US0378331005".to_string()),
             transactions: vec![],
+            warnings: vec![],
         };
         let json = serde_json::to_string(&a).unwrap();
         let deserialized: AssetOut = serde_json::from_str(&json).unwrap();

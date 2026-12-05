@@ -128,6 +128,39 @@ pub fn exch_code_for(mic: &str) -> Option<&'static str> {
         .map(|(_, c)| *c)
 }
 
+/// Whether one provider call can price this symbol — the roadmap's "can this be priced?",
+/// reduced to the three answers `classify_chart_failure` can already tell apart.
+///
+/// Advisory by construction: a caller may warn on `UnknownSymbol` and must ignore
+/// `ProviderDown`, because "the provider had a bad minute" is not a fact about the asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priceability {
+    Priced,
+    UnknownSymbol,
+    ProviderDown,
+}
+
+/// `get_price` is post-split and asset-keyed (`currency_service.rs:830`), so the probe runs
+/// **after** the asset row exists — which is why it is a call at the end of `create_asset`,
+/// not part of the resolution beside it. `PricingError` has two variants (`:374`) and the
+/// split between them is exactly the one this needs: `NoData` is what
+/// `classify_chart_failure` answers for a not-found envelope, `ProviderUnavailable` for a
+/// provider that could not be asked.
+pub async fn priceability(
+    svc: &crate::services::currency_service::CurrencyService,
+    asset_id: i64,
+    symbol: &str,
+    isin: Option<&str>,
+    pool: &crate::db::DbPool,
+) -> Priceability {
+    use crate::services::currency_service::PricingError;
+    match svc.get_price(asset_id, symbol, isin, pool).await {
+        Ok(_) => Priceability::Priced,
+        Err(PricingError::NoData) => Priceability::UnknownSymbol,
+        Err(PricingError::ProviderUnavailable(_)) => Priceability::ProviderDown,
+    }
+}
+
 /// One resolution request. `mic` is already normalised (§[`normalise_mic`]).
 #[derive(Debug, Clone, Copy)]
 pub struct ResolveQuery<'a> {

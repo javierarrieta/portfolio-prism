@@ -310,3 +310,70 @@ async fn a_provider_503_is_an_outage_rather_than_missing_data() {
         "the outage has to come from a request, not from a short-circuit"
     );
 }
+
+#[tokio::test]
+async fn a_created_asset_the_provider_does_not_know_warns_but_is_created() {
+    // The write-boundary probe's `UnknownSymbol` arm: the provider answered (404 not-found
+    // envelope), the asset is still created, and the warning is the only trace of the probe.
+    let (pool, uid) = common::db_with_user("create_unknown_symbol_warns").await;
+    let pid = common::seed_portfolio(&pool, uid, "P", "EUR").await;
+    let yahoo = MockYahoo::start();
+    let client = rocket::local::asynchronous::Client::tracked(common::build_rocket_pricing(
+        pool.clone(),
+        uid,
+        yahoo.base_url(),
+    ))
+    .await
+    .unwrap();
+
+    let resp = client
+        .post(format!("/api/portfolios/{pid}/assets"))
+        .header(common::session_header())
+        .json(&serde_json::json!({
+            "symbol": "VWCE", "name": "Vanguard FTSE All-World", "asset_type": "ETF",
+            "sector": null, "currency": "EUR", "isin": "IE00BK5BZW84", "exchange": ""
+        }))
+        .dispatch()
+        .await;
+
+    assert_eq!(resp.status(), rocket::http::Status::Ok);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    let warnings = body["warnings"].as_array().expect("warnings is an array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("does not know")),
+        "an unknown symbol must be reported as a warning, got {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_created_asset_during_a_provider_outage_creates_without_a_warning() {
+    // The write-boundary probe's `ProviderDown` arm: the provider could not be asked (503),
+    // which is a fact about the provider, not the asset — so no warning is produced and the
+    // create is never refused.
+    let (pool, uid) = common::db_with_user("create_outage_no_warning").await;
+    let pid = common::seed_portfolio(&pool, uid, "P", "EUR").await;
+    let yahoo = MockYahoo::unavailable();
+    let client = rocket::local::asynchronous::Client::tracked(common::build_rocket_pricing(
+        pool.clone(),
+        uid,
+        yahoo.base_url(),
+    ))
+    .await
+    .unwrap();
+
+    let resp = client
+        .post(format!("/api/portfolios/{pid}/assets"))
+        .header(common::session_header())
+        .json(&serde_json::json!({
+            "symbol": "VWCE", "name": "Vanguard FTSE All-World", "asset_type": "ETF",
+            "sector": null, "currency": "EUR", "isin": "IE00BK5BZW84", "exchange": ""
+        }))
+        .dispatch()
+        .await;
+
+    assert_eq!(resp.status(), rocket::http::Status::Ok);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    assert_eq!(body["warnings"], serde_json::json!([]), "{body}");
+}

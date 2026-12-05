@@ -10,7 +10,7 @@ use crate::db::DbPool;
 use crate::models::{Asset, Transaction};
 use crate::schemas::{ApiError, AssetCreate, AssetDeleteConfirm, AssetOut, AssetUpdate, TransactionCreate, TransactionOut};
 use crate::services::currency_service::CurrencyService;
-use crate::services::identity::IdentityResolver;
+use crate::services::identity::{priceability, IdentityResolver, Priceability};
 use crate::access::{require, require_asset, require_asset_in, require_transaction, Access};
 use crate::auth::guard::AuthedUser;
 
@@ -28,7 +28,7 @@ pub async fn create_asset(
     user: AuthedUser,
     portfolio_id: i64,
     pool: &State<DbPool>,
-    _currency_service: &State<std::sync::Arc<CurrencyService>>,
+    currency_service: &State<std::sync::Arc<CurrencyService>>,
     resolver: &State<std::sync::Arc<dyn IdentityResolver>>,
     asset: Json<AssetCreate>
 ) -> Result<Json<AssetOut>, Status> {
@@ -40,6 +40,8 @@ pub async fn create_asset(
     // Resolve BEFORE the connection is taken: the resolver is a network call, and holding a
     // pooled connection across it would make a slow provider a slow database. The check
     // above runs first so a request that is going to be refused spends no resolution.
+    // The `source` is decided by where the venue came from: a request that stated one is a
+    // human's choice (D3), and it outranks any later automated resolve for the life of the row.
     let identity = resolve_for_create(resolver, &asset).await;
 
     // A transaction, where this used to be `pool.acquire()` and one statement. It buys one
@@ -62,6 +64,34 @@ pub async fn create_asset(
         .await
         .map_err(|_| Status::InternalServerError)?;
 
+    // The roadmap's check, at the only place it is cheap: one provider call per asset that is
+    // actually being created, never one per previewed row. It cannot refuse the create - an
+    // import proceeds when the provider is down (§7) - so its whole output is a sentence.
+    //
+    // After the commit, and by asset id, because `get_price` is asset-keyed now and the row
+    // it needs is the one just written. A probe inside the transaction would hold a pool
+    // connection across a network call, which is the rule this handler already states above.
+    let mut warnings = Vec::new();
+    let probe_symbol = identity
+        .as_ref()
+        .map(|i| i.provider_symbol.clone())
+        .unwrap_or_else(|| res.symbol.clone());
+    match priceability(
+        currency_service.inner().as_ref(),
+        res.id,
+        &probe_symbol,
+        res.isin.as_deref(),
+        pool.inner(),
+    )
+    .await
+    {
+        Priceability::UnknownSymbol => warnings.push(format!(
+            "the pricing provider does not know {probe_symbol}: reports will fail to price this \
+             asset until it is renamed or re-resolved"
+        )),
+        Priceability::Priced | Priceability::ProviderDown => {}
+    }
+
     Ok(Json(AssetOut {
         id: res.id,
         portfolio_id: res.portfolio_id,
@@ -72,6 +102,7 @@ pub async fn create_asset(
         currency: res.currency,
         isin: res.isin,
         transactions: vec![],
+        warnings,
     }))
 }
 
@@ -108,7 +139,7 @@ async fn resolve_for_create(
             Some(crate::services::assets::Resolution {
                 provider: resolver.provider().to_string(),
                 provider_symbol,
-                source: if mic.is_some() { "isin+venue" } else { "isin-unique" },
+                source: if mic.is_some() { "human" } else { "isin-unique" },
             })
         }
         _ => None,
@@ -167,6 +198,7 @@ pub async fn update_asset(
             currency: a.currency,
             isin: a.isin,
             transactions: vec![],
+            warnings: vec![],
         })),
         None => Err(Status::NotFound),
     }

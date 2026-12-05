@@ -195,6 +195,7 @@ async fn fetch_assets_for_portfolio(pool: &DbPool, portfolio_id: i64) -> Result<
         currency: a.currency,
         isin: a.isin,
         transactions: txs_by_asset.remove(&a.id).unwrap_or_default(),
+        warnings: vec![],
     }).collect();
 
     Ok(out)
@@ -246,6 +247,7 @@ pub async fn list_portfolios(
             currency: a.currency,
             isin: a.isin,
             transactions: vec![],
+            warnings: vec![],
         })
         .fold(HashMap::new(), |mut map, asset| {
             map.entry(asset.portfolio_id).or_default().push(asset);
