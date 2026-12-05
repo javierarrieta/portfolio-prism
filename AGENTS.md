@@ -189,12 +189,16 @@ From root:
     (`upper(symbol) = $2`, not `symbol = $2`). An index on the bare column would enforce a
     different rule than the code applies and would still admit `aapl` beside `AAPL`.
     `check_migrations.sh` pins the exact expression for that reason.
-  - **Do not normalize `assets.symbol` in a migration.** `historical_prices` is keyed by the
-    symbol string, not by `asset_id` (`PRIMARY KEY (symbol, date)`, read back via the asset's
-    symbol in `stats_engine.rs:154`), so rewriting an asset's symbol silently detaches its
-    price history — no error, just an empty chart. `0006` step (2) explains this at length and
-    deliberately does nothing. The same reasoning applies to any future `isin` index, which is
-    still unconstrained and whose existing collisions the audit script reports without fixing.
+  - **Do not normalize `assets.symbol` in a migration.** The symbol is the user's label, and
+    `uq_assets_portfolio_symbol` is on `upper(symbol)` — so a rewrite changes what the user
+    reads and can collide with another asset under that index, which is a boot-time failure
+    rather than a tidy-up. The detach-on-rename hazard that first motivated the rule is
+    history: `historical_prices` was keyed by the symbol string (`PRIMARY KEY (symbol, date)`,
+    read back via the asset's symbol in `stats_engine.rs`), so a rewrite silently emptied a
+    chart. Closes are keyed by `asset_id` now and `stats_engine.rs:150` passes it. `0006` step
+    (2) explains the original reasoning at length and deliberately does nothing. The same
+    reasoning applies to any future `isin` index, which is still unconstrained and whose
+    existing collisions the audit script reports without fixing.
   - **Restore now refuses a bundle that puts one symbol in one portfolio twice**, naming the
     asset path (`backup::validate`, "duplicate symbol"). Before the index such a bundle
     restored and left a split cost basis; after the index alone it would have been a 500 from a

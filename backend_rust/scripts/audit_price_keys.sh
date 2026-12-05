@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Pre-flight audit for migration 0008. Run this BEFORE the deploy that carries it.
 #
+# It is a pre-flight and not a post-deploy check: `0009` drops `historical_prices` in the same
+# startup, so once this deploy has run, every query below names a table that no longer exists
+# and this script exits 2 by design. Run it against the database as it is now, before the
+# apply — not afterwards to see how it went.
+#
 # Why it exists: `sqlx::migrate!` runs at startup (`main.rs`), so a migration that raises
 # means the app does not boot — exit 1, crashloop, and the reason is in a container log
 # rather than in front of whoever is deploying. `0008_price_tables.sql` raises in exactly

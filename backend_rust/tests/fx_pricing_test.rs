@@ -146,11 +146,16 @@ async fn the_window_get_rate_fetches_is_written_to_fx_rates_and_nowhere_else() {
     // the two halves of one read path pointing at different tables is exactly the defect this
     // commit exists to prevent, and a doc comment is not a guard.
     //
-    // The provider is the only possible source here: the database is empty, so `rate_from_db`
-    // cannot answer and the tail runs. What the tail fetches must land in `fx_rates`; no price
-    // table may be written for a pair — `asset_prices` has no row to hang a pair rate on, and
-    // the symbol-keyed table this used to check is gone (`0009`).
-    let (pool, _) = db_with_user("the_window_get_rate_fetches_is_written_to_fx_rates").await;
+    // The provider is the only possible source here: there is no `fx_rates` row, so
+    // `rate_from_db` cannot answer and the tail runs. What the tail fetches must land in
+    // `fx_rates` and nowhere else.
+    //
+    // An asset is seeded first so the second count can fail: `asset_prices.asset_id` is a
+    // foreign key, so a row written for a pair would have to name an asset that exists, and
+    // a count on an asset-less database is zero however the tail behaves.
+    let (pool, user) = db_with_user("the_window_get_rate_fetches_is_written_to_fx_rates").await;
+    let portfolio = seed_portfolio(&pool, user, "pair tail", "USD").await;
+    seed_asset(&pool, portfolio, "EURUSD=X", "a pair-shaped label").await;
     let date = day("2024-03-29");
     let stamp = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
     // One timestamp and one close: a chart window with a single row, which the tail parses

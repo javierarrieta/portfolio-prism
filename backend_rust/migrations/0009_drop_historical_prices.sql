@@ -9,6 +9,9 @@
 --
 -- Both files still run in the same startup, so the deployment sees one irreversible step —
 -- which is what its rollback assumes. There is no undo for this statement: the recovery path
--- is "drop the database, deploy, reimport the last bundle", and the bundle is the only copy of
--- anything that is not in `asset_prices` or `fx_rates`.
+-- is "drop the database, deploy, reimport the last bundle", and that bundle is the only copy
+-- of anything in this table that was not already carried into `asset_prices` or `fx_rates`
+-- by `0008` — and `prices[]` is only in a bundle that carried prices, which takes an export
+-- with `include_prices` and `BACKUP_ALLOW_PRICE_RESTORE` on. Export one and check it opens
+-- before deploying.
 DROP TABLE historical_prices;

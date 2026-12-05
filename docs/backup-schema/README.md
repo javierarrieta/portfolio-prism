@@ -132,7 +132,9 @@ bytes by SHA-256.
   none is needed: the format never carries those Rust types, only their text.
 - `transactions[].date` is an RFC 3339 UTC datetime; `prices[].date` is
   `YYYY-MM-DD`. The two differ because the columns differ, and normalising them
-  would mean rewriting stored data.
+  would mean rewriting stored data. The artifact's `prices[].date` description also names
+  `models::HistoricalPrice`, a struct deleted with the price-table split; `v1.json` is frozen
+  and hash-pinned, so the dangling reference stays and this sentence is where it is explained.
 - `prices[]` is optional and, when present, is global market data rather than
   authored data. Restoring it is disabled unless the server sets
   `BACKUP_ALLOW_PRICE_RESTORE=true`.

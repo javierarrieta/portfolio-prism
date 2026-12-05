@@ -126,16 +126,17 @@ theory, impossible in place.
 
 ### Pre-flight audits, and where to run them
 
-`0002`–`0006` all have shapes that refuse to apply to data that violates them, and
-`sqlx::migrate!` runs at startup — so a migration that cannot apply is a pod that does not
-boot, discovered after the rollout. Two scripts exist to catch that before the apply:
+`0002`–`0006` and `0008` all have shapes that refuse to apply to data that violates them,
+and `sqlx::migrate!` runs at startup — so a migration that cannot apply is a pod that does not
+boot, discovered after the rollout. Three scripts exist to catch that before the apply:
 
 | Script | Guards | Exit codes |
 | --- | --- | --- |
 | `backend_rust/scripts/audit_transaction_types.sh` | `0002`'s `CHECK` on `transactions.type` | `0` clean, `1` rows would be refused, `2` cannot tell |
 | `backend_rust/scripts/audit_asset_symbols.sh` | `0006`'s `uq_assets_portfolio_symbol` | `0` clean, `1` duplicates found, `2` cannot tell |
+| `backend_rust/scripts/audit_price_keys.sh` | `0008`'s price backfill, which raises when two spellings of one asset or pair disagree on a close. It ships in the same startup as `0009`, which drops `historical_prices` — so it must be run against a database that still has that table, i.e. before this deploy, and afterwards it exits `2` on purpose | `0` report complete (a disagreement is listed, not failed), `2` cannot tell |
 
-**Neither can run inside the backend pod.** The runtime image is `debian:bookworm-slim` with
+**None of them can run inside the backend pod.** The runtime image is `debian:bookworm-slim` with
 `ca-certificates` and nothing else — there is no `psql` in it. Run them from a host that can
 reach the database, with the DSN taken from the Secret the deployment already uses:
 
@@ -147,11 +148,12 @@ export DATABASE_URL="<that>"
 # psql is not installed here either; nix-shell provides it transiently.
 nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_asset_symbols.sh'
 nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_transaction_types.sh'
+nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_price_keys.sh'
 ```
 
 If the database is only reachable from inside the cluster, port-forward first
 (`kubectl port-forward svc/<cnpg-service> 5432:5432`) and point `DATABASE_URL` at the
-forwarded port. Both scripts exit `2` when they cannot answer — treat that as "unknown", not
+forwarded port. All three exit `2` when they cannot answer — treat that as "unknown", not
 as "clean".
 
 ### Rolling back past `0006` is not a clean operation
