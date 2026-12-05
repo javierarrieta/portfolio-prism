@@ -17,6 +17,7 @@ pub mod openapi;
 pub mod access;
 pub mod repair;
 pub mod report_csv;
+pub mod rate_limit;
 pub mod auth;
 pub mod backup;
 pub mod api_routes {
