@@ -1,4 +1,4 @@
-//! The seven foreign keys, and what each one forbids.
+//! The eight foreign keys, and what each one forbids.
 //!
 //! The claim this file replaces — "SQLite never set `PRAGMA foreign_keys`, so every
 //! `FOREIGN KEY` in `init_db` was decorative" — is false, and the correction is
@@ -26,16 +26,21 @@
 //! behaviour to distrust. Each test names the constraint it expects, so a refusal
 //! from some *other* constraint cannot satisfy it.
 //!
-//! Six of the seven declare no referential action, and
-//! [`the_schema_has_exactly_seven_foreign_keys_and_one_of_them_cascades`] pins that
+//! Seven of the eight declare no referential action, and
+//! [`the_schema_has_exactly_eight_foreign_keys_and_two_of_them_cascade`] pins that
 //! too, because three places in the app are written against it: `delete_asset`
 //! (`src/api_routes/transactions.rs`) deletes the `split_sync` row before the asset
 //! and inside one transaction, `delete_portfolio` answers 409 instead of cascading,
 //! and `src/backup/restore.rs` deletes four tables in reverse dependency order. A
-//! cascade added to any of those six would not break them — it would silently widen
-//! what they delete, which is worse. The seventh (`asset_pricing_identity`, added by
-//! `0007`) does cascade, and is the one place where that is the point rather than a
-//! hazard: it holds a derived cache, not a record.
+//! cascade added to any of those seven would not break them — it would silently widen
+//! what they delete, which is worse. Two of the eight cascade. `asset_pricing_identity`
+//! (`0007`) is the first, and is the one place before `0008` where that is the point
+//! rather than a hazard: it holds a derived cache, not a record. `asset_prices` (`0008`)
+//! is the second, on exactly the same argument — a close for an asset that no longer
+//! exists is not a record of anything, and NO ACTION would make the asset delete fail
+//! until the history was cleared by hand. It is not a wider rule: both cascading tables
+//! are derived caches of the asset, and every table holding something the owner cannot
+//! regenerate still declares NO ACTION.
 //!
 //! Not covered here, because it is covered elsewhere and duplicating it would only
 //! put the same property in two files: `DELETE /api/portfolios/<id>` while assets
@@ -92,15 +97,15 @@ fn assert_fk_violation(err: sqlx::Error, constraint: &str, table: &str) {
 /// The whole foreign-key inventory, in one assertion.
 ///
 /// The four tests below each pin one constraint by refusing to write a row through
-/// it; this pins the *set*, so an eighth constraint appearing, one of these seven going
+/// it; this pins the *set*, so a ninth constraint appearing, one of these eight going
 /// missing, or a referential action being added to any of them is a failure here
 /// rather than a change in what some unrelated delete is allowed to do.
 ///
 /// `confdeltype` is Postgres' referential-action code: `a` is NO ACTION, which is
-/// what six of the seven use, and `c` is CASCADE, which is the derived identity cache
-/// and nothing else.
+/// what seven of the eight use, and `c` is CASCADE, which is the two derived caches —
+/// `asset_pricing_identity` and `asset_prices` — and nothing else.
 #[tokio::test]
-async fn the_schema_has_exactly_seven_foreign_keys_and_one_of_them_cascades() {
+async fn the_schema_has_exactly_eight_foreign_keys_and_two_of_them_cascade() {
     let (pool, _) = db_with_user("fk_inventory").await;
 
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -134,11 +139,23 @@ async fn the_schema_has_exactly_seven_foreign_keys_and_one_of_them_cascades() {
             "users",
             "a",
         ),
-        // A derived, regenerable cache. Deleting an asset must take its resolution with it:
-        // a row pointing at a deleted asset is not a record of anything, and the alternative
-        // (NO ACTION) would make an asset delete fail until the cache was cleared by hand.
-        // This is the one cascade in the schema, and the reason the other six are not is in
-        // the comments above.
+        // The second cascade in the schema, added by `0008`, and the same argument as the
+        // one below: `asset_prices` is the asset's own cache of closes, so an asset delete
+        // has to take it with the asset, and NO ACTION would make that delete fail until
+        // the history was cleared by hand. This is the only price row in this inventory:
+        // `0009` drops `historical_prices`, the symbol-keyed table it replaces.
+        // (Before `asset_pricing_identity` because the query sorts by constraint name, and
+        // `asset_pric` + "es" sorts before "ing".)
+        (
+            "asset_prices_asset_id_fkey",
+            "FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE",
+            "assets",
+            "c",
+        ),
+        // The first cascade in the schema (`0007`), and the reason the other seven are not
+        // is in the comments above. A derived, regenerable cache: deleting an asset must
+        // take its resolution with it, and a row pointing at a deleted asset is not a
+        // record of anything.
         (
             "asset_pricing_identity_asset_id_fkey",
             "FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE",

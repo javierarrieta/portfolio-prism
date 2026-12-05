@@ -2,15 +2,16 @@
 # The migration is the schema. This checks a Postgres database against it, and it pins
 # four things, because each one has a different way of going wrong silently:
 #
-#   1. every column's type and NOT NULL-ness (all 63 columns of the nine tables, 47 of
+#   1. every column's type and NOT NULL-ness (all 70 columns of the eleven tables, 54 of
 #      them NOT NULL, not a sample — sqlx-postgres type-checks at run time, so a wrong
 #      column type is a request failing in production rather than a compile error, and a
 #      column made nullable is a `None` the Rust structs have no field for),
 #   2. ids being GENERATED *ALWAYS* identity, so a supplied id is refused: the SQL form
 #      of the bundle rule that ids are never trusted from the file,
-#   3. every `ON CONFLICT` target the code uses — `split_sync.asset_id`,
-#      `historical_prices (symbol, date)` and `uq_users_issuer_subj` — plus the
-#      split-dedupe index, which is the #50 dedupe and is not a key at all,
+#   3. every `ON CONFLICT` target — `split_sync.asset_id`, `historical_prices (symbol, date)`,
+#      the two price-table keys `0008` adds (its own backfill already relies on both for
+#      `ON CONFLICT DO NOTHING`) and `uq_users_issuer_subj` — plus the split-dedupe index,
+#      which is the #50 dedupe and is not a key at all,
 #   4. that the database being inspected was built from *these* files: the ledger must
 #      hold one successful row per `*.sql` on disk (at least one) and each row's stored
 #      checksum must equal the sha384 of its file. A bare count match would still
@@ -381,12 +382,41 @@ want_notnull transactions fee
 want_notnull transactions date
 
 # --- historical_prices --------------------------------------------------------------
+# Still here in this commit: `0008` creates and backfills the two price tables and leaves
+# this one authoritative. `0009` drops it, and takes this block with it.
 want historical_prices symbol      text
 want historical_prices date        date
 want historical_prices close_price text
 want_notnull historical_prices symbol
 want_notnull historical_prices date
 want_notnull historical_prices close_price
+
+# --- asset_prices -------------------------------------------------------------------
+# The asset-owned half of the split: a close is keyed by the asset, so deleting the asset
+# takes its history with it (`ON DELETE CASCADE`, counted in tests/foreign_keys_test.rs).
+# `close_price` stays TEXT, matching historical_prices — NUMERIC is a separate decision.
+want asset_prices asset_id    bigint
+want asset_prices date        date
+want asset_prices close_price text
+want_notnull asset_prices asset_id
+want_notnull asset_prices date
+want_notnull asset_prices close_price
+# One close per asset per day is the key every reader will use; a second row would leave
+# the reader picking one by row order.
+want_pk asset_prices "PRIMARY KEY (asset_id, date)"
+
+# --- fx_rates -----------------------------------------------------------------------
+# Market data with no owner: the pair is spelled in currency codes, never in the provider's
+# `EURUSD=X` form.
+want fx_rates currency_from text
+want fx_rates currency_to   text
+want fx_rates date          date
+want fx_rates close_price   text
+want_notnull fx_rates currency_from
+want_notnull fx_rates currency_to
+want_notnull fx_rates date
+want_notnull fx_rates close_price
+want_pk fx_rates "PRIMARY KEY (currency_from, currency_to, date)"
 
 # --- split_sync ---------------------------------------------------------------------
 # last_synced_at is DATE, not TIMESTAMPTZ: it is written as date_naive() and compared as
