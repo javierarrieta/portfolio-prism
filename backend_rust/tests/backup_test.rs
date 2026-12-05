@@ -354,10 +354,15 @@ async fn two_assets_sharing_a_label_export_one_price_row_per_date() {
     // cannot produce two rows for one date: the format has no way to say which asset
     // either belongs to. Export keeps the close of the lowest `assets.id` and drops the
     // repeat, so the same database exported twice is the same file.
+    //
+    // The second asset is spelled `aapl`: `restore` matches labels with
+    // `upper(symbol) = upper($1)` and `validate` refuses two spellings inside one
+    // portfolio, so a foldless dedupe would ship a bundle carrying both and leave the
+    // restore to keep whichever landed first.
     let (pool, user) = db_with_user("two_assets_sharing_a_label_export_one_price_row_per_date").await;
     let (one, two) = seed_two_portfolios(&pool, user).await;
     let first = asset_id_of(&pool, one, "AAPL").await;
-    let second = seed_asset(&pool, two, "AAPL", "Apple, again").await;
+    let second = seed_asset(&pool, two, "aapl", "Apple, again").await;
     let day = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").expect("a date");
     seed_price(&pool, first, day("2024-01-01"), "150.00").await;
     seed_price(&pool, second, day("2024-01-01"), "999.00").await;
@@ -375,7 +380,7 @@ async fn two_assets_sharing_a_label_export_one_price_row_per_date() {
             { "symbol": "AAPL", "date": "2024-01-01", "close_price": "150.00" },
             { "symbol": "AAPL", "date": "2024-01-02", "close_price": "151.00" }
         ]),
-        "one row per date, and the lower id's close for the shared one: {body}"
+        "one row per date, the lower id's close for the shared one, and one spelling: {body}"
     );
 }
 
@@ -1098,9 +1103,10 @@ async fn an_upload_over_the_byte_cap_is_the_module_s_413() {
 
 #[tokio::test]
 async fn preview_reports_the_price_section_and_warns_about_a_replace() {
-    // The warnings are the two things a user is least likely to have thought of:
-    // that `replace` deletes portfolios the bundle says nothing about, and that a
-    // bundle carrying prices is carrying shared market data rather than their own.
+    // The warnings are the things a user is least likely to have thought of: that
+    // `replace` deletes portfolios the bundle says nothing about, and that a bundle
+    // carrying prices will write those closes onto the assets being restored — one per
+    // asset holding the label, not one per row in the file.
     let (pool, user) = db_with_user("preview_reports_the_price_section_and_warns_about_a_replace").await;
     seed_two_portfolios(&pool, user).await;
     let c = client(pool, user).await;
@@ -1124,6 +1130,30 @@ async fn preview_reports_the_price_section_and_warns_about_a_replace() {
     assert!(
         warnings.iter().any(|w| w.as_str().unwrap().contains("price history")),
         "{warnings:?}"
+    );
+    assert!(
+        !warnings.iter().any(|w| w.as_str().unwrap().contains("dropped")),
+        "every price row here names a label the bundle holds: {warnings:?}"
+    );
+
+    // A price row naming a symbol no asset in the bundle holds: `apply` writes nothing for
+    // it, while `prices` counts it, so the plan says which rows will not land.
+    let res = c
+        .post("/api/backup/preview?mode=copy")
+        .header(session())
+        .header(rocket::http::ContentType::JSON)
+        .body(bundle_priced("Restored", "MSFT"))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: Value = res.into_json().await.unwrap();
+    assert_eq!(body["prices"], 1, "the plan counts the file's rows: {body}");
+    let warnings = body["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("1 price row(s)")),
+        "a row no restored asset can hold must be named: {warnings:?}"
     );
 
     // Copy with no prices: nothing to warn about, and an empty list rather than a

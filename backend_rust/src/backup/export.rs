@@ -333,6 +333,13 @@ async fn assets_for(
 /// bundle carry the same `(label, date)` exactly one is emitted — the pick is the lowest
 /// `asset_id`, which makes it deterministic rather than whichever row the scan reached
 /// first, so exporting one database twice yields the same file.
+///
+/// Labels are folded for both the ordering and the dedupe, because `restore` matches them
+/// with `upper(a.symbol) = upper($1)` and `validate` refuses two spellings of one symbol in
+/// a portfolio. Without the fold, assets labelled `AAPL` and `aapl` in two portfolios would
+/// export two rows for one date — a bundle carrying a collision the restore would resolve
+/// by silently keeping whichever landed first. The emitted spelling is the winning asset's
+/// own, not the folded form, so a label is never rewritten by an export.
 async fn prices_for(
     conn: &mut sqlx::PgConnection,
     asset_ids: &[i64],
@@ -340,7 +347,7 @@ async fn prices_for(
     let rows = sqlx::query!(
         "SELECT a.symbol, ap.date, ap.close_price \
          FROM asset_prices ap JOIN assets a ON a.id = ap.asset_id \
-         WHERE ap.asset_id = ANY($1) ORDER BY a.symbol, ap.date, ap.asset_id",
+         WHERE ap.asset_id = ANY($1) ORDER BY upper(a.symbol), ap.date, ap.asset_id",
         asset_ids
     )
     .fetch_all(&mut *conn)
@@ -351,9 +358,12 @@ async fn prices_for(
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for row in rows {
         let date = row.date.format("%Y-%m-%d").to_string();
-        // The ORDER BY puts the lowest `asset_id` first for a shared label, so dropping
-        // the repeats keeps that one. Same file, same closes, every time.
-        if !seen.insert((row.symbol.clone(), date.clone())) {
+        // Folded in Rust rather than selected as `upper(a.symbol)`, because sqlx types a
+        // function's result as nullable and `to_uppercase` is the fold `validate` and
+        // `label_fan_out` already use for a label. The ORDER BY above does the same fold
+        // in SQL so the lowest `asset_id` reaches this loop first for a shared label;
+        // dropping the repeats then keeps that one. Same file, same closes, every time.
+        if !seen.insert((row.symbol.to_uppercase(), date.clone())) {
             continue;
         }
         out.push(BundlePrice {

@@ -266,24 +266,54 @@ fn transaction_type_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Sc
     enumerated_string(KNOWN_TRANSACTION_TYPES)
 }
 
+/// Every label the bundle holds, with the number of assets holding it: a `prices[]`
+/// row is written once per asset whose label matches, so this map is the multiplier
+/// that turns the file's price rows into the rows a restore writes.
+///
+/// Labels are folded with `to_uppercase`, which is the fold [`validate`] uses for the
+/// per-portfolio duplicate rule and the fold `restore` applies in SQL
+/// (`upper(a.symbol) = upper($1)`). It is at least as aggressive as Postgres's `upper()`
+/// in the `C` locale, so a non-ASCII label can only make this count *higher* than the
+/// rows `apply` writes — the safe direction for a ceiling.
+pub fn label_fan_out(bundle: &Bundle) -> std::collections::HashMap<String, usize> {
+    let mut held: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for asset in bundle.portfolios.iter().flat_map(|p| &p.assets) {
+        *held.entry(asset.symbol.to_uppercase()).or_insert(0) += 1;
+    }
+    held
+}
+
 /// Total rows a restore has to write for this bundle, against `MAX_BUNDLE_ROWS`.
 ///
 /// Price rows are included because a restore inserts them too, in the same
-/// transaction as everything else. A cap that counted only the caller's own rows
-/// would let a bundle under it carry ~120k `INSERT`s into `asset_prices` — enough to
-/// hold one pool connection, and the row locks those inserts take, for the whole of one
-/// long transaction while every other request waits for a connection. The ceiling is a
-/// promise about how much work one restore may do, so it counts every row the restore
-/// writes.
+/// transaction as everything else — and because one price row is **not** one row.
+/// `restore::apply` inserts it once for every asset in the bundle whose label matches
+/// (`WHERE upper(a.symbol) = upper($1) AND a.portfolio_id = ANY($4)`), so the price term
+/// here is that fan-out and not `bundle.prices.len()`.
 ///
-/// It counts **bundle** price rows, which is a floor on what a restore writes: a price
-/// row fans out to every restored asset holding its label, so the statement count is
-/// bounded here and the row count is bounded by the assets a bundle carries.
+/// Counting the file's rows instead bounds nothing that matters: 5,000 portfolios each
+/// holding one asset labelled `AAA`, plus 45,000 distinct `(AAA, date)` closes, is a
+/// bundle of 50,000 rows — exactly at the cap — that writes 225,000,000 `asset_prices`
+/// rows inside one `SERIALIZABLE` transaction, holding the connection and the row locks
+/// for the whole of it. That is the exhaustion the ceiling exists to prevent, reached by
+/// arithmetic the flat count did not do. A price row no asset in the bundle holds counts
+/// zero here, which is exactly what `apply` writes for it.
 pub fn row_count(bundle: &Bundle) -> usize {
     let owned: usize = bundle.portfolios.iter().fold(0usize, |acc, p| {
         acc + 1 + p.assets.iter().fold(0usize, |a, ast| a + 1 + ast.transactions.len())
     });
-    owned + bundle.prices.len()
+    if bundle.prices.is_empty() {
+        return owned;
+    }
+    // One map for the whole bundle: comparing every price row against every asset would
+    // make the *check* quadratic on the bundles it exists to refuse.
+    let fan_out = label_fan_out(bundle);
+    let prices: usize = bundle
+        .prices
+        .iter()
+        .map(|p| fan_out.get(&p.symbol.to_uppercase()).copied().unwrap_or(0))
+        .sum();
+    owned + prices
 }
 
 /// One reason a bundle is not usable, addressed by bundle path rather than by
@@ -840,6 +870,49 @@ mod tests {
         assert!(
             errs.iter().any(|e| e.reason.contains("row limit")),
             "one row over the ceiling must name it: {errs:?}"
+        );
+    }
+
+    /// The ceiling counts what a **fan-out** writes, not what the file holds. This is
+    /// the bundle the flat count let through: 5,000 portfolios each holding one asset
+    /// labelled `AAA`, and 40,000 `(AAA, date)` closes — 50,000 bundle rows,
+    /// exactly at the cap, and 200,000,000 `asset_prices` rows to write inside one
+    /// `SERIALIZABLE` transaction. `validate` must refuse it on the way in.
+    #[test]
+    fn a_price_section_that_fans_out_over_the_cap_is_refused() {
+        let portfolios: Vec<BundlePortfolio> = (0..5_000)
+            .map(|i| port(&format!("p{i}"), vec![asset_sym(&format!("a{i}"), "AAA")]))
+            .collect();
+        let mut b = bundle(portfolios);
+        let owned = row_count(&b);
+        assert_eq!(owned, 10_000, "5,000 portfolios + 5,000 assets");
+
+        b.prices = (0..MAX_BUNDLE_ROWS - owned)
+            .map(|i| BundlePrice {
+                symbol: "AAA".into(),
+                date: format!("2024-{:02}-{:02}", (i % 12) + 1, (i % 28) + 1),
+                close_price: "1".into(),
+            })
+            .collect();
+
+        // The arithmetic the old price term did, stated out loud: it lands exactly on
+        // the ceiling, so this bundle passed validation and then wrote 5,000 rows per
+        // price row.
+        assert_eq!(
+            owned + b.prices.len(),
+            MAX_BUNDLE_ROWS,
+            "the flat count is exactly at the cap, so it would have been accepted"
+        );
+        assert_eq!(
+            row_count(&b),
+            owned + b.prices.len() * 5_000,
+            "every price row is written once per asset holding `AAA`"
+        );
+
+        let errs = validate(&b);
+        assert!(
+            errs.iter().any(|e| e.reason.contains("row limit")),
+            "a fan-out over the ceiling must be refused by validation: {errs:?}"
         );
     }
 

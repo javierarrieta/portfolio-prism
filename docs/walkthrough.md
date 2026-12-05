@@ -384,35 +384,41 @@ instance to restore into.
    `/api/backup/capabilities` reports `allow_price_restore` (the `caps?.allow_price_restore`
    gate in `BackupPanel.tsx`), and §0 left the flag unset.
 
-   **Read this before starting, because it is the step most easily misread.** `prices_for`
-   (`backend_rust/src/backup/export.rs`) reads the bars out of the `historical_prices`
-   table of the instance you export from, and restore writes them with
-   `INSERT … ON CONFLICT (symbol, date) DO NOTHING`. Export from an instance and post the
-   same file back **into that same instance** and every row conflicts with the row it was
-   just read from, so `prices_inserted` is necessarily `0` — a correct answer, not a failed
-   step. Steps a–c are that same-instance check: they prove the **guard**. Step d is what
-   proves the **write**. The other way to see a count above zero is to restore into a
-   *different* `DATABASE_URL`, one with no bars for those symbols — that is the case §6
-   step 5 needs to compare metrics across instances — and it means signing in again after
-   the switch, because a session cookie names a user row of the database that minted it.
-   Steps a–d all stay on the instance from step 1 and need three restarts.
+   **Read this before starting, because it is the step most easily misread.** Export reads a
+   close out of `asset_prices` (`backend_rust/src/backup/export.rs::prices_for`) and writes it
+   into the bundle under the asset's **label**, because `prices[]` is label-keyed and has no
+   way to name an asset. Restore writes it back with `INSERT INTO asset_prices … SELECT a.id …
+   WHERE upper(a.symbol) = upper($1) ON CONFLICT (asset_id, date) DO NOTHING`, once for
+   **every asset the restore is creating** whose label matches — and `mode=copy` creates new
+   assets, so every `(asset_id, date)` it writes is new. A same-instance copy restore therefore
+   inserts one row per bundle price row per matching asset, not `0`; a `0` here is the thing to
+   investigate, because it means no restored asset held the label (the preview warns about
+   exactly those rows, by count). The conflict clause has nothing to collide with on a fresh
+   asset, and posting the file twice does not make the second count `0` either: the second
+   restore allocates its own assets and counts its own rows. Steps a–c prove the **guard**,
+   step d the **write**. Restoring into a *different* `DATABASE_URL` — the case §6 step 5 needs
+   to compare metrics across instances — means signing in again after the switch, because a
+   session cookie names a user row of the database that minted it. Steps a–d all stay on the
+   instance from step 1 and need three restarts.
 
    a. **Precondition: this instance has to have bars, and nothing earlier in this document
       gives it any.** §6 step 5 says plainly that a fresh instance has no bars until the
       provider fills them, and §4 has been running on a fresh instance since step 1. Open
       the **Dashboard** for one of the restored portfolios and wait for the value chart to
-      draw — that request is what fills `historical_prices` — then check it directly. There
+      draw — that request is what fills `asset_prices` — then check it directly. There
       is no `$DB` path to derive any more; `DATABASE_URL` *is* the connection string and
       `psql` takes it as it stands:
       ```bash
-      psql "$DATABASE_URL" -c 'select symbol, count(*) from historical_prices group by symbol'
+      psql "$DATABASE_URL" -c "select a.symbol, count(*) from asset_prices ap
+                                 join assets a on a.id = ap.asset_id group by a.symbol"
       ```
       Expected: at least one symbol with rows. If it answers nothing, the provider did not
       answer either, and every number below depends on that being fixed first. (In a
-      headless run the same rows can be inserted with `insert into historical_prices
-      (symbol, date, close_price) values …`; that is what the executed run of this section
-      had to do, because the provider answered the live quote and rate-limited the history
-      request.)
+      headless run the same rows can be inserted per asset — `insert into asset_prices
+      (asset_id, date, close_price) select id, date '2024-01-02', '150.00' from assets where
+      symbol = 'AAPL'` — which is what the executed run of this section had to do, because
+      the provider answered the live quote and rate-limited the history request. A row in
+      `historical_prices` is invisible to the export.)
 
       Then restart the backend with `export BACKUP_ALLOW_PRICE_RESTORE=1`, tick **Include
       price history** on the export card — tick the same portfolio you opened — download,
@@ -434,42 +440,48 @@ instance to restore into.
       guard at the top of `apply`, `backend_rust/src/backup/restore.rs`), so none of the
       bundle's portfolios appear either.
    c. Restart with the flag **on** and post the same file. Expected: `200` and
-      `"prices_inserted": 0` — **zero, on this instance, by construction.** This is the
-      database those rows were read from, so all of them conflict and `DO NOTHING` writes
-      none. A count above zero here would be the thing to investigate, not the thing to
-      celebrate. What this step does prove is that the flag is what lets a price-bearing
-      bundle through at all: the identical request was a `422` one restart earlier.
-   d. Now the write itself, still on this instance. Clear one symbol's bars, and post the
-      same file again:
+      `"prices_inserted"` equal to the file's price rows times the assets in the bundle
+      holding each label — for this bundle one per row, because each portfolio carries one
+      asset of each symbol, so
+      `python3 -c 'import json;print(len(json.load(open("/tmp/bundle-prices.json"))["prices"]))'`
+      is the number to expect. **Not `0`:** `mode=copy` gives the restore its own assets, so
+      none of those `(asset_id, date)` keys exists yet and `DO NOTHING` conflicts with
+      nothing. A `0` here is what to investigate — it means no restored asset held the label,
+      and the preview says so by count ("N price row(s) name a symbol no restored asset
+      holds"). What this step proves is that the flag is what lets a price-bearing bundle
+      through at all: the identical request was a `422` one restart earlier.
+   d. Now the write itself, still on this instance. Post the same file once more and read the
+      rows back **from the assets that restore created** — the response names them in
+      `portfolio_ids`:
 
-      **This one writes, and not to a scratch database.** The `DELETE` below runs against
-      whatever `$DATABASE_URL` points at, which — if you followed §0 — is the same dev
-      database `./start.sh` starts the app against, the one holding the data every other
-      section of this walkthrough reads. `historical_prices` has no `owner_id`, so
-      `delete from historical_prices where symbol = …` removes those bars for every
-      portfolio in the instance, not just yours, and the dated reports for that symbol read
-      as zero until the restore puts them back. Do it on a database you mean to overwrite.
+      **This one writes rows, and not into a scratch database.** They are `asset_prices` rows
+      for the portfolios the restore allocates. On a dev database that is usually fine, but it
+      is a write: do not run this against a database you are not willing to add portfolios to.
 
       ```bash
-      SYMBOL=$(python3 -c 'import json;print(json.load(open("/tmp/bundle-prices.json"))["prices"][0]["symbol"])')
-      IN_BUNDLE=$(python3 -c 'import json,sys; print(sum(1 for p in json.load(open("/tmp/bundle-prices.json"))["prices"] if p["symbol"] == sys.argv[1]))' "$SYMBOL")
-      echo "$SYMBOL: $IN_BUNDLE rows in the bundle"
-      psql "$DATABASE_URL" -qc "delete from historical_prices where symbol = '$SYMBOL'"
-      curl -sS -X POST --cookie "pp_session=$PP" -H 'Content-Type: application/json' \
-           --data-binary @/tmp/bundle-prices.json -w 'status=%{http_code}\n' \
+      IN_BUNDLE=$(python3 -c 'import json;print(len(json.load(open("/tmp/bundle-prices.json"))["prices"]))')
+      echo "$IN_BUNDLE rows in the bundle"
+      curl -sS -o /tmp/restore-out.json -w 'status=%{http_code}\n' \
+           -X POST --cookie "pp_session=$PP" -H 'Content-Type: application/json' \
+           --data-binary @/tmp/bundle-prices.json \
            'http://localhost:8000/api/backup/restore?mode=copy&apply_prices=1'
-      psql "$DATABASE_URL" -tAc "select count(*) from historical_prices where symbol = '$SYMBOL'"
+      NEW=$(python3 -c 'import json;d=json.load(open("/tmp/restore-out.json"));print(d["portfolio_ids"][0])')
+      python3 -c 'import json;d=json.load(open("/tmp/restore-out.json"));print("prices_inserted", d["prices_inserted"])'
+      psql "$DATABASE_URL" -c "select a.symbol, count(*) from asset_prices ap
+                                 join assets a on a.id = ap.asset_id
+                                where a.portfolio_id = $NEW group by a.symbol order by 1"
       ```
-      Expected: `prices_inserted` equals `$IN_BUNDLE`, and the last `select` prints
-      `$IN_BUNDLE` too — the restore filled the gap it found. Count the rows in the bundle
-      rather than the rows in the table because the two can differ: if the provider cached
-      new bars after the export, the table had more rows than the file, and only the file's
-      can be inserted. Post it once more and `prices_inserted` is `0`, which is the other
-      half of the rule and the reason the statement is `DO NOTHING` and not `DO UPDATE`: a
-      bundle may fill gaps in the cache, it may not overwrite a bar that is already there.
+      Expected: `prices_inserted` equals `$IN_BUNDLE` — one per row per matching asset, and
+      one matching asset per symbol in this bundle — and the `select` prints one line per
+      symbol with those counts. That is the write: closes hanging off the assets this restore
+      created.
 
-      Do the delete and the post back to back. If a dashboard loads in between, the
-      provider refills the gap and the count comes back lower for that reason alone.
+      There is no gap to clear first, and that is why this step no longer opens with a
+      `DELETE`. The `ON CONFLICT (asset_id, date) DO NOTHING` has nothing to collide with on
+      an asset that did not exist a statement earlier. It still guards what it was written
+      for — a hand-authored bundle carrying one `(label, date)` twice keeps the first close —
+      and `backend_rust/tests/backup_test.rs::a_bundle_cannot_double_insert_one_asset_close`
+      is where that is pinned, not this instance.
 
    Each of b, c and d is a `mode=copy` restore, so the portfolio list keeps growing as you
    run them. That is expected, and it is not what these steps are checking.
@@ -481,11 +493,14 @@ instance to restore into.
    is pinned by a test, so it is not a hole to report.
 
    And c and d are not left to this page alone: both halves are pinned in
-   `backend_rust/tests/backup_test.rs` — `a_price_restore_fills_gaps_and_never_overwrites_an_existing_close`
-   (a stored date is neither overwritten nor counted, a gap is, and a row repeated inside
-   one bundle counts once) and `the_price_section_round_trips_byte_for_byte` (empty the
-   table, restore the file the export just produced, and every row comes back with its
-   decimals unrescaled).
+   `backend_rust/tests/backup_test.rs` — `a_bundle_cannot_double_insert_one_asset_close`
+   (a row repeated inside one bundle counts once and keeps the first close),
+   `a_bundle_price_fans_out_to_the_portfolio_that_holds_the_symbol` (one bundle row, one
+   close on each restored asset holding the label) and
+   `a_bundle_price_for_a_symbol_the_portfolio_does_not_hold_writes_nothing` (the count in c
+   is zero only when nothing holds the label), plus `the_price_section_round_trips_byte_for_byte`
+   (restore the file the export just produced, and every row comes back with its decimals
+   unrescaled).
 
 If step 2 or 4 disagrees with the preview you were shown, that is a defect in `plan_for`
 versus `apply` — the two must count the same rows by the same rule.
@@ -642,17 +657,17 @@ constants as if it were a check.
    - **The window ends today.** `stats_engine.rs:121` sets `end_date = Utc::now()` and the
      last point of the series is a live quote, so a comparison made across a market move
      or across a midnight boundary is not like for like. Take both readings in one sitting.
-   - **The price cache is shared and has no owner.** `historical_prices` carries no
-     `owner_id`, so a restore into the *same* instance sees the same bars and the
-     comparison is meaningful. A restore into a *fresh* instance has no bars at all until
-     the provider fills them, and the numbers will differ for that reason alone. To
-     compare across instances you must carry the bars: export with price history, restore
-     with `apply_prices=1` and `BACKUP_ALLOW_PRICE_RESTORE=1` (§4 step 6) — and remember
-     that writing those rows is one tenant writing market data every other tenant's dated
-     reports read, which is why the flag ships off. (Note which count belongs where: §4
-     step 6 posts back into the instance the bars were read from and so expects
-     `prices_inserted: 0`; it is a restore into a database with no bars for those symbols —
-     the case this bullet is about — that puts a number above zero.)
+   - **Closes belong to assets, not to the instance.** `asset_prices` is keyed by
+     `asset_id`, so the bars a restore writes belong to the assets it allocated — an instance
+     that already holds those symbols on *other* assets tells you nothing about them. A
+     restore into a *fresh* instance leaves its own assets with no bars until the provider
+     fills them, and the numbers will differ for that reason alone. To compare across
+     instances you must carry the bars: export with price history, restore with
+     `apply_prices=1` and `BACKUP_ALLOW_PRICE_RESTORE=1` (§4 step 6). The flag ships off
+     because a bundle can fill a restored portfolio's chart with whatever closes its author
+     typed — not because the rows are shared, which they are not since the split.
+     `prices_inserted` is one per bundle row per matching asset in both cases: §4 step 6 also
+     posts into a `mode=copy` restore, so it is the same arithmetic, not a different one.
 6. Record which figures you actually compared, and say that a human did it.
 
 ### 7. What this still does not prove
@@ -670,5 +685,7 @@ constants as if it were a check.
   pool-timeout half of `restore`'s `Lock` arm, for the reason given at the end of §5 — it
   is a `500` from the auth guard before the handler is ever reached, and no test can put a
   connection shortage in that gap on purpose.
-- **Price restore is a mitigation, not a model.** `historical_prices` has no `owner_id`;
-  the flag is what keeps one tenant from silently rewriting shared market data.
+- **Price restore is a mitigation, not a model.** `asset_prices` is keyed by `asset_id`, so
+  a restore writes the caller's own assets, not anyone else's — but it still writes price
+  history the caller did not record, and the flag is what keeps that a decision an operator
+  makes rather than a default.

@@ -464,9 +464,11 @@ caller.
 Preview again here if anything changed since step 2b — the preview is free, and it is the
 same call. Then restore with `apply_prices=true` and `BACKUP_ALLOW_PRICE_RESTORE=1`.
 
-The flag is off by default because `historical_prices` has no `owner_id`: a restore that
-writes it is one tenant writing market data every other tenant's dated reports read. The
-backend prints a `WARN` on every start with it on; that warning is the flag working.
+The flag is off by default because a restore that writes closes writes the restored
+portfolio's price history: `asset_prices` is keyed by `asset_id`, so those rows are the
+caller's own, but they are still history the caller did not record — whatever closes the
+bundle's author typed become the chart and the dated reports. The backend prints a `WARN` on
+every start with it on; that warning is the flag working.
 
 **Where the flag goes, and what it costs.** It is deliberately absent from
 `k8s/configmap.yaml`, so the deployed app has it off, and it is not a Secret value either —
@@ -510,14 +512,17 @@ measuring one thing, and two of them are expected to disagree:
   assets, transactions. `plan_for` counts them off the bundle and `apply` counts them off
   the inserts it made, and there is no `ON CONFLICT` on any of them. A difference here is a
   defect in `plan_for` versus `apply`, not a rounding error.
-- **`prices` vs `prices_inserted` legitimately differ, and usually do.** `plan_for` reports
-  `bundle.prices.len()` — how many bars the file carries. `apply` reports `rows_affected`
-  from inserts written `ON CONFLICT (symbol, date) DO NOTHING` — how many bars the database
-  did not already have. A second owner's restore conflicts with the bars the first owner
-  just wrote and reports fewer; re-posting the same bundle reports `0`, which is the correct
-  answer and not a failure. `docs/walkthrough.md` §4 step 6 says the same thing from the
-  other direction: on the instance the bars were read *from*, a price restore inserts zero,
-  by construction, and a count above zero there is the thing to investigate.
+- **`prices` vs `prices_inserted` differ for a designed reason, and only that reason
+  matters.** `plan_for` reports `bundle.prices.len()` — how many bars the file carries.
+  `apply` reports `rows_affected` from inserts into `asset_prices`, written once per **asset
+  it is creating** whose label matches the row's `symbol`, `ON CONFLICT (asset_id, date) DO
+  NOTHING`. The cutover mode is `copy`, so every asset is new and every `(asset_id, date)` is
+  new: `prices_inserted` is the file's rows times the assets holding each label — one per row
+  for a bundle carrying one asset of each symbol — and re-posting the bundle reports the same
+  number again rather than `0`, because the second restore allocates its own assets. A `0`
+  there means no restored asset held the label, which the preview warns about by count; the
+  only thing that makes the two numbers differ is a bundle carrying one `(label, date)` twice,
+  or a label several of the bundle's assets hold.
 
 So: `insert` vs `inserted` is a check. `prices` vs `prices_inserted` is information. Do not
 spend downtime-window minutes reconciling the second pair.
@@ -527,7 +532,7 @@ spend downtime-window minutes reconciling the second pair.
 Two baselines, and they are not the same thing:
 
 - **The bundle is the exact target** — for the tables a bundle carries. Portfolios, assets,
-  transactions, and `historical_prices` if you restored prices. Postgres was written from
+  transactions, and `asset_prices` (per restored asset) if you restored prices. Postgres was written from
   it, so those counts should match the bundle's, row for row.
 - **The audit's row-count block from step 1 is a lower bound.** It was taken while the app was
   still serving, so any table that grew between step 1 and step 3 grew into the lost window.
@@ -571,10 +576,13 @@ transports:
   Postgres it starts empty and grows as `POST /api/portfolios/<id>/sync-splits` runs, so its
   count means "how many of these assets have had a split sync since the cutover" and nothing
   more. A step-1 `split_sync` count has no relationship to it.
-- `historical_prices` is shared and has no owner, so it is only comparable if you exported
-  and restored prices, and it is only *equal* if nothing wrote a new bar in between — and
-  under `ON CONFLICT DO NOTHING` several owners' bundles can carry the same bars, so the
-  restore's own `prices_inserted` is the number that will differ (step 5).
+- `asset_prices` is keyed by `asset_id`, so a whole-table count is not the thing to compare:
+  it also counts every other asset's history. Count the restored portfolios' own rows
+  (`select count(*) from asset_prices where asset_id in (select id from assets where
+  portfolio_id = any(array[...]))` using the ids the restore returned), and compare that with
+  the restore's own `prices_inserted` (step 5). It is only *equal* if nothing fetched a new
+  bar for those assets in between, which is exactly why the restore reports the number it
+  wrote rather than the number the table holds.
 - Then compare a report, not just a count: `GET /api/portfolios/<id>/tax-summary` for one
   portfolio must reproduce the pre-cutover realized-P&L figure. `docs/walkthrough.md` §6
   covers the performance endpoint, and says plainly which of its four figures are

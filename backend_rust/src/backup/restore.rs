@@ -17,7 +17,7 @@
 //! every insert and every delete commits together or not at all.
 
 use crate::backup::export::{DbFailure, classify};
-use crate::backup::{BackupConfig, Bundle};
+use crate::backup::{BackupConfig, Bundle, label_fan_out};
 use crate::db::DbPool;
 use crate::services::identity::normalise_mic;
 use serde::Serialize;
@@ -105,9 +105,30 @@ pub async fn plan_for(
             .push("replace also clears the split-sync throttle rows for your assets".to_string());
     }
     if !bundle.prices.is_empty() {
+        // What `apply` does with the section, in the user's terms: a `prices[]` row names
+        // a label, and the row lands on every asset of theirs holding that label. It used
+        // to say the opposite — "shared market data, not your data" — which was true of
+        // the shared table and is false of per-asset closes.
         warnings.push(
-            "this bundle carries price history; it is shared market data, not your data".into(),
+            "this bundle carries price history: each close is written to every restored \
+             asset holding its label"
+                .into(),
         );
+        // A close whose label no asset in the bundle holds is dropped rather than
+        // written, and the plan's `prices` counts the file's rows, so without this the
+        // number would promise rows the restore will not write.
+        let held = label_fan_out(bundle);
+        let dropped = bundle
+            .prices
+            .iter()
+            .filter(|p| !held.contains_key(&p.symbol.to_uppercase()))
+            .count();
+        if dropped > 0 {
+            warnings.push(format!(
+                "{dropped} price row(s) name a symbol no restored asset holds, so each is \
+                 dropped rather than written"
+            ));
+        }
     }
 
     Ok(Plan {
