@@ -19,6 +19,7 @@
 use backend_rust::agent::protocol::{Proposal, ProposalAsset, ProposalTx, Target};
 use backend_rust::agent::staging;
 use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
+use backend_rust::services::identity_preview::{resolve_batch, ItemRequest};
 use rust_decimal::Decimal;
 use serde_json::json;
 use sqlx::Connection as _;
@@ -953,4 +954,106 @@ async fn a_staged_apply_stores_the_asset_when_nothing_resolves() {
         .await
         .unwrap();
     assert_eq!(n, 0, "nothing was resolved, so nothing is recorded as resolved");
+}
+
+#[tokio::test]
+async fn approve_re_resolves_only_the_rows_that_were_unverified() {
+    // The second chance, without re-asking anything already answered. The first asset
+    // resolved at stage time, so its stage-time provider symbol must survive even though
+    // the apply-time resolver would answer differently. The second came back unverified, so
+    // it is asked again and records the apply-time answer.
+    let (pool, user) = db_with_user("apply_reresolve").await;
+    let portfolio = owned_portfolio(&pool, user).await;
+
+    let proposal = Proposal {
+        target: Target::Existing { portfolio_id: portfolio },
+        assets: vec![
+            asset_with_isin(
+                "RESOLVED",
+                "IE00B4L5Y983",
+                vec![tx("BUY", "2024-03-01", "1", "1", "0")],
+            ),
+            asset_with_isin(
+                "UNVERIFIED",
+                "US0378331005",
+                vec![tx("BUY", "2024-03-02", "1", "1", "0")],
+            ),
+        ],
+    };
+
+    let stage_resolver = FakeResolver::new(vec![
+        (
+            vec!["IE00B4L5Y983"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "RESOLVED.STAGE".into(),
+                ticker: None,
+                name: None,
+                security_type: None,
+            },
+        ),
+        (vec!["US0378331005"], ResolveOutcome::ProviderDown),
+    ]);
+    let items = vec![
+        ItemRequest {
+            client_ref: "RESOLVED".into(),
+            isin: "IE00B4L5Y983".into(),
+            exchange: String::new(),
+        },
+        ItemRequest {
+            client_ref: "UNVERIFIED".into(),
+            isin: "US0378331005".into(),
+            exchange: String::new(),
+        },
+    ];
+    let batch = resolve_batch(&pool, &stage_resolver, &items).await.unwrap();
+    assert_eq!(batch.resolved, 1);
+    assert_eq!(batch.unverified, 1);
+
+    let staged = staging::stage_with_resolution(&pool, user, &proposal, 60, Some(&batch))
+        .await
+        .unwrap();
+    assert!(staging::approve(&pool, user, &staged.handle).await.unwrap());
+
+    let apply_resolver = FakeResolver::new(vec![
+        (
+            vec!["IE00B4L5Y983"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "RESOLVED.RESOLVED".into(),
+                ticker: None,
+                name: None,
+                security_type: None,
+            },
+        ),
+        (
+            vec!["US0378331005"],
+            ResolveOutcome::Resolved {
+                provider_symbol: "UNVERIFIED.RESOLVED".into(),
+                ticker: None,
+                name: None,
+                security_type: None,
+            },
+        ),
+    ]);
+
+    let out = staging::apply_with_resolver(&pool, user, &staged.handle, &apply_resolver)
+        .await
+        .unwrap();
+    assert_eq!(out.transaction_count, 2);
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.symbol, i.provider_symbol
+           FROM asset_pricing_identity i
+           JOIN assets a ON a.id = i.asset_id
+          ORDER BY a.symbol",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("RESOLVED".to_string(), "RESOLVED.STAGE".to_string()),
+            ("UNVERIFIED".to_string(), "UNVERIFIED.RESOLVED".to_string()),
+        ]
+    );
 }

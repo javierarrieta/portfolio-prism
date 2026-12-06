@@ -54,6 +54,7 @@ use crate::engines::stats_engine::StatsEngine;
 use crate::engines::tax_engine::TaxLotEngine;
 use crate::services::currency_service::CurrencyService;
 use crate::services::identity::IdentityResolver;
+use crate::services::identity_preview::{resolve_batch, BatchError, ItemRequest};
 use std::sync::Arc;
 
 /// One row of `list_transactions`, in the order the SELECT lists its columns.
@@ -287,8 +288,42 @@ impl AgentServer {
             }
         };
 
-        match staging::stage(&self.pool, self.user.id, &proposal, self.ttl_minutes)
-            .await
+        // Resolution happens here, at stage time, so the preview a human approves shows
+        // what each row resolved to (§6). The proposal carries no venue, so every item asks
+        // with an empty exchange — `normalise_mic` treats empty as "no venue". A provider
+        // that is down does not refuse the batch: it stages every row as unverified. The
+        // same is true of an identity table this request could not read; see the comment in
+        // `stage_with_resolution`.
+        let items: Vec<ItemRequest> = proposal
+            .assets
+            .iter()
+            .map(|a| ItemRequest {
+                client_ref: a.symbol.clone(),
+                isin: a.isin.clone().unwrap_or_default(),
+                exchange: String::new(),
+            })
+            .collect();
+        let resolution = match resolve_batch(&self.pool, self.identity.as_ref(), &items).await {
+            Ok(batch) => Some(batch),
+            // A database read failure is not a reason to refuse the batch the database is
+            // otherwise about to write: fall back to no resolution, exactly as a caller that
+            // supplied no resolver would. The other two arms cannot arise once `validate`
+            // has accepted the proposal (at most 50 assets, below `MAX_ITEMS`; empty venues
+            // normalise to `None`), and both degrade the same way rather than panic because
+            // `stage_with_resolution` is about to answer the document's real problem anyway.
+            Err(BatchError::Database)
+            | Err(BatchError::TooManyItems { .. })
+            | Err(BatchError::InvalidExchange { .. }) => None,
+        };
+
+        match staging::stage_with_resolution(
+            &self.pool,
+            self.user.id,
+            &proposal,
+            self.ttl_minutes,
+            resolution.as_ref(),
+        )
+        .await
         {
             Ok(s) => Ok(ok(json!({
                 "handle": s.handle,

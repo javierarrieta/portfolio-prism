@@ -26,6 +26,7 @@ use crate::db_types::{is_canonical_decimal, MAX_DECIMAL_SCALE};
 use crate::models::TxType;
 use crate::services::assets::Resolution;
 use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery};
+use crate::services::identity_preview::{BatchResult, ItemOutcome, ProviderStatus};
 
 /// Rows per staged batch. A real batch is 20-40 rows; 500 is a full history for a large
 /// portfolio, and it bounds the JSONB row and the preview.
@@ -510,6 +511,13 @@ fn asset_money_range(asset: &ProposalAsset) -> serde_json::Map<String, Value> {
 }
 
 pub fn render_preview(proposal: &Proposal) -> Value {
+    render_preview_with_resolution(proposal, None)
+}
+
+fn render_preview_with_resolution(
+    proposal: &Proposal,
+    resolution: Option<&BatchResult>,
+) -> Value {
     let total_tx: usize = proposal.assets.iter().map(|a| a.transactions.len()).sum();
 
     let shown: Vec<Value> = proposal
@@ -587,12 +595,88 @@ pub fn render_preview(proposal: &Proposal) -> Value {
         money.insert("fee_max".into(), json!(max));
     }
 
-    json!({
+    let mut preview = json!({
         "target": target,
         "assets": shown,
         "totals": {"assets": proposal.assets.len(), "transactions": total_tx, "money": Value::Object(money)},
         "warnings": warnings,
-    })
+    });
+
+    if let Some(batch) = resolution {
+        // What each row resolved to, in the preview rather than after the approval: the
+        // reviewer must see what the importer sees (§6). Per item, because a provider that
+        // failed on three rows did not fail on the other fifty-seven.
+        preview["resolution"] = serde_json::json!(batch.items.iter().map(|r| serde_json::json!({
+            "client_ref": r.client_ref,
+            "kind": kind_of(&r.outcome),
+            "provider_symbol": provider_symbol_of(&r.outcome),
+            "rule": rule_of(&r.outcome),
+            "candidates": candidates_of(&r.outcome),
+        })).collect::<Vec<_>>());
+        preview["resolution_summary"] = serde_json::json!({
+            "resolved": batch.resolved,
+            "unverified": batch.unverified,
+            "provider_status": status_str(batch.provider_status),
+        });
+    }
+
+    preview
+}
+
+/// The wire word for one [`ItemOutcome`], the vocabulary §4.1 gives the preview.
+fn kind_of(outcome: &ItemOutcome) -> &'static str {
+    match outcome {
+        ItemOutcome::Resolved { .. } => "resolved",
+        ItemOutcome::Ambiguous { .. } => "ambiguous",
+        ItemOutcome::NoUniversalId => "no_universal_id",
+        ItemOutcome::UnknownSymbol => "unknown_symbol",
+        ItemOutcome::ProviderDown => "provider_down",
+        ItemOutcome::RateLimited { .. } => "rate_limited",
+    }
+}
+
+/// The provider's spelling of the listing, present only when a row resolved.
+fn provider_symbol_of(outcome: &ItemOutcome) -> Option<&str> {
+    match outcome {
+        ItemOutcome::Resolved { provider_symbol, .. } => Some(provider_symbol),
+        _ => None,
+    }
+}
+
+/// The rule that produced the answer, present only when a row resolved.
+fn rule_of(outcome: &ItemOutcome) -> Option<&'static str> {
+    match outcome {
+        ItemOutcome::Resolved { rule, .. } => Some(rule),
+        _ => None,
+    }
+}
+
+/// The listings a human has to choose between, present only for an ambiguous row.
+fn candidates_of(outcome: &ItemOutcome) -> Option<Vec<Value>> {
+    match outcome {
+        ItemOutcome::Ambiguous { candidates } => Some(
+            candidates
+                .iter()
+                .map(|c| {
+                    json!({
+                        "provider_symbol": c.provider_symbol,
+                        "exch_code": c.exch_code,
+                        "name": c.name,
+                    })
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// The provider's aggregate state for the whole batch, in the preview's vocabulary.
+fn status_str(status: ProviderStatus) -> &'static str {
+    match status {
+        ProviderStatus::Ok => "ok",
+        ProviderStatus::RateLimited => "rate_limited",
+        ProviderStatus::Down => "down",
+    }
 }
 
 /// A batch that has been persisted and can be approved.
@@ -629,7 +713,21 @@ fn new_handle() -> Result<String, StageError> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Persist a proposal as a batch awaiting approval.
+/// Persist a proposal as a batch awaiting approval, with no resolution supplied.
+///
+/// [`stage_with_resolution`] with `None` — kept as a one-line wrapper so every caller that
+/// stages without asking a provider (and every test of that path) keeps its shape.
+pub async fn stage(
+    pool: &PgPool,
+    user_id: i64,
+    proposal: &Proposal,
+    ttl_minutes: i64,
+) -> Result<Staged, StageError> {
+    stage_with_resolution(pool, user_id, proposal, ttl_minutes, None).await
+}
+
+/// Persist a proposal as a batch awaiting approval, carrying the resolution the caller
+/// computed before it arrived here.
 ///
 /// One transaction, doing four things: refuse if the document is wrong, refuse if the user
 /// already has too many pending batches or too many portfolios, sweep the ones that have
@@ -638,11 +736,19 @@ fn new_handle() -> Result<String, StageError> {
 /// to be answered by something, and the honest answer is "the next time this user stages".
 /// A user who never stages again keeps their rows; that is stated in the spec rather than
 /// papered over.
-pub async fn stage(
+///
+/// `resolution` is the stage-time identity pre-pass's output, already rendered into the
+/// preview by the caller's provider. It is an `Option` because the caller may have none to
+/// offer — a provider outage at stage time, or an identity table this request could not
+/// read — and its absence is never a reason to refuse the batch: a batch that cannot be
+/// staged because the provider is down is the outage the import column (§7) exists to
+/// prevent. `None` therefore means "no resolution to record", not "resolution failed".
+pub async fn stage_with_resolution(
     pool: &PgPool,
     user_id: i64,
     proposal: &Proposal,
     ttl_minutes: i64,
+    resolution: Option<&BatchResult>,
 ) -> Result<Staged, StageError> {
     validate(proposal).map_err(StageError::Rejected)?;
 
@@ -666,7 +772,7 @@ pub async fn stage(
     }
 
     let payload = serde_json::to_value(proposal).map_err(|_| StageError::Database)?;
-    let preview = render_preview(proposal);
+    let preview = render_preview_with_resolution(proposal, resolution);
     let preview_bytes = serde_json::to_string(&preview).map_err(|_| StageError::Database)?;
     if preview_bytes.len() > MAX_PREVIEW_BYTES {
         // Unreachable for a payload that passed `validate`, because the preview is bounded
@@ -1313,19 +1419,25 @@ pub async fn apply_with_resolver(
 
 /// What the provider knows about the identity of each asset in one stored proposal.
 ///
-/// Reads the payload without a transaction, on purpose: this runs before `apply_with_resolver`
-/// takes the row lock, the per-user advisory lock and one of five pooled connections, and the
-/// point of the whole pre-pass is that the network calls do not happen inside those. The read
-/// is therefore advisory — the in-transaction read remains the authority for status and
-/// content, and anything this pass gets wrong or misses costs a resolution and nothing else.
+/// Reads the payload and the stored preview without a transaction, on purpose: this runs
+/// before `apply_with_resolver` takes the row lock, the per-user advisory lock and one of
+/// five pooled connections, and the point of the whole pre-pass is that the network calls do
+/// not happen inside those. The read is therefore advisory — the in-transaction read remains
+/// the authority for status and content, and anything this pass gets wrong or misses costs a
+/// resolution and nothing else.
+///
+/// A batch staged after Task 6 already carries per-row outcomes in its preview. Those rows
+/// that came back resolved at stage time are used as-is — the human approved that answer, and
+/// approving must not re-ask a provider about it — while only the rows that came back
+/// unverified (or a batch staged before any resolution was stored) are asked again here.
 ///
 /// Resolved as one batch, not one call per asset: `IdentityResolver::resolve_many` chunks the
 /// request itself (ten ISINs anonymous, a hundred with a key), which is the only way a full
 /// import fits inside OpenFIGI's rate limit.
 ///
-/// Returns an empty map when the payload cannot be read or parsed, the batch has no ISINs, or
-/// nothing resolved. All three are the same answer — `apply` will write every asset
-/// identity-less — and all three are non-fatal by §7's import column: a provider outage must
+/// Returns an empty map when the batch cannot be read or parsed, the batch has no ISINs, or
+/// nothing resolves. All of those are the same answer — `apply` will write the affected
+/// assets identity-less — and all are non-fatal by §7's import column: a provider outage must
 /// not turn into a create outage.
 async fn pre_resolve(
     pool: &PgPool,
@@ -1333,15 +1445,15 @@ async fn pre_resolve(
     handle: &str,
     resolver: &dyn IdentityResolver,
 ) -> HashMap<(String, Option<String>), Resolution> {
-    let payload: Option<Value> = match sqlx::query_scalar(
-        "SELECT payload FROM agent_staged_batch WHERE handle = $1 AND user_id = $2",
+    let row: Option<(Value, Value)> = match sqlx::query_as(
+        "SELECT payload, preview FROM agent_staged_batch WHERE handle = $1 AND user_id = $2",
     )
     .bind(handle)
     .bind(user_id)
     .fetch_optional(pool)
     .await
     {
-        Ok(payload) => payload,
+        Ok(row) => row,
         Err(e) => {
             // A batch this pass cannot read is one `apply` is about to answer properly, with
             // `NotFound`, `NotApproved` or `Database` from inside the transaction. Answering
@@ -1350,28 +1462,61 @@ async fn pre_resolve(
             return HashMap::new();
         }
     };
-    let Some(payload) = payload else {
+    let Some((payload, preview)) = row else {
         return HashMap::new();
     };
     let Ok(proposal) = serde_json::from_value::<Proposal>(payload) else {
         return HashMap::new();
     };
 
-    // Deduplicated by key, in document order, so a statement that names one fund twice asks
-    // about it once. `resolve_many` answers one outcome per query, in order.
-    let mut keys: Vec<(String, Option<String>)> = Vec::new();
-    for pa in &proposal.assets {
-        if let Some(key) = asset_key(pa)
-            && !keys.contains(&key)
+    // The stage-time outcomes, one per asset in document order. `stage_import` builds one
+    // `ItemRequest` per proposal asset, in order, and `resolve_batch` answers one
+    // `ItemResult` per request in the same order, so the stored array and this asset list
+    // line up by position. Matching by `client_ref` (the asset's symbol) would be wrong
+    // here: `validate` does not refuse two assets naming one symbol, while the array
+    // alignment is exact.
+    let stored: Vec<StoredResolution> = preview
+        .get("resolution")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(parse_stored_resolution).collect())
+        .unwrap_or_default();
+
+    let mut resolutions = HashMap::new();
+    // The keys still to ask about, deduplicated in document order, so a statement that names
+    // one fund twice asks about it once. `resolve_many` answers one outcome per query, in
+    // order.
+    let mut ask: Vec<(String, Option<String>)> = Vec::new();
+
+    for (i, pa) in proposal.assets.iter().enumerate() {
+        let Some(key) = asset_key(pa) else {
+            continue;
+        };
+        if let Some(s) = stored.get(i)
+            && s.kind == "resolved"
+            && let (Some(provider_symbol), Some(source)) = (&s.provider_symbol, s.source)
         {
-            keys.push(key);
+            // Use the stage-time answer, exactly as the human saw it. The provider is the
+            // apply-time resolver's own name, because the preview records the rule and the
+            // symbol but not which adapter produced them (§4.1); this deployment has one
+            // adapter, so the two cannot drift.
+            resolutions.insert(
+                key,
+                Resolution {
+                    provider: resolver.provider().to_string(),
+                    provider_symbol: provider_symbol.clone(),
+                    source,
+                },
+            );
+        } else if !ask.contains(&key) {
+            ask.push(key);
         }
     }
-    if keys.is_empty() {
-        return HashMap::new();
+
+    if ask.is_empty() {
+        return resolutions;
     }
 
-    let queries: Vec<ResolveQuery<'_>> = keys
+    let queries: Vec<ResolveQuery<'_>> = ask
         .iter()
         .map(|(isin, mic)| ResolveQuery {
             isin,
@@ -1380,30 +1525,55 @@ async fn pre_resolve(
         .collect();
     let outcomes = resolver.resolve_many(&queries).await;
 
-    keys.into_iter()
-        .zip(outcomes)
-        .filter_map(|(key, outcome)| {
-            let ResolveOutcome::Resolved { provider_symbol, .. } = outcome else {
-                // Every other row of §7's taxonomy means "no identity to store": ambiguous,
-                // unknown, no universal id, provider down, rate-limited. None of them is a
-                // reason to refuse the write.
-                return None;
-            };
-            let source = if key.1.is_some() {
-                "isin+venue"
-            } else {
-                "isin-unique"
-            };
-            Some((
-                key,
-                Resolution {
-                    provider: resolver.provider().to_string(),
-                    provider_symbol,
-                    source,
-                },
-            ))
-        })
-        .collect()
+    for (key, outcome) in ask.into_iter().zip(outcomes) {
+        let ResolveOutcome::Resolved { provider_symbol, .. } = outcome else {
+            // Every other row of §7's taxonomy means "no identity to store": ambiguous,
+            // unknown, no universal id, provider down, rate-limited. None of them is a
+            // reason to refuse the write.
+            continue;
+        };
+        let source = if key.1.is_some() {
+            "isin+venue"
+        } else {
+            "isin-unique"
+        };
+        resolutions.insert(
+            key,
+            Resolution {
+                provider: resolver.provider().to_string(),
+                provider_symbol,
+                source,
+            },
+        );
+    }
+
+    resolutions
+}
+
+/// One row of the preview's stored `resolution` array, narrowed to what apply needs.
+struct StoredResolution {
+    kind: String,
+    provider_symbol: Option<String>,
+    source: Option<&'static str>,
+}
+
+/// Parse a stored resolution row, tolerating the fields apply does not need.
+fn parse_stored_resolution(value: &Value) -> Option<StoredResolution> {
+    let kind = value.get("kind")?.as_str()?;
+    let provider_symbol = value
+        .get("provider_symbol")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let source = value.get("rule").and_then(Value::as_str).map(|rule| match rule {
+        "human" => "human",
+        "isin+venue" => "isin+venue",
+        _ => "isin-unique",
+    });
+    Some(StoredResolution {
+        kind: kind.to_string(),
+        provider_symbol,
+        source,
+    })
 }
 
 /// The identity of one staged asset, as both the pre-pass and `resolve_asset` spell it.

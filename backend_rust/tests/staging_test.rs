@@ -14,6 +14,8 @@ use backend_rust::agent::protocol::{Proposal, ProposalAsset, ProposalTx, Target}
 use backend_rust::agent::staging::{self, ApplyError, StageError, ValidationError, MAX_ASSETS_PER_BATCH,
                                    MAX_PORTFOLIOS_PER_USER, MAX_PREVIEW_BYTES,
                                    MAX_TRANSACTIONS_PER_BATCH};
+use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
+use backend_rust::services::identity_preview::{resolve_batch, ItemRequest};
 use chrono::{Duration, Utc};
 
 mod common;
@@ -246,6 +248,48 @@ fn a_maximum_size_batch_still_fits_the_preview_budget() {
     );
     staging::validate(&big).expect("the maximum batch must validate");
     let bytes = serde_json::to_string(&staging::render_preview(&big)).unwrap();
+    assert!(
+        bytes.len() <= MAX_PREVIEW_BYTES,
+        "preview is {} bytes, budget is {MAX_PREVIEW_BYTES}",
+        bytes.len()
+    );
+}
+
+#[tokio::test]
+async fn a_maximum_size_batch_with_resolution_still_fits_the_preview_budget() {
+    // The same claim, on the new path: `stage_import` always attaches a resolution now, so
+    // the largest batch `validate` admits must still fit the budget with fifty per-row
+    // outcomes on it, not only with none.
+    let (pool, user) = db_with_user("stage_max_resolution").await;
+    let big = proposal(
+        (0..MAX_ASSETS_PER_BATCH)
+            .map(|i| {
+                asset(
+                    &format!("SYMBOL{i:03}"),
+                    (0..10)
+                        .map(|j| tx("BUY", &format!("2024-01-{:02}", (j % 28) + 1), "1.5", "82.3400", "0.00"))
+                        .collect(),
+                )
+            })
+            .collect(),
+    );
+    staging::validate(&big).expect("the maximum batch must validate");
+
+    let items: Vec<ItemRequest> = (0..MAX_ASSETS_PER_BATCH)
+        .map(|i| ItemRequest {
+            client_ref: format!("SYMBOL{i:03}"),
+            isin: "IE00B4L5Y983".into(),
+            exchange: String::new(),
+        })
+        .collect();
+    let batch = resolve_batch(&pool, &FakeResolver::always(ResolveOutcome::ProviderDown), &items)
+        .await
+        .unwrap();
+
+    let staged = staging::stage_with_resolution(&pool, user, &big, 60, Some(&batch))
+        .await
+        .unwrap();
+    let bytes = serde_json::to_string(&staged.preview).unwrap();
     assert!(
         bytes.len() <= MAX_PREVIEW_BYTES,
         "preview is {} bytes, budget is {MAX_PREVIEW_BYTES}",
@@ -787,4 +831,61 @@ fn revalidation_can_only_ever_report_a_document_error() {
             "stage and apply must agree on the code for {case:?}"
         );
     }
+}
+
+// --- resolution at stage time --------------------------------------------------------
+
+/// A proposal targeting an existing portfolio and carrying one ISIN-bearing asset.
+fn existing_proposal(pid: i64, symbol: &str, isin: &str) -> Proposal {
+    Proposal {
+        target: Target::Existing { portfolio_id: pid },
+        assets: vec![serde_json::from_value(serde_json::json!({
+            "symbol": symbol,
+            "asset_type": "ETF",
+            "isin": isin,
+            "transactions": [
+                {"type": "BUY", "date": "2024-03-01", "quantity": "1", "price": "1", "fee": "0"}
+            ]
+        }))
+        .unwrap()],
+    }
+}
+
+#[tokio::test]
+async fn staging_with_the_provider_down_still_stages_and_says_so() {
+    // The behaviour change §6 names: staging acquired a provider dependency, and it must not
+    // acquire a refusal. Every row says unverified; the batch exists and is approvable.
+    let (pool, uid) = db_with_user("stage-down").await;
+    let pid = common::seed_portfolio(&pool, uid, "P", "EUR").await;
+    let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
+    let items = vec![ItemRequest {
+        client_ref: "a".into(),
+        isin: "IE00BK5BZW84".into(),
+        exchange: "XETR".into(),
+    }];
+    let batch = resolve_batch(&pool, &resolver, &items).await.unwrap();
+    let staged = staging::stage_with_resolution(
+        &pool,
+        uid,
+        &existing_proposal(pid, "a", "IE00BK5BZW84"),
+        30,
+        Some(&batch),
+    )
+    .await
+    .unwrap();
+
+    let (preview,): (serde_json::Value,) =
+        sqlx::query_as("SELECT preview FROM agent_staged_batch WHERE handle = $1")
+            .bind(&staged.handle)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let rows = preview["resolution"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], serde_json::json!("provider_down"));
+    assert_eq!(rows[0]["client_ref"], serde_json::json!("a"));
+    assert_eq!(
+        preview["resolution_summary"]["provider_status"],
+        serde_json::json!("down")
+    );
 }
