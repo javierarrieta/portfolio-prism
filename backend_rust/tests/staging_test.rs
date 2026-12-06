@@ -964,8 +964,8 @@ async fn a_batch_whose_rows_are_all_ambiguous_stages_with_a_bounded_preview() {
     //
     // 22,850 B is where `MAX_PREVIEW_BYTES` (24 KB) comes from. The same three shapes with no
     // resolution on them at all are 7,882 / 9,432 / 14,153 B, and that last one is why the
-    // cap moved rather than stayed at 16 KB: it was already 4% from refusing a legal batch
-    // before the resolution array existed.
+    // cap moved rather than stayed at 16 KB: it was already 13.6% under it, close to refusing
+    // a legal batch before the resolution array existed.
     let (pool, user) = db_with_user("stage_ambiguous_cap").await;
     let big = proposal((0..MAX_ASSETS_PER_BATCH).map(asset_at_the_legal_maximum).collect());
     staging::validate(&big).expect("the maximum-legal batch must validate");

@@ -220,16 +220,29 @@ pub async fn update_asset(
     // would refuse: a bad check digit (400) and an ISIN a *different* asset in the same
     // portfolio already carries (409). Both run before anything is written, so a refusal is a
     // no-op, and both run before the resolve, so a refusal spends no provider request. The
-    // collision read excludes this asset: re-sending the ISIN it already carries is not a
-    // collision with itself.
-    if let Some(isin) = &body_isin {
-        if !is_valid_isin(isin) {
-            return Err(WriteError::IsinInvalid.into());
-        }
+    // check digit is only asked about when the body brought an ISIN — a stored one was checked
+    // by the write that put it there.
+    if let Some(isin) = &body_isin
+        && !is_valid_isin(isin)
+    {
+        return Err(WriteError::IsinInvalid.into());
+    }
+
+    // The collision read tests the **effective pair**, not the fields the body happened to
+    // mention, because the identity is `(isin, exchange)` and a PATCH can complete it from
+    // either side. A venue-only edit is the case that mattered: with A = (ISIN X, XETR) and
+    // B = (ISIN X, XAMS) side by side — legal, one ISIN legitimately at two venues —
+    // `PATCH B {"exchange":"XETR"}` used to write the venue with no check at all and leave two
+    // assets for one instrument at one venue, the split cost basis the predicate exists to
+    // prevent, and two `known_identities` rows for one key with an arbitrary winner. The read
+    // excludes this asset, so re-stating a row's own pair is still not a collision with itself.
+    // A body naming neither field (currency only) changes no pair, so it spends no check and no
+    // provider request; an asset with no ISIN anywhere in the pair has nothing to collide with.
+    if !effective_isin.is_empty() && (body_isin.is_some() || body_exchange.is_some()) {
         crate::services::assets::ensure_isin_free(
             pool.inner(),
             portfolio_id,
-            isin,
+            &effective_isin,
             effective_exchange.as_deref(),
             Some(asset_id),
         )

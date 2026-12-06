@@ -315,8 +315,9 @@ Twelve backend gates in `AGENTS.md`'s order, plus:
 - **The preview byte budget is a backstop now, not a client-fit guarantee.** This slice added a
   per-asset resolution array to the staging preview, and `MAX_PREVIEW_BYTES` moved from 16 KB to 24 KB
   to carry it. The measurements behind that move: the largest legal preview with **no** resolution on
-  it was already 14,153 B against the old 16 KB cap — about 4% from refusing a legal batch before this
-  slice existed — and the largest legal preview with resolution is 22,850 B, which is above the
+  it was already 14,153 B against the old 16 KB cap — 13.6% under it, so it was already close to
+  refusing a legal batch before this slice existed — and the largest legal preview with resolution is
+  22,850 B, which is above the
   client's 20 KB truncation threshold. No value of the constant holds both properties any more, so the
   cap is now the guard against a future preview field that nothing bounds, and a preview past 20 KB
   says so as the first entry in `warnings` instead of being silently truncated in the middle. This is

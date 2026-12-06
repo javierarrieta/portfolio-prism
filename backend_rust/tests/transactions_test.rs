@@ -438,6 +438,47 @@ async fn an_isin_another_asset_in_the_portfolio_already_carries_is_a_409() {
 }
 
 #[rocket::async_test]
+async fn a_venue_only_patch_that_moves_an_asset_onto_a_taken_pair_is_a_409() {
+    // The collision read used to run only `if let Some(isin) = &body_isin`, so a body naming
+    // just the venue wrote the venue with no check at all. `ensure_isin_free` deliberately lets
+    // one ISIN sit at two venues — (X, XETR) and (X, XAMS) are two instruments — so this body is
+    // exactly how (X, XETR) ends up stored twice: two assets for one instrument at one venue,
+    // the split cost basis the predicate exists to prevent, and two `known_identities` rows for
+    // one key with an arbitrary winner. **The mutation this test fails on**: putting the guard
+    // back under `if let Some(isin) = &body_isin` (or passing it `body_exchange` instead of the
+    // effective venue) answers 200 here and stores XETR.
+    let (pool, uid) = db_with_user("patch-venue-collision").await;
+    let pid = seed_portfolio(&pool, uid, "Patch Venue Collision", "EUR").await;
+    common::seed_asset_identity(&pool, pid, "VWCE", "Vanguard", Some("IE00BK5BZW84"), Some("XETR")).await;
+    let bid = common::seed_asset_identity(&pool, pid, "GTQ1", "Invesco", Some("IE00BK5BZW84"), Some("XAMS")).await;
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool.clone(), uid, FakeResolver::always(resolved("SHOULD-NOT-BE-STORED")))
+    ).await.unwrap();
+
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{bid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "exchange": "XETR"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), Status::Conflict, "the effective pair (IE00BK5BZW84, XETR) is taken");
+
+    let (isin, exchange, currency) = stored_asset(&pool, bid).await;
+    assert_eq!(exchange.as_deref(), Some("XAMS"), "the venue the body named was not written");
+    assert_eq!(isin.as_deref(), Some("IE00BK5BZW84"));
+    assert_eq!(currency, "USD", "a refused PATCH writes no field, not even the currency");
+    assert!(stored_identity(&pool, bid).await.is_none(),
+        "the guard runs before the resolve, so a refused edit spends no provider request");
+
+    // The same body naming the venue the row already carries is still an ordinary edit: the read
+    // excludes this asset, so an asset never collides with itself.
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{bid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "exchange": "XAMS"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), Status::Ok, "re-stating a row's own pair is not a collision");
+    assert_eq!(stored_asset(&pool, bid).await.1.as_deref(), Some("XAMS"));
+}
+
+#[rocket::async_test]
 async fn a_venue_only_patch_re_resolves_against_the_stored_isin() {
     // The body names no ISIN, and `resolve_for_pair` answers `None` for an empty one, so this
     // PATCH used to update `assets.exchange` and nothing else: the asset ended up claiming a

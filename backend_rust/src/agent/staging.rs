@@ -59,17 +59,21 @@ pub const DEFAULT_TTL_MINUTES: i64 = 60;
 ///
 /// **Twenty-four kilobytes, derived, not chosen.** Every field the preview carries is bounded
 /// by a `validate` cap — at most [`PREVIEW_ASSETS_SHOWN`] itemised assets, each of bounded
-/// symbol, name, ISIN, asset type, currency and decimal strings, plus one resolution row per
-/// asset in the batch, each of bounded size — so the document has a maximum, and the maximum
-/// was measured rather than estimated: **22,850 B** for 50 assets x 10 transactions with
-/// every field at its legal maximum and every row ambiguous. 24 KB is that number plus the
-/// envelope the tool result carries it in. The measurement is pinned by
-/// `a_batch_whose_rows_are_all_ambiguous_stages_with_a_bounded_preview`.
+/// symbol, name, ISIN, asset type, currency and decimal strings — **with one exception**:
+/// `provider_symbol` is provider output (`services/identity.rs`, `format!("{ticker}{suffix}")`)
+/// and `asset_pricing_identity.provider_symbol` is `TEXT` with no `CHECK`, so nothing caps its
+/// length. That is accepted, not fixed: real tickers are short, and a length cap on a provider
+/// string would be a feature decision rather than a bound. Every other field has a maximum —
+/// including one resolution row per asset in the batch, each of bounded size — so the document
+/// has a maximum, and the maximum was measured rather than estimated: **22,850 B** for 50
+/// assets x 10 transactions with every field at its legal maximum and every row ambiguous.
+/// 24 KB is that number plus the envelope the tool result carries it in. The measurement is
+/// pinned by `a_batch_whose_rows_are_all_ambiguous_stages_with_a_bounded_preview`.
 ///
 /// **It was 16 KB, and why it moved is the part worth keeping.** The old number was "pi
 /// truncates results over 20 KB by removing the middle, with room left for the envelope".
 /// The same measurement says the largest legal preview *with no resolution on it at all* is
-/// 14,153 B — already 4% under the old cap before this slice added a per-asset resolution
+/// 14,153 B — already 13.6% under the old cap before this slice added a per-asset resolution
 /// array, which costs ~6.8 KB at the maximum. The old cap was therefore already close to
 /// refusing a legal batch, and the resolution array made that likely rather than
 /// theoretical. No value of this constant can hold both properties now, because the largest
@@ -915,13 +919,14 @@ pub async fn stage_with_resolution(
     let preview_bytes = serde_json::to_string(&preview).map_err(|_| StageError::Database)?;
     if preview_bytes.len() > MAX_PREVIEW_BYTES {
         // A backstop, not a load-bearing check. Every field the preview carries is bounded
-        // by `validate` — which ran above, before anything was asked of a provider — and the
-        // maximum that produces was measured at 22,850 B against this 24 KB cap; see
-        // [`MAX_PREVIEW_BYTES`] for the arithmetic and for why the cap is no longer the
-        // client's own threshold. So this arm cannot be reached by a proposal `validate`
-        // admits. It stays a refusal rather than an assertion because the day a preview field
-        // is added that nothing bounds, the batch that carries it is one a human should not
-        // be asked to approve on a truncated preview.
+        // by `validate` — which ran above, before anything was asked of a provider — except
+        // `provider_symbol`, which the provider writes and nothing length-caps; see
+        // [`MAX_PREVIEW_BYTES`] for why that is accepted. The maximum the bounded fields
+        // produce was measured at 22,850 B against this 24 KB cap, and
+        // [`MAX_PREVIEW_BYTES`] also says why the cap is no longer the client's own threshold.
+        // So this arm cannot be reached by a proposal `validate` admits. It stays a refusal rather
+        // than an assertion because the day a preview field is added that nothing bounds, the batch
+        // that carries it is one a human should not be asked to approve on a truncated preview.
         return Err(StageError::Rejected(ValidationError::BatchTooLarge {
             what: "preview",
             given: preview_bytes.len(),
