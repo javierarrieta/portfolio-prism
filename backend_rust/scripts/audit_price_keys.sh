@@ -213,13 +213,29 @@ fx_rows=$(count "fx_rates rows expected" "
 # it: on a database with a pair-date conflict the migration refuses before writing anything,
 # so a row count and an `ok` would both be false. The detail of which pair-dates disagree is
 # the next section's job.
+#
+# The rule is the migration's, copied: compare as numbers, fall back to text only when a
+# close will not parse. `count(distinct close_price)` alone is textual and prints `100`
+# beside `100.0` as a conflict 0008 will not raise, and a false alarm here costs the same
+# deploy stop as a real one. Same shape as section 1 above, and for the same reason.
 fx_conflicts=$(count "conflicted pair-date groups" "
-  select count(*) from (
-      select 1
+  with pairs as (
+      select upper(substr(symbol, 1, 3)) as cur_from,
+             upper(substr(symbol, 4, 3)) as cur_to,
+             date, close_price,
+             case when pg_input_is_valid(close_price, 'numeric')
+                  then close_price::numeric end as close_numeric
         from historical_prices
        where upper(symbol) ~ '^[A-Z]{6}=X\$'
-       group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date
-      having count(distinct close_price) > 1) g")
+  )
+  select count(*) from (
+      select cur_from, cur_to, date
+        from pairs
+       group by cur_from, cur_to, date
+      having (count(*) filter (where close_numeric is null) > 0
+                  and count(distinct close_price) > 1)
+              or (count(*) filter (where close_numeric is null) = 0
+                      and count(distinct close_numeric) > 1)) g")
 if [ "$fx_conflicts" = "0" ]; then
   echo "ok   $fx FX-shaped row(s) over $fx_pairs distinct pair(s) become $fx_rows fx_rates row(s)"
   echo "     with the pair spelled in currency codes"
@@ -253,23 +269,35 @@ fi
 # a counterpart always exists, it is the other spelling's row — which is why the migration
 # compares values and why this is its own section rather than a note on the one above.
 if [ "$fx_conflicts" != "0" ]; then
-  echo "FOUND — $fx_conflicts pair-date(s) with more than one distinct close:"
-  q "select format('%s/%s %s: %s distinct closes: %s',
-                   upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date,
+  echo "FOUND — $fx_conflicts pair-date(s) whose spellings do not agree on one number:"
+  q "with pairs as (
+         select upper(substr(symbol, 1, 3)) as cur_from,
+                upper(substr(symbol, 4, 3)) as cur_to,
+                date, close_price,
+                case when pg_input_is_valid(close_price, 'numeric')
+                     then close_price::numeric end as close_numeric
+           from historical_prices
+          where upper(symbol) ~ '^[A-Z]{6}=X\$'
+     )
+     select format('%s/%s %s: %s distinct closes: %s',
+                   cur_from, cur_to, date,
                    count(distinct close_price),
                    string_agg(distinct quote_literal(close_price), ', '
                               order by quote_literal(close_price)))
-       from historical_prices
-      where upper(symbol) ~ '^[A-Z]{6}=X\$'
-      group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date
-     having count(distinct close_price) > 1
+       from pairs
+      group by cur_from, cur_to, date
+     having (count(*) filter (where close_numeric is null) > 0
+                 and count(distinct close_price) > 1)
+             or (count(*) filter (where close_numeric is null) = 0
+                     and count(distinct close_numeric) > 1)
       order by 1
       limit 10" | sed 's/^/    /'
   if [ "$fx_conflicts" -gt 10 ]; then
     echo "    (first 10 of $fx_conflicts)"
   fi
   echo "    0008 will refuse to apply. Decide which close is real per pair and date and"
-  echo "    delete the other row by hand, or make them agree."
+  echo "    delete the other row by hand, or make them agree. Two texts of one number are"
+  echo "    already agreement and are not listed here. Do not disable the check."
 else
   echo "ok   every pair-date has a single close across its spellings"
 fi
