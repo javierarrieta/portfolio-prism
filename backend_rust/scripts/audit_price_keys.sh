@@ -40,8 +40,10 @@
 #              rows that produces is reported, not assumed: two spellings of one pair-date
 #              collapse onto one key, so it is not the row count.
 #
-# Spellings that AGREE are not a conflict and are not counted: one value is what gets
-# written, so nothing is decided and nothing is lost.
+# Spellings that AGREE are not a conflict and are not counted — and agreement is numeric, not
+# textual: `100` and `100.0` are one value written two ways, one value is what gets written,
+# and nothing is decided. A close that will not parse as a number cannot be compared to
+# anything, so a group containing one is judged on its text and is printed.
 #
 # Exit codes, in the order a caller should read them:
 #   0  the report is complete, whatever it found. This is a preview, not a gate — a
@@ -92,15 +94,20 @@ count() { # label sql
 
 # --- 1. asset-date pairs priced more than one way ------------------------------------
 # The same rule the migration raises on, evaluated the same way: group the rows every claimed
-# spelling reaches by (asset, date) and count the distinct TEXT closes. A group printed here
-# is exactly a future `RAISE`, and the two cannot disagree about what a conflict is.
+# spelling reaches by (asset, date) and compare their closes **as numbers**. A group printed
+# here is exactly a future `RAISE`, and the two cannot disagree about what a conflict is.
+# `100` beside `100.0` is not one — same number, different text, and a deploy is not stopped
+# for a formatting difference. A close that does not parse as a number cannot be compared, so
+# any group containing one falls back to text and is printed.
 conflicts=$(count "conflicted asset-date pairs" "
   with claimed as (
       select a.id as asset_id, upper(a.symbol) as spelling from assets a
       union
       select i.asset_id, upper(i.provider_symbol) from asset_pricing_identity i
   ), matched as (
-      select c.asset_id, hp.date, hp.close_price
+      select c.asset_id, hp.date, hp.close_price,
+             case when pg_input_is_valid(hp.close_price, 'numeric')
+                  then hp.close_price::numeric end as close_numeric
         from claimed c
         join historical_prices hp on upper(hp.symbol) = c.spelling
   )
@@ -108,15 +115,20 @@ conflicts=$(count "conflicted asset-date pairs" "
       select asset_id, date
         from matched
        group by asset_id, date
-      having count(distinct close_price) > 1) g")
+      having (count(*) filter (where close_numeric is null) > 0
+                  and count(distinct close_price) > 1)
+              or (count(*) filter (where close_numeric is null) = 0
+                      and count(distinct close_numeric) > 1)) g")
 if [ "$conflicts" != "0" ]; then
-  echo "FOUND — $conflicts asset-date pair(s) with more than one distinct close:"
+  echo "FOUND — $conflicts asset-date pair(s) whose spellings do not agree on one number:"
   q "with claimed as (
          select a.id as asset_id, upper(a.symbol) as spelling from assets a
          union
          select i.asset_id, upper(i.provider_symbol) from asset_pricing_identity i
      ), matched as (
-         select c.asset_id, hp.date, hp.close_price
+         select c.asset_id, hp.date, hp.close_price,
+                case when pg_input_is_valid(hp.close_price, 'numeric')
+                     then hp.close_price::numeric end as close_numeric
            from claimed c
            join historical_prices hp on upper(hp.symbol) = c.spelling
      )
@@ -128,14 +140,18 @@ if [ "$conflicts" != "0" ]; then
        from matched m
        join assets a on a.id = m.asset_id
       group by m.asset_id, a.symbol, m.date
-     having count(distinct m.close_price) > 1
+     having (count(*) filter (where m.close_numeric is null) > 0
+                 and count(distinct m.close_price) > 1)
+             or (count(*) filter (where m.close_numeric is null) = 0
+                     and count(distinct m.close_numeric) > 1)
       order by m.asset_id, m.date
       limit 10" | sed 's/^/    /'
   if [ "$conflicts" -gt 10 ]; then
     echo "    (first 10 of $conflicts)"
   fi
   echo "    0008 will refuse to apply. Decide which close is real per asset and date and"
-  echo "    delete the other row by hand, or make them agree. Do not disable the check."
+  echo "    delete the other row by hand, or make them agree. Two texts of one number are"
+  echo "    already agreement and are not listed here. Do not disable the check."
 else
   echo "ok   every asset-date has a single close across its spellings"
 fi

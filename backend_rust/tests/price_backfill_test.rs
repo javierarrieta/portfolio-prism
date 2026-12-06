@@ -363,6 +363,110 @@ async fn case_variants_of_one_spelling_that_agree_become_one_row() {
 }
 
 #[tokio::test]
+async fn a_formatting_difference_is_one_number_and_the_provider_text_survives() {
+    // The rule is about the price, not the string. `close_price` is TEXT and nothing
+    // normalised it on the way in, so `100` and `100.0` are one close written by two writers
+    // — refusing on that would stop a deploy over a difference nobody can see on a report.
+    // What has to be stored is decided by D3: the provider spelling's text, which is also
+    // what a fresh fetch would have written.
+    let (name, mut conn) = db_at_0007("format_agree").await;
+    let user = seed_user(&mut conn).await;
+    let pid = seed_portfolio(&mut conn, user, "book").await;
+    let asset = seed_asset(&mut conn, pid, "SWDA").await;
+    seed_identity(&mut conn, asset, "SWDA.DE").await;
+    seed_price(&mut conn, "SWDA", "2024-01-02", "100").await;
+    seed_price(&mut conn, "SWDA.DE", "2024-01-02", "100.0").await;
+
+    apply_0008(&mut conn)
+        .await
+        .expect("two texts of one number are not a disagreement, and must not refuse");
+
+    assert_eq!(
+        asset_prices(&mut conn).await,
+        vec![(asset, "2024-01-02".to_string(), "100.0".to_string())],
+        "one row, carrying the provider spelling's text"
+    );
+
+    drop(conn);
+    cleanup(&name).await;
+}
+
+#[tokio::test]
+async fn fx_spellings_that_agree_as_numbers_become_one_row() {
+    // The same rule on the half with no label and no provider symbol: `EURUSD=X` and
+    // `eurusd=x` are one pair, and `1.10` against `1.100` is one rate.
+    let (name, mut conn) = db_at_0007("fx_format_agree").await;
+    seed_price(&mut conn, "EURUSD=X", "2024-01-02", "1.10").await;
+    seed_price(&mut conn, "eurusd=x", "2024-01-02", "1.100").await;
+
+    apply_0008(&mut conn)
+        .await
+        .expect("two texts of one rate are not a disagreement, and must not refuse");
+
+    assert_eq!(
+        fx_rates(&mut conn).await,
+        vec![(
+            "EUR".to_string(),
+            "USD".to_string(),
+            "2024-01-02".to_string(),
+            "1.10".to_string()
+        )],
+        "one pair row, and the guard after the insert must not call it stranded"
+    );
+
+    drop(conn);
+    cleanup(&name).await;
+}
+
+#[tokio::test]
+async fn a_close_that_is_not_a_number_refuses_on_any_difference() {
+    // The exception, and it stays strict. A close that will not parse cannot be compared to
+    // anything, and a migration that guesses when it cannot compare is the one this file
+    // exists to refuse — so an unparseable value falls the group back to textual comparison.
+    let (name, mut conn) = db_at_0007("unparseable").await;
+    let user = seed_user(&mut conn).await;
+    let pid = seed_portfolio(&mut conn, user, "book").await;
+    let _asset = seed_asset(&mut conn, pid, "SWDA").await;
+    seed_price(&mut conn, "SWDA", "2024-01-02", "100").await;
+    seed_price(&mut conn, "swda", "2024-01-02", "n/a").await;
+
+    let err = apply_0008(&mut conn)
+        .await
+        .expect_err("a close that is not a number cannot be shown to equal another one");
+    assert!(
+        err.to_string().contains("n/a"),
+        "the error has to print the unparseable value or the operator cannot find it; got: {err}"
+    );
+
+    drop(conn);
+    cleanup(&name).await;
+}
+
+#[tokio::test]
+async fn two_identical_unparseable_closes_are_not_a_difference() {
+    // The other half of the fallback: unparseable is not the same as conflicting. Two rows
+    // saying `n/a` say one thing, and the migration writes it rather than refusing.
+    let (name, mut conn) = db_at_0007("unparseable_agree").await;
+    let user = seed_user(&mut conn).await;
+    let pid = seed_portfolio(&mut conn, user, "book").await;
+    let asset = seed_asset(&mut conn, pid, "SWDA").await;
+    seed_price(&mut conn, "SWDA", "2024-01-02", "n/a").await;
+    seed_price(&mut conn, "swda", "2024-01-02", "n/a").await;
+
+    apply_0008(&mut conn)
+        .await
+        .expect("two identical closes are one value, parseable or not");
+
+    assert_eq!(
+        asset_prices(&mut conn).await,
+        vec![(asset, "2024-01-02".to_string(), "n/a".to_string())]
+    );
+
+    drop(conn);
+    cleanup(&name).await;
+}
+
+#[tokio::test]
 async fn a_provider_symbol_alone_claims_its_rows_without_a_label_row() {
     // The provider spelling is the one every new write uses, so an asset that has one and
     // no rows under its label must still get its history. Before the split this was the

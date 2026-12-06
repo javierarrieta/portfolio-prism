@@ -24,15 +24,28 @@ CREATE TABLE fx_rates (
     PRIMARY KEY (currency_from, currency_to, date)
 );
 
--- Both backfills obey one rule: one distinct close per key, or a raise.
+-- Both backfills obey one rule: one distinct **number** per key, or a raise.
 --
 -- `historical_prices` is keyed `(symbol, date)` with `symbol TEXT`, and every lookup here
 -- folds case. So more than one of its rows can reach the same key in the new tables:
--- `SWDA` and `swda`, `EURUSD=X` and `eurusd=x`, a label and a resolved provider symbol, a
--- formatting difference like '100' against '100.0'. Picking one of those by row order is a
--- wrong number on a tax statement with nothing to show a choice was made, so the migration
--- collects the distinct values per key and raises, naming the key and every value it saw.
--- When the values agree there is nothing to choose, and one value is all that is written.
+-- `SWDA` and `swda`, `EURUSD=X` and `eurusd=x`, a label and a resolved provider symbol.
+-- Picking one of those by row order is a wrong number on a tax statement with nothing to
+-- show a choice was made, so the migration collects the values per key and raises, naming
+-- the key and every value it saw. When the values agree there is nothing to choose, and one
+-- value is all that is written.
+--
+-- **Agreement is numeric, not textual.** `close_price` is TEXT and nothing normalised it on
+-- the way in, so `100`, `100.0` and `100.00` are three texts for one price. Refusing on
+-- text would stop a deploy over a formatting difference nobody can see on a report, which is
+-- not a disagreement worth a crashloop: what has to be decided is which *price* was recorded,
+-- and two spellings of one price decide themselves. So each group is compared as a number,
+-- and the text that survives is the provider spelling's where one exists — the text a fresh
+-- fetch would have written — with the label's text as the fallback.
+--
+-- A close that does not parse as a number at all is the exception, and it stays strict: it
+-- cannot be compared to anything, and a migration that guesses when it cannot compare is the
+-- one this file exists to refuse. Unparseable values therefore fall back to textual
+-- comparison, so any difference in a group containing one raises.
 DO $$
 DECLARE
     fx_mismatch record;
@@ -54,7 +67,12 @@ BEGIN
         FROM historical_prices
         WHERE upper(symbol) ~ '^[A-Z]{6}=X$'
         GROUP BY currency_from, currency_to, date
-        HAVING count(DISTINCT close_price) > 1
+        HAVING (count(*) FILTER (WHERE NOT pg_input_is_valid(close_price, 'numeric')) > 0
+                    AND count(DISTINCT close_price) > 1)
+               OR (count(*) FILTER (WHERE NOT pg_input_is_valid(close_price, 'numeric')) = 0
+                       AND count(DISTINCT
+                               CASE WHEN pg_input_is_valid(close_price, 'numeric')
+                                    THEN close_price::numeric END) > 1)
         ORDER BY currency_from, currency_to, date
     LOOP
         RAISE EXCEPTION 'fx pair %/% on %: % distinct closes: %',
@@ -62,8 +80,10 @@ BEGIN
             fx_mismatch.distinct_closes, fx_mismatch.closes;
     END LOOP;
 
-    -- One value per pair-date. The check above proved this group has exactly one distinct
-    -- value, so `min` is how the statement says "that value".
+    -- One value per pair-date. The check above proved every value in the group is one number,
+    -- so which of its texts survives is cosmetic; `min` keeps the choice deterministic. There
+    -- is no provider spelling to prefer on this half — every spelling of a pair is the same
+    -- pair once case is folded.
     INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
     SELECT upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date, min(close_price)
     FROM historical_prices
@@ -88,7 +108,11 @@ BEGIN
             SELECT i.asset_id, upper(i.provider_symbol)
             FROM asset_pricing_identity i
         ), matched AS (
-            SELECT c.asset_id, hp.date, hp.close_price
+            SELECT c.asset_id, hp.date, hp.close_price,
+                   -- NULL for a close that is not a number: `count(DISTINCT ...)` ignores
+                   -- NULLs, and the FILTER counts how many rows needed this one to be NULL.
+                   CASE WHEN pg_input_is_valid(hp.close_price, 'numeric')
+                        THEN hp.close_price::numeric END AS close_numeric
             FROM claimed c
             JOIN historical_prices hp ON upper(hp.symbol) = c.spelling
         )
@@ -99,7 +123,10 @@ BEGIN
         FROM matched m
         JOIN assets a ON a.id = m.asset_id
         GROUP BY m.asset_id, a.symbol, m.date
-        HAVING count(DISTINCT m.close_price) > 1
+        HAVING (count(*) FILTER (WHERE m.close_numeric IS NULL) > 0
+                    AND count(DISTINCT m.close_price) > 1)
+               OR (count(*) FILTER (WHERE m.close_numeric IS NULL) = 0
+                       AND count(DISTINCT m.close_numeric) > 1)
         ORDER BY m.asset_id, m.date
     LOOP
         RAISE EXCEPTION 'asset % (%): % distinct closes on %: %',
@@ -107,19 +134,23 @@ BEGIN
             mismatch.closes;
     END LOOP;
 
-    -- One value per (asset, date). The check above proved this group has exactly one
-    -- distinct value, so `min` is how the statement says "that value".
+    -- One value per (asset, date). The check above proved every text in the group is one
+    -- number, so the choice left is which spelling of it to store, and D3 already answers
+    -- that: the provider's. That is also what every write after this migration produces, so
+    -- a backfilled row is indistinguishable from a fetched one. The label's text is the
+    -- fallback for the asset that never resolved.
     INSERT INTO asset_prices (asset_id, date, close_price)
-    SELECT m.asset_id, m.date, min(m.close_price)
+    SELECT m.asset_id, m.date,
+           (array_agg(m.close_price ORDER BY m.from_identity DESC, m.spelling))[1]
     FROM (
         WITH claimed AS (
-            SELECT a.id AS asset_id, upper(a.symbol) AS spelling
+            SELECT a.id AS asset_id, upper(a.symbol) AS spelling, false AS from_identity
             FROM assets a
             UNION
-            SELECT i.asset_id, upper(i.provider_symbol)
+            SELECT i.asset_id, upper(i.provider_symbol), true
             FROM asset_pricing_identity i
         )
-        SELECT c.asset_id, hp.date, hp.close_price
+        SELECT c.asset_id, hp.date, hp.close_price, c.from_identity, c.spelling
         FROM claimed c
         JOIN historical_prices hp ON upper(hp.symbol) = c.spelling
     ) AS m
@@ -166,7 +197,10 @@ BEGIN
           WHERE f.currency_from = upper(substr(hp.symbol, 1, 3))
             AND f.currency_to   = upper(substr(hp.symbol, 4, 3))
             AND f.date = hp.date
-            AND f.close_price = hp.close_price);
+            AND (CASE WHEN pg_input_is_valid(f.close_price, 'numeric')
+                        AND pg_input_is_valid(hp.close_price, 'numeric')
+                      THEN f.close_price::numeric = hp.close_price::numeric
+                      ELSE f.close_price = hp.close_price END));
     IF stranded_fx > 0 THEN
         RAISE EXCEPTION 'fx backfill left % pair row(s) behind', stranded_fx;
     END IF;
