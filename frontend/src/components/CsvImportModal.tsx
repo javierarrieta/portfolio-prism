@@ -7,6 +7,7 @@ import { validateCsvFile } from '../utils/csvValidator';
 import type { ColumnMapping, CsvImportResult, CsvTransactionField } from '../types/csv';
 import type { ValidationReport } from '../utils/csvValidator';
 import { apiFetch } from '../utils/apiFetch';
+import ListingPicker, { type Candidate } from './ListingPicker';
 
 interface CsvImportModalProps {
   portfolioId: number;
@@ -16,6 +17,64 @@ interface CsvImportModalProps {
 }
 
 type ImportStep = 'upload' | 'map' | 'validate' | 'confirm' | 'results';
+
+/** The endpoint's cap. One request covers the first 100 valid rows; the rest are imported
+ * without a preview, because the alternative (paginating) would break the "called once per
+ * import" contract this screen is built on. */
+const MAX_RESOLVE_ITEMS = 100;
+
+type ResolutionKind =
+  | 'resolved'
+  | 'ambiguous'
+  | 'no_universal_id'
+  | 'unknown_symbol'
+  | 'provider_down'
+  | 'rate_limited';
+
+interface ResolutionItem {
+  client_ref: string;
+  kind: ResolutionKind;
+  provider_symbol: string | null;
+  ticker: string | null;
+  name: string | null;
+  security_type: string | null;
+  rule: string | null;
+  candidates: Candidate[];
+  retry_after_seconds: number | null;
+}
+
+interface ResolutionResponse {
+  items: ResolutionItem[];
+  provider_status: string;
+  resolved: number;
+  unverified: number;
+}
+
+function fieldLabel(field: Exclude<CsvTransactionField, null>): string {
+  if (field === 'type') return 'Type (BUY/SELL/SPLIT)';
+  if (field === 'isin') return 'ISIN';
+  if (field === 'exchange') return 'Exchange (MIC)';
+  return field.charAt(0).toUpperCase() + field.slice(1);
+}
+
+/** A refusal from the resolution endpoint, in the sentence the review step shows. The import
+ * itself is never blocked by a preview failure, so this only explains what the preview could
+ * not show. */
+function resolutionErrorMessage(res: Response, body: Record<string, unknown>): string {
+  const detail = typeof body.detail === 'string' ? body.detail : '';
+  const clientRef = typeof body.client_ref === 'string' ? body.client_ref : null;
+
+  if (res.status === 429) {
+    const retryAfter = res.headers.get('Retry-After');
+    if (retryAfter) return `The preview is rate limited; retry in ${retryAfter}s.`;
+    return detail || 'The preview is rate limited.';
+  }
+  if (clientRef) {
+    return `Row ${clientRef}: ${detail || 'exchange must be an ISO 10383 MIC, or empty'}`;
+  }
+  if (detail) return detail;
+  return `Could not preview identities (HTTP ${res.status}).`;
+}
 
 export default function CsvImportModal({ portfolioId, assets, onClose, onImportComplete }: CsvImportModalProps) {
   const [step, setStep] = useState<ImportStep>('upload');
@@ -30,6 +89,10 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
   const [overrideFormat, setOverrideFormat] = useState<string>('');
   const [dragActive, setDragActive] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [isResolving, setIsResolving] = useState(false);
+  const [resolution, setResolution] = useState<ResolutionResponse | null>(null);
+  const [resolutionError, setResolutionError] = useState<string | null>(null);
+  const [selectedListings, setSelectedListings] = useState<Record<string, Candidate>>({});
 
   const portfolioSymbols = assets.map((a) => a.symbol);
 
@@ -43,6 +106,9 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
         setHeaders(parsedHeaders);
         setCsvRows(data);
         setStep('map');
+        setResolution(null);
+        setResolutionError(null);
+        setSelectedListings({});
 
         const cols = detectColumns(parsedHeaders);
         setColumnMapping(cols);
@@ -98,6 +164,45 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
     setStep('validate');
   }, [csvRows, columnMapping, portfolioSymbols, constants]);
 
+  const handlePick = useCallback((clientRef: string, candidate: Candidate) => {
+    setSelectedListings((prev) => ({ ...prev, [clientRef]: candidate }));
+  }, []);
+
+  const handleReview = useCallback(async () => {
+    if (!validationReport) return;
+
+    setStep('confirm');
+    setResolution(null);
+    setResolutionError(null);
+    setIsResolving(true);
+
+    const validRows = validationReport.validatedRows.filter((row) => row.errors.length === 0);
+    const previewRows = validRows.slice(0, MAX_RESOLVE_ITEMS);
+    const items = previewRows.map((row) => ({
+      client_ref: String(row.row),
+      isin: row.isin,
+      exchange: row.exchange,
+    }));
+
+    try {
+      const res = await apiFetch('/api/assets/resolve-identity', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+      });
+      if (res.ok) {
+        setResolution((await res.json()) as ResolutionResponse);
+      } else {
+        const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+        setResolutionError(resolutionErrorMessage(res, body));
+      }
+    } catch {
+      setResolutionError('Could not reach the server.');
+    } finally {
+      setIsResolving(false);
+    }
+  }, [validationReport]);
+
   const handleConfirmImport = useCallback(async () => {
     if (!validationReport) return;
 
@@ -123,6 +228,8 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
               name: row.symbol,
               asset_type: 'STOCK',
               currency: 'USD',
+              isin: row.isin,
+              exchange: selectedListings[String(row.row)]?.exch_code ?? row.exchange,
             }),
           });
           if (!res.ok) {
@@ -206,6 +313,7 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
     assets,
     portfolioId,
     onImportComplete,
+    selectedListings,
     // Both feed `effectiveFormat` above, and the UI lets the user change
     // `overrideFormat` after the callback was last built (the ambiguous-format
     // picker). Left out, the memoized callback parsed dates with whatever format was
@@ -228,11 +336,14 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
 
   const totalRows = csvRows.length;
   const validCount = validationReport?.validRows ?? 0;
+  const validRowsForPreview = validationReport?.validatedRows.filter((row) => row.errors.length === 0) ?? [];
+  const previewedCount = Math.min(validRowsForPreview.length, MAX_RESOLVE_ITEMS);
+  const cappedCount = validRowsForPreview.length - previewedCount;
   // No null member: this is the list of fields a column can be mapped *to*, and `null` here
   // means "unmapped", which is not a choice the dropdown offers. Leaving it in the type made
   // every `f.charAt`/`value={f}` below a null-deref the compiler could see and the runtime
   // could not.
-  const allFields: Exclude<CsvTransactionField, null>[] = ['date', 'symbol', 'type', 'quantity', 'price', 'fee'];
+  const allFields: Exclude<CsvTransactionField, null>[] = ['date', 'symbol', 'type', 'quantity', 'price', 'fee', 'isin', 'exchange'];
 
   return (
     <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 100 }}>
@@ -334,7 +445,7 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
                              >
                                {availableFieldOptions.map((f) => (
                                  <option key={f} value={f}>
-                                   {f === 'type' ? 'Type (BUY/SELL/SPLIT)' : f.charAt(0).toUpperCase() + f.slice(1)}
+                                   {fieldLabel(f)}
                                  </option>
                                ))}
                                <option value="">{field} (clear)</option>
@@ -375,7 +486,7 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
                      <option value="">Skip this column</option>
                      {availableFieldOptions.map((f) => (
                        <option key={f} value={f}>
-                         {f === 'type' ? 'Type (BUY/SELL/SPLIT)' : f.charAt(0).toUpperCase() + f.slice(1)}
+                         {fieldLabel(f)}
                        </option>
                      ))}
                    </select>
@@ -494,7 +605,7 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
               <button onClick={() => setStep('map')} className="btn btn-secondary">
                 <ChevronLeft size={16} /> Back to Mapping
               </button>
-              <button onClick={() => setStep('confirm')} className="btn btn-primary">
+              <button onClick={handleReview} className="btn btn-primary">
                 Import {validationReport.validRows} Transactions {validationReport.totalRows - validationReport.validRows > 0 && <span style={{ color: 'var(--color-warning)', fontSize: '0.75rem' }}>({validationReport.totalRows - validationReport.validRows} row(s) with errors will be skipped)</span>}
               </button>
             </div>
@@ -513,6 +624,65 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
                 <p><strong>Auto-created assets:</strong> {validationReport.unknownSymbols.join(', ')}</p>
               )}
             </div>
+
+            <div className="resolution-preview" data-testid="resolution-preview">
+              {isResolving ? (
+                <p className="text-muted">Resolving identities…</p>
+              ) : resolutionError ? (
+                <p className="error" data-testid="resolution-error">{resolutionError}</p>
+              ) : resolution ? (
+                <>
+                  <p className="resolution-summary" data-testid="resolution-summary">
+                    {resolution.resolved} of {resolution.items.length} resolved
+                    {resolution.unverified > 0 ? `, ${resolution.unverified} unverified` : ''}.
+                  </p>
+                  {cappedCount > 0 && (
+                    <p className="resolution-cap" data-testid="resolution-cap">
+                      Showing the first {previewedCount} rows; the remaining {cappedCount}{' '}
+                      {cappedCount === 1 ? 'row is' : 'rows are'} imported without a preview.
+                    </p>
+                  )}
+                  <ul className="resolution-list">
+                    {resolution.items.map((item) => {
+                      const selected = selectedListings[item.client_ref];
+                      return (
+                        <li key={item.client_ref} className="resolution-row" data-testid={`resolution-row-${item.client_ref}`}>
+                          <span className="resolution-ref">Row {item.client_ref}:</span>{' '}
+                          {item.kind === 'resolved' && (
+                            <span data-testid={`resolution-resolved-${item.client_ref}`}>
+                              resolve to {item.provider_symbol ?? item.ticker ?? 'its label'} ({item.rule ?? 'unknown'})
+                            </span>
+                          )}
+                          {item.kind === 'ambiguous' && (
+                            <div>
+                              <ListingPicker candidates={item.candidates} onPick={(c) => handlePick(item.client_ref, c)} />
+                              {selected && (
+                                <span data-testid={`listing-selected-${item.client_ref}`}>
+                                  Using {selected.provider_symbol} on {selected.exch_code}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {(item.kind === 'no_universal_id' || item.kind === 'unknown_symbol') && (
+                            <span>will be priced by its label</span>
+                          )}
+                          {(item.kind === 'rate_limited' || item.kind === 'provider_down') && (
+                            <span className="resolution-unverified" data-testid={`resolution-unverified-${item.client_ref}`}>
+                              unverified{item.retry_after_seconds != null
+                                ? ` — retry in ${item.retry_after_seconds}s`
+                                : ''}
+                            </span>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              ) : (
+                <p className="text-muted">No identity preview.</p>
+              )}
+            </div>
+
             <div style={{ display: 'flex', gap: '12px' }}>
               <button onClick={() => setStep('validate')} className="btn btn-secondary">Back</button>
               <button onClick={handleConfirmImport} className="btn btn-primary" disabled={isImporting}>

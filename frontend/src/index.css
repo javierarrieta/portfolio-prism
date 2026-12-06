@@ -787,6 +787,69 @@ button, input, select, textarea {
   font-size: 0.8125rem;
 }
 
+/* The CSV import's identity preview. Each row says what it resolved to, or that the provider
+   could not be asked; an unverified row is amber rather than green because the import will
+   still proceed, it just has not been checked against the provider. */
+.resolution-preview {
+  margin-bottom: 16px;
+}
+
+.resolution-summary {
+  color: var(--text-secondary);
+  margin: 0 0 8px;
+}
+
+.resolution-cap {
+  color: var(--color-warning);
+  font-size: 0.8125rem;
+  margin: 0 0 12px;
+}
+
+.resolution-list {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 16px;
+}
+
+.resolution-row {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.resolution-ref {
+  font-weight: 600;
+}
+
+.resolution-unverified {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+
+/* The listing picker: one button per venue, because two listings of one fund have identical
+   names and only the symbol and the venue tell them apart. */
+.listing-picker {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.listing-symbol {
+  font-weight: 600;
+}
+
+.listing-venue {
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+}
+
+.listing-name {
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+}
+
 /* Badges */
 .badge {
   display: inline-flex;

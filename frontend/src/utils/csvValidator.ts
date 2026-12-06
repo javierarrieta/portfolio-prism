@@ -377,6 +377,13 @@ export interface ValidatedRow {
   quantity: string;
   price: string;
   fee: string;
+  /**
+   * The identifiers the resolution preview and the create path send. Both may be
+   * empty: a statement that never printed an ISIN or a venue is ordinary, and an
+   * empty value means "the statement did not say" rather than a validation error.
+   */
+  isin: string;
+  exchange: string;
   errors: CsvValidationRow[];
 }
 
@@ -412,6 +419,8 @@ export function validateCsvRow(
   const qtyRaw = getMapped('quantity') ?? '';
   const priceRaw = getMapped('price') ?? '';
   const feeRaw = getMapped('fee');
+  const isinRaw = getMapped('isin') ?? '';
+  const exchangeRaw = getMapped('exchange') ?? '';
 
   const allErrors: CsvValidationRow[] = [];
 
@@ -440,6 +449,8 @@ export function validateCsvRow(
     quantity,
     price,
     fee: normalizedType === 'SPLIT' ? '0' : (parseDecimal(feeRaw ?? '0') ?? '0'),
+    isin: isinRaw.trim(),
+    exchange: exchangeRaw.trim(),
     errors: allErrors,
   };
 }
