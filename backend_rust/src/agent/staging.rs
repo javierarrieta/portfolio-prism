@@ -24,9 +24,13 @@ use crate::agent::protocol::{Proposal, ProposalAsset, Target};
 use crate::api_routes::lookup::is_valid_isin;
 use crate::db_types::{is_canonical_decimal, MAX_DECIMAL_SCALE};
 use crate::models::TxType;
+use crate::rate_limit::RequestBudget;
 use crate::services::assets::Resolution;
 use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery};
-use crate::services::identity_preview::{BatchResult, ItemOutcome, ProviderStatus};
+use crate::services::identity_preview::{
+    BatchError, BatchResult, ItemOutcome, ItemRequest, ProviderStatus, provider_requests,
+    resolve_batch,
+};
 
 /// Rows per staged batch. A real batch is 20-40 rows; 500 is a full history for a large
 /// portfolio, and it bounds the JSONB row and the preview.
@@ -51,9 +55,39 @@ pub const MAX_PORTFOLIOS_PER_USER: i64 = 10;
 /// Default lifetime of a staged batch. A human approves in the same sitting or the batch
 /// is stale.
 pub const DEFAULT_TTL_MINUTES: i64 = 60;
-/// pi truncates results over 20 KB by removing the middle, so the preview is kept under
-/// that with room left for the envelope.
-pub const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+/// The byte budget for one stored preview, enforced by [`stage_with_resolution`].
+///
+/// **Twenty-four kilobytes, derived, not chosen.** Every field the preview carries is bounded
+/// by a `validate` cap — at most [`PREVIEW_ASSETS_SHOWN`] itemised assets, each of bounded
+/// symbol, name, ISIN, asset type, currency and decimal strings, plus one resolution row per
+/// asset in the batch, each of bounded size — so the document has a maximum, and the maximum
+/// was measured rather than estimated: **22,850 B** for 50 assets x 10 transactions with
+/// every field at its legal maximum and every row ambiguous. 24 KB is that number plus the
+/// envelope the tool result carries it in. The measurement is pinned by
+/// `a_batch_whose_rows_are_all_ambiguous_stages_with_a_bounded_preview`.
+///
+/// **It was 16 KB, and why it moved is the part worth keeping.** The old number was "pi
+/// truncates results over 20 KB by removing the middle, with room left for the envelope".
+/// The same measurement says the largest legal preview *with no resolution on it at all* is
+/// 14,153 B — already 4% under the old cap before this slice added a per-asset resolution
+/// array, which costs ~6.8 KB at the maximum. The old cap was therefore already close to
+/// refusing a legal batch, and the resolution array made that likely rather than
+/// theoretical. No value of this constant can hold both properties now, because the largest
+/// legal preview is bigger than the client's truncation threshold: either staging refuses a
+/// batch `validate` admitted — which §6 forbids — or the client truncates it. The cap moved,
+/// because one of those is a guarantee and the other is a display preference.
+///
+/// So the guard is a **backstop against a future preview field that nothing bounds** — the
+/// failure this constant was invented for, and the one it still catches. It is not a
+/// client-fit check; [`CLIENT_TRUNCATION_BYTES`] is what the client will fit, and a preview
+/// past that says so instead of going quiet.
+pub const MAX_PREVIEW_BYTES: usize = 24 * 1024;
+/// What the client will actually show: pi removes the middle of a tool result over 20 KB,
+/// and the middle of a preview is exactly the part a human needed to read. Kept separate
+/// from [`MAX_PREVIEW_BYTES`] now that the two answer different questions. A preview that
+/// crosses this line puts a warning **first** in `warnings` — first, because the middle is
+/// what gets eaten.
+const CLIENT_TRUNCATION_BYTES: usize = 20 * 1024;
 /// How many assets the preview lists before switching to a count. Chosen so a
 /// maximum-size batch still renders; the cap is what makes the byte budget satisfiable.
 const PREVIEW_ASSETS_SHOWN: usize = 25;
@@ -466,8 +500,8 @@ pub fn validate(proposal: &Proposal) -> Result<(), ValidationError> {
 ///
 /// Bounded by construction, not by truncating a string afterwards: at most
 /// [`PREVIEW_ASSETS_SHOWN`] assets are listed and the rest are counted, because a 500-row
-/// batch rendered in full would blow the 16 KB budget the client enforces by deleting the
-/// middle of the payload — which is the part a human would have needed to read.
+/// batch rendered in full would blow the client's budget by deleting the middle of the
+/// payload — which is the part a human would have needed to read.
 /// The smallest and largest of a set of already-validated decimal strings, as strings.
 ///
 /// `render_preview` used to show a count and nothing else, which meant a human approving a
@@ -514,6 +548,14 @@ pub fn render_preview(proposal: &Proposal) -> Value {
     render_preview_with_resolution(proposal, None)
 }
 
+/// [`render_preview`]'s document, plus the stage-time resolution when the caller has one.
+///
+/// The `resolution` array is bounded the same way the asset detail is, but it cannot be
+/// shortened: it carries one row per asset in the batch, because `apply` reads it
+/// positionally (see [`parse_stored_resolution`]). What keeps it small is what each row
+/// leaves out — an ambiguous row carries a *count* of its listings, never the listings
+/// themselves. [`MAX_PREVIEW_BYTES`] has the measured maximum of the whole document and what
+/// happens when a batch crosses what the client will show.
 fn render_preview_with_resolution(
     proposal: &Proposal,
     resolution: Option<&BatchResult>,
@@ -611,13 +653,30 @@ fn render_preview_with_resolution(
             "kind": kind_of(&r.outcome),
             "provider_symbol": provider_symbol_of(&r.outcome),
             "rule": rule_of(&r.outcome),
-            "candidates": candidates_of(&r.outcome),
+            "candidate_count": candidate_count_of(&r.outcome),
         })).collect::<Vec<_>>());
         preview["resolution_summary"] = serde_json::json!({
             "resolved": batch.resolved,
             "unverified": batch.unverified,
             "provider_status": status_str(batch.provider_status),
         });
+    }
+
+    // Say it out loud rather than let the client cut the document quietly. A preview past
+    // the client's threshold comes back with its middle removed, and a human who does not
+    // know that reads a short list of assets as the whole batch. The warning is inserted
+    // first for exactly that reason: the middle is what disappears, and a warning appended
+    // after a 20 KB document is in the part that may not survive the trip.
+    let preview_size = serde_json::to_string(&preview)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if preview_size > CLIENT_TRUNCATION_BYTES
+        && let Some(warnings) = preview["warnings"].as_array_mut()
+    {
+        warnings.insert(
+            0,
+            json!("this preview is larger than the 20 KB at which a client truncates the middle of a result: the totals and the resolution_summary are the parts to approve on, because the per-asset list above may be cut off"),
+        );
     }
 
     preview
@@ -651,21 +710,18 @@ fn rule_of(outcome: &ItemOutcome) -> Option<&'static str> {
     }
 }
 
-/// The listings a human has to choose between, present only for an ambiguous row.
-fn candidates_of(outcome: &ItemOutcome) -> Option<Vec<Value>> {
+/// How many listings an ambiguous row has to choose between — a count, never the list.
+///
+/// The list is what this preview used to write, and it is what made staging able to refuse a
+/// batch: nothing caps how many listings one ISIN can come back with (`lookup.rs` documents
+/// one ISIN returning 179), and the array carries one row per asset in the batch, so the
+/// product was unbounded against [`MAX_PREVIEW_BYTES`]. A count is bounded by the same
+/// `usize` the row already carries. What the preview has to say about an ambiguous row is
+/// "a human must choose, and there are N to choose from"; the list itself is one call to
+/// `POST /api/assets/resolve-identity`, which is where the CSV picker gets its own.
+fn candidate_count_of(outcome: &ItemOutcome) -> Option<usize> {
     match outcome {
-        ItemOutcome::Ambiguous { candidates } => Some(
-            candidates
-                .iter()
-                .map(|c| {
-                    json!({
-                        "provider_symbol": c.provider_symbol,
-                        "exch_code": c.exch_code,
-                        "name": c.name,
-                    })
-                })
-                .collect(),
-        ),
+        ItemOutcome::Ambiguous { candidates } => Some(candidates.len()),
         _ => None,
     }
 }
@@ -686,6 +742,10 @@ pub struct Staged {
     pub handle: String,
     pub preview: Value,
     pub expires_at: DateTime<Utc>,
+    /// True when the stored preview is past [`CLIENT_TRUNCATION_BYTES`], so a caller that
+    /// can warn in its own shape can do it without re-measuring the document. The preview
+    /// carries the same disclosure as its first warning; this is the machine-readable twin.
+    pub over_client_budget: bool,
 }
 
 /// What a listing shows. No payload, no preview: the list is a menu, and the detail route
@@ -724,6 +784,85 @@ pub async fn stage(
     ttl_minutes: i64,
 ) -> Result<Staged, StageError> {
     stage_with_resolution(pool, user_id, proposal, ttl_minutes, None).await
+}
+
+/// Ask the identity question a staged batch carries, in the order the two guarantees below
+/// require, and answer `None` whenever there is no resolution to record.
+///
+/// `None` is never a refusal. §6 says staging still stages when the provider is down, and
+/// the same holds when the process's provider budget is spent or the identity table cannot
+/// be read: the rows say `unverified`, a human approves what they can see, and `apply`
+/// re-asks what is still unknown. An importer whose preview budget is exhausted must not
+/// have its import failed on its behalf.
+///
+/// Two guarantees, and the ordering is the whole of both:
+///
+/// 1. **A proposal that will be refused spends zero provider requests.** `validate` runs
+///    first. `stage_with_resolution` refuses the same proposal a moment later anyway, so
+///    resolving first only pays for a batch that never exists — and nothing throttles that:
+///    `MAX_PENDING_BATCHES_PER_USER` counts live batches, and a refused proposal creates
+///    none, so an authenticated caller could otherwise post a guaranteed-refused proposal
+///    as often as it liked and spend five anonymous provider requests each time.
+/// 2. **The spend is charged to the process's one budget.** The same [`RequestBudget`] the
+///    resolve endpoint charges (`lib.rs` manages exactly one), so the endpoint's per-minute
+///    allowance and this pre-pass's cannot together exceed what the provider's anonymous
+///    ceiling actually is. A second instance would defeat that ceiling and must not be
+///    created for the sake of this call.
+pub async fn stage_resolution(
+    pool: &PgPool,
+    user_id: i64,
+    proposal: &Proposal,
+    resolver: &dyn IdentityResolver,
+    budget: &RequestBudget,
+) -> Option<BatchResult> {
+    // Guarantee 1. The result is discarded on purpose: `stage_with_resolution` is the
+    // authority on the document and will produce the refusal, in its own words, with the
+    // path to the offending field. This call exists only to decide whether to ask a
+    // provider at all.
+    if validate(proposal).is_err() {
+        return None;
+    }
+
+    // The proposal carries no venue, so every item asks with an empty exchange —
+    // `normalise_mic` treats empty as "no venue".
+    let items: Vec<ItemRequest> = proposal
+        .assets
+        .iter()
+        .map(|a| ItemRequest {
+            client_ref: a.symbol.clone(),
+            isin: a.isin.clone().unwrap_or_default(),
+            exchange: String::new(),
+        })
+        .collect();
+
+    // Guarantee 2, with the route's arithmetic: charge only for rows that can reach a
+    // provider, and treat `provider_requests` as the upper bound it is — the identity table
+    // may answer some of them first, and a row with no ISIN never asks.
+    let charge = provider_requests(
+        items
+            .iter()
+            .filter(|i| !i.isin.trim().is_empty())
+            .count(),
+    );
+    if charge > 0 && budget.try_spend(user_id, charge).is_err() {
+        return None;
+    }
+
+    match resolve_batch(pool, resolver, &items).await {
+        Ok(batch) => Some(batch),
+        // A database read failure is not a reason to refuse the batch the database is
+        // otherwise about to write: fall back to no resolution, exactly as a caller that
+        // supplied no resolver would. The other two arms are now provably unreachable,
+        // which is more than the caller that used to make this call could claim: `validate`
+        // has accepted the proposal by here, so it bounds the batch to
+        // `MAX_ASSETS_PER_BATCH` (50) assets, one item each, below `MAX_ITEMS` (100), and
+        // every item is built with an empty exchange, which normalises to `None` instead of
+        // failing. They degrade rather than panic anyway, because a provider that could not
+        // be asked is not a batch that cannot be written.
+        Err(BatchError::Database)
+        | Err(BatchError::TooManyItems { .. })
+        | Err(BatchError::InvalidExchange { .. }) => None,
+    }
 }
 
 /// Persist a proposal as a batch awaiting approval, carrying the resolution the caller
@@ -775,9 +914,14 @@ pub async fn stage_with_resolution(
     let preview = render_preview_with_resolution(proposal, resolution);
     let preview_bytes = serde_json::to_string(&preview).map_err(|_| StageError::Database)?;
     if preview_bytes.len() > MAX_PREVIEW_BYTES {
-        // Unreachable for a payload that passed `validate`, because the preview is bounded
-        // by construction. Kept as a refusal rather than an assertion because the budget is
-        // a client property and a future preview field could break it silently.
+        // A backstop, not a load-bearing check. Every field the preview carries is bounded
+        // by `validate` — which ran above, before anything was asked of a provider — and the
+        // maximum that produces was measured at 22,850 B against this 24 KB cap; see
+        // [`MAX_PREVIEW_BYTES`] for the arithmetic and for why the cap is no longer the
+        // client's own threshold. So this arm cannot be reached by a proposal `validate`
+        // admits. It stays a refusal rather than an assertion because the day a preview field
+        // is added that nothing bounds, the batch that carries it is one a human should not
+        // be asked to approve on a truncated preview.
         return Err(StageError::Rejected(ValidationError::BatchTooLarge {
             what: "preview",
             given: preview_bytes.len(),
@@ -852,6 +996,7 @@ pub async fn stage_with_resolution(
         handle,
         preview,
         expires_at: row.1,
+        over_client_budget: preview_bytes.len() > CLIENT_TRUNCATION_BYTES,
     })
 }
 

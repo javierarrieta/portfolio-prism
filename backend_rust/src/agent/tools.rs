@@ -52,9 +52,9 @@ use crate::auth::guard::AuthedUser;
 use crate::auth::pat::Scope;
 use crate::engines::stats_engine::StatsEngine;
 use crate::engines::tax_engine::TaxLotEngine;
+use crate::rate_limit::RequestBudget;
 use crate::services::currency_service::CurrencyService;
 use crate::services::identity::IdentityResolver;
-use crate::services::identity_preview::{resolve_batch, BatchError, ItemRequest};
 use std::sync::Arc;
 
 /// One row of `list_transactions`, in the order the SELECT lists its columns.
@@ -85,6 +85,11 @@ pub struct AgentServer {
     /// without one is what left `staging::apply_with_resolver` with no production caller —
     /// the feature was dark on this write path while the tests proved only the direct call.
     identity: Arc<dyn IdentityResolver>,
+    /// The process's one provider budget, managed by `lib.rs` and shared with
+    /// `POST /api/assets/resolve-identity`. `stage_import` asks the provider for every row
+    /// it stages, so it owes the same ceiling the endpoint pays: two budgets would be one
+    /// budget that does not bind.
+    budget: Arc<RequestBudget>,
     /// How long a batch this call stages stays approvable. Operator-set via
     /// `AGENT_BATCH_TTL_MINUTES` (`agent::AgentConfig`), not a constant, so the window a
     /// human has to approve can be matched to how long a human takes.
@@ -147,6 +152,7 @@ impl AgentServer {
         user: AuthedUser,
         pricing: Arc<CurrencyService>,
         identity: Arc<dyn IdentityResolver>,
+        budget: Arc<RequestBudget>,
         ttl_minutes: i64,
     ) -> Self {
         Self {
@@ -154,6 +160,7 @@ impl AgentServer {
             user,
             pricing,
             identity,
+            budget,
             ttl_minutes,
         }
     }
@@ -289,32 +296,18 @@ impl AgentServer {
         };
 
         // Resolution happens here, at stage time, so the preview a human approves shows
-        // what each row resolved to (§6). The proposal carries no venue, so every item asks
-        // with an empty exchange — `normalise_mic` treats empty as "no venue". A provider
-        // that is down does not refuse the batch: it stages every row as unverified. The
-        // same is true of an identity table this request could not read; see the comment in
-        // `stage_with_resolution`.
-        let items: Vec<ItemRequest> = proposal
-            .assets
-            .iter()
-            .map(|a| ItemRequest {
-                client_ref: a.symbol.clone(),
-                isin: a.isin.clone().unwrap_or_default(),
-                exchange: String::new(),
-            })
-            .collect();
-        let resolution = match resolve_batch(&self.pool, self.identity.as_ref(), &items).await {
-            Ok(batch) => Some(batch),
-            // A database read failure is not a reason to refuse the batch the database is
-            // otherwise about to write: fall back to no resolution, exactly as a caller that
-            // supplied no resolver would. The other two arms cannot arise once `validate`
-            // has accepted the proposal (at most 50 assets, below `MAX_ITEMS`; empty venues
-            // normalise to `None`), and both degrade the same way rather than panic because
-            // `stage_with_resolution` is about to answer the document's real problem anyway.
-            Err(BatchError::Database)
-            | Err(BatchError::TooManyItems { .. })
-            | Err(BatchError::InvalidExchange { .. }) => None,
-        };
+        // what each row resolved to (§6). The order — validate before anything is asked, the
+        // shared budget charged for what is asked, a spent budget degrading to "no
+        // resolution" rather than to a refused batch — belongs to `staging::stage_resolution`,
+        // next to the function that stores its answer, and this tool makes the one call.
+        let resolution = staging::stage_resolution(
+            &self.pool,
+            self.user.id,
+            &proposal,
+            self.identity.as_ref(),
+            self.budget.as_ref(),
+        )
+        .await;
 
         match staging::stage_with_resolution(
             &self.pool,
@@ -330,6 +323,10 @@ impl AgentServer {
                 "status": "staged",
                 "expires_at": s.expires_at.to_rfc3339(),
                 "preview": s.preview,
+                // The preview already says this as its first warning; an agent reading the
+                // envelope does not have to parse prose to learn its row list may have been
+                // cut off in transit.
+                "preview_large": s.over_client_budget,
                 "next": "a human must approve this handle at status 'staged' before apply_staged will write anything",
             }))),
             Err(e) => Ok(refused_from(e.code(), &e.message(), e.field())),

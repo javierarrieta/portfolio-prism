@@ -83,6 +83,7 @@ use tokio::sync::Semaphore;
 
 use crate::agent::tools::AgentServer;
 use crate::auth::pat;
+use crate::rate_limit::RequestBudget;
 use crate::services::currency_service::CurrencyService;
 use crate::services::identity::IdentityResolver;
 
@@ -226,6 +227,10 @@ fn service(
     // `pricing`: it is managed state, one instance per process, and `apply_staged` is a
     // write path that has to record the identity it resolved.
     identity: Arc<dyn IdentityResolver>,
+    // Managed state, one instance per process, shared with `POST /api/assets/resolve-identity`.
+    // `stage_import` spends provider requests on every batch it stages and has to pay for them
+    // at the same counter the endpoint does; see `staging::stage_resolution`.
+    budget: Arc<RequestBudget>,
     ttl_minutes: i64,
     allowed_hosts: Vec<String>,
 ) -> StreamableHttpService<AgentServer, NeverSessionManager> {
@@ -252,6 +257,7 @@ fn service(
                 user.clone(),
                 pricing.clone(),
                 identity.clone(),
+                budget.clone(),
                 ttl_minutes,
             ))
         },
@@ -331,6 +337,7 @@ pub(crate) async fn mcp(
     pool: &rocket::State<PgPool>,
     pricing: &rocket::State<std::sync::Arc<CurrencyService>>,
     identity: &rocket::State<std::sync::Arc<dyn IdentityResolver>>,
+    budget: &rocket::State<std::sync::Arc<RequestBudget>>,
     cfg: &rocket::State<crate::agent::AgentConfig>,
 ) -> Result<McpResponse, Status> {
     // Taken before authentication on purpose: the bound exists to protect the process, and
@@ -407,6 +414,7 @@ pub(crate) async fn mcp(
             user,
             pricing.inner().clone(),
             identity.inner().clone(),
+            budget.inner().clone(),
             cfg.batch_ttl_minutes,
             cfg.mcp_allowed_hosts.clone(),
         )

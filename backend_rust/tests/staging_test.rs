@@ -14,7 +14,8 @@ use backend_rust::agent::protocol::{Proposal, ProposalAsset, ProposalTx, Target}
 use backend_rust::agent::staging::{self, ApplyError, StageError, ValidationError, MAX_ASSETS_PER_BATCH,
                                    MAX_PORTFOLIOS_PER_USER, MAX_PREVIEW_BYTES,
                                    MAX_TRANSACTIONS_PER_BATCH};
-use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
+use backend_rust::rate_limit::RequestBudget;
+use backend_rust::services::identity::{Candidate, FakeResolver, ResolveOutcome};
 use backend_rust::services::identity_preview::{resolve_batch, ItemRequest};
 use chrono::{Duration, Utc};
 
@@ -888,4 +889,215 @@ async fn staging_with_the_provider_down_still_stages_and_says_so() {
         preview["resolution_summary"]["provider_status"],
         serde_json::json!("down")
     );
+}
+
+// --- the stage-time pre-pass: what it may spend, and what it may store ----------------
+
+/// One asset with every field at the widest `validate` admits: a 40-character symbol and
+/// asset type (`MAX_IDENTIFIER_LEN`), a 120-character name (`MAX_NAME_LEN`), an
+/// eight-character currency (`MAX_CURRENCY_LEN`), and canonical decimals at the widest the
+/// codec accepts. The preview carries all of them, so this is the shape that decides what
+/// the byte budget has to be.
+fn asset_at_the_legal_maximum(i: usize) -> ProposalAsset {
+    let wide = "9999999999999999.999999999999";
+    serde_json::from_value(serde_json::json!({
+        "symbol": format!("{i:040}"),
+        "name": "N".repeat(120),
+        "isin": "IE00B4L5Y983",
+        "asset_type": "T".repeat(40),
+        "currency": "EURUSDXX",
+        "transactions": (0..10)
+            .map(|_| serde_json::json!({
+                "type": "BUY", "date": "2024-01-05",
+                "quantity": wide, "price": wide, "fee": wide
+            }))
+            .collect::<Vec<_>>()
+    }))
+    .unwrap()
+}
+
+fn asset_on(symbol: &str, isin: &str, date: &str) -> ProposalAsset {
+    serde_json::from_value(serde_json::json!({
+        "symbol": symbol, "asset_type": "ETF", "isin": isin,
+        "transactions": [tx("BUY", date, "1", "1", "0")]
+    }))
+    .unwrap()
+}
+
+/// The listing count the codebase already knows is real: `api_routes/lookup.rs` documents one
+/// ISIN answering 179 listings. Two hundred, with names of the length a provider actually
+/// returns, is the shape that used to make a preview unbounded.
+fn two_hundred_candidates() -> Vec<Candidate> {
+    (0..200)
+        .map(|i| Candidate {
+            provider_symbol: format!("BG7Y29W{i:02}"),
+            exch_code: "XSAP".into(),
+            mic: Some("XSAP".into()),
+            name: format!("ISHARES III PLC - CORE MSCI WORLD UCITS ETF USD (ACC) {i}"),
+        })
+        .collect()
+}
+
+fn resolved() -> ResolveOutcome {
+    ResolveOutcome::Resolved {
+        provider_symbol: "BG7Y29W0".into(),
+        ticker: Some("IWDA".into()),
+        name: Some("iShares Core MSCI World UCITS ETF".into()),
+        security_type: Some("ETF".into()),
+    }
+}
+
+#[tokio::test]
+async fn a_batch_whose_rows_are_all_ambiguous_stages_with_a_bounded_preview() {
+    // The stored preview used to write every candidate listing of every ambiguous row, and
+    // nothing bounded how many listings one ISIN answers with. `stage_import` asks with no
+    // venue, so every multi-listing ISIN in a batch comes back ambiguous, and a batch of
+    // them produced a preview over `MAX_PREVIEW_BYTES` — which is a refused batch, which is
+    // what §6 says staging must never do. The preview now carries a count per row.
+    //
+    // Measured at this exact shape (50 assets x 10 transactions, every row ambiguous with
+    // 200 listings) against the code as it now stands:
+    //
+    //   - short symbols, no names, ordinary decimals: 13,122 B
+    //   - 11-character symbols, 60-character names (real OpenFIGI length): 14,772 B
+    //   - this test, every field at its legal maximum: 22,850 B
+    //
+    // 22,850 B is where `MAX_PREVIEW_BYTES` (24 KB) comes from. The same three shapes with no
+    // resolution on them at all are 7,882 / 9,432 / 14,153 B, and that last one is why the
+    // cap moved rather than stayed at 16 KB: it was already 4% from refusing a legal batch
+    // before the resolution array existed.
+    let (pool, user) = db_with_user("stage_ambiguous_cap").await;
+    let big = proposal((0..MAX_ASSETS_PER_BATCH).map(asset_at_the_legal_maximum).collect());
+    staging::validate(&big).expect("the maximum-legal batch must validate");
+
+    let items: Vec<ItemRequest> = (0..MAX_ASSETS_PER_BATCH)
+        .map(|i| ItemRequest {
+            client_ref: format!("{i:040}"),
+            isin: "IE00B4L5Y983".into(),
+            exchange: String::new(),
+        })
+        .collect();
+    let resolver = FakeResolver::always(ResolveOutcome::Ambiguous(two_hundred_candidates()));
+    let batch = resolve_batch(&pool, &resolver, &items).await.unwrap();
+
+    let staged = staging::stage_with_resolution(&pool, user, &big, 60, Some(&batch))
+        .await
+        .expect("a batch of ambiguous rows stages: stage-time resolution never refuses");
+    let bytes = serde_json::to_string(&staged.preview).unwrap();
+    assert!(
+        bytes.len() <= MAX_PREVIEW_BYTES,
+        "preview is {} bytes, budget is {MAX_PREVIEW_BYTES}",
+        bytes.len()
+    );
+    assert!(
+        bytes.len() > 20 * 1024,
+        "this shape must cross what the client shows, or the disclosure below proves nothing",
+    );
+
+    // One row per asset, in document order: `apply` reads this array positionally against the
+    // payload, so shortening it is not an available answer, and this is the line that keeps
+    // it from being shortened the next time the budget looks tight.
+    let rows = staged.preview["resolution"].as_array().unwrap();
+    assert_eq!(rows.len(), MAX_ASSETS_PER_BATCH);
+    for row in rows {
+        assert_eq!(row["kind"], serde_json::json!("ambiguous"));
+        assert_eq!(row["candidate_count"], serde_json::json!(200));
+        assert!(
+            row.get("candidates").is_none(),
+            "the preview says how many listings there are, never which: {row}"
+        );
+    }
+
+    // The one real cost of a cap above what the client shows is silent truncation, so it is
+    // disclosed instead — first in `warnings`, because the middle is what gets eaten.
+    assert!(staged.over_client_budget);
+    assert!(
+        staged.preview["warnings"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("truncates the middle"),
+        "the first warning is the size disclosure: {:?}",
+        staged.preview["warnings"]
+    );
+}
+
+#[tokio::test]
+async fn a_proposal_that_will_be_refused_spends_no_provider_requests() {
+    // The pre-pass used to ask the provider first and let `stage_with_resolution` refuse the
+    // batch afterwards. Nothing throttled that: a refused proposal creates no batch, so
+    // `MAX_PENDING_BATCHES_PER_USER` never engaged, and an authenticated caller could post a
+    // guaranteed-refused proposal as often as it liked and spend five anonymous OpenFIGI
+    // requests every time.
+    let (pool, user) = db_with_user("stage_spend").await;
+    let budget = RequestBudget::new(1000, 1000, 1000);
+    let resolver = FakeResolver::always(resolved());
+
+    // Fifty assets, each with an ISIN — five provider requests' worth — and a date outside
+    // the write window, which is the refusal `validate` already answers.
+    let doomed = proposal(
+        (0..MAX_ASSETS_PER_BATCH)
+            .map(|i| asset_on(&format!("A{i}"), "IE00B4L5Y983", "1899-12-31"))
+            .collect(),
+    );
+    assert!(
+        staging::validate(&doomed).is_err(),
+        "the fixture must be a proposal staging really refuses"
+    );
+    assert!(
+        staging::stage_resolution(&pool, user, &doomed, &resolver, &budget)
+            .await
+            .is_none(),
+        "a proposal that will be refused has no resolution to record"
+    );
+    assert_eq!(
+        resolver.calls(),
+        0,
+        "and it must not have asked a provider about it"
+    );
+
+    // The counter is not vacuous: the same resolver, asked about a proposal that passes, is
+    // asked exactly once and answers.
+    let fine = proposal(vec![asset_on("IWDA", "IE00B4L5Y983", "2024-01-02")]);
+    assert!(
+        staging::stage_resolution(&pool, user, &fine, &resolver, &budget)
+            .await
+            .is_some(),
+        "a proposal that validates gets a resolution"
+    );
+    assert_eq!(resolver.calls(), 1);
+}
+
+#[tokio::test]
+async fn an_over_budget_stage_stages_without_a_resolution() {
+    // The other half of the pre-pass's budget: a caller whose share of the process's
+    // provider budget is spent does not get a failed import. It gets what a provider outage
+    // gives — no resolution, every row unverified, `apply` re-asking what is still unknown.
+    let (pool, user) = db_with_user("stage_budget").await;
+    let resolver = FakeResolver::always(resolved());
+    let p = proposal(vec![asset_on("IWDA", "IE00B4L5Y983", "2024-01-02")]);
+    // One request a minute with a burst of one: the first stage pays it, the second cannot.
+    let budget = RequestBudget::new(1, 1, 1);
+
+    assert!(
+        staging::stage_resolution(&pool, user, &p, &resolver, &budget)
+            .await
+            .is_some(),
+        "the first stage is within budget"
+    );
+    assert!(
+        staging::stage_resolution(&pool, user, &p, &resolver, &budget)
+            .await
+            .is_none(),
+        "the second is not, and over budget means no resolution, not a refusal"
+    );
+    assert_eq!(
+        resolver.calls(),
+        1,
+        "the over-budget pass never reached the provider"
+    );
+
+    let staged = staging::stage_with_resolution(&pool, user, &p, 60, None)
+        .await
+        .expect("a spent budget never refuses the batch");
+    assert!(staged.preview.get("resolution").is_none());
 }
