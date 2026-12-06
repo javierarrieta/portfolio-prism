@@ -11,10 +11,19 @@ use utoipa::ToSchema;
 /// `provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's
 /// exchange code, so a caller that shows the list shows two listings apart even when their
 /// names are identical — which for a fund quoted in six venues they are.
+///
+/// `mic` is the field a caller acts on. `exch_code` is OpenFIGI's own spelling and
+/// `AssetCreate.exchange` refuses it with a 400 (`normalise_mic` wants an ISO 10383 MIC), so
+/// without `mic` this route would hand out a listing the caller cannot create. The two
+/// candidate surfaces — here and `POST /api/assets/resolve-identity` — carry the same three
+/// venue fields for that reason; a picker pointed at either can send the same payload.
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq, Eq)]
 pub struct LookupCandidate {
     pub provider_symbol: String,
     pub exch_code: String,
+    /// The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or
+    /// more than one venue. The create path sends `mic`, never `exch_code`.
+    pub mic: Option<String>,
     pub name: String,
 }
 
@@ -204,6 +213,7 @@ fn candidate_out(candidate: Candidate) -> LookupCandidate {
     LookupCandidate {
         provider_symbol: candidate.provider_symbol,
         exch_code: candidate.exch_code,
+        mic: candidate.mic,
         name: candidate.name,
     }
 }
@@ -443,11 +453,13 @@ mod tests {
                     {
                         "provider_symbol": "VWCE.DE",
                         "exch_code": "GY",
+                        "mic": "XETR",
                         "name": "Vanguard FTSE All-World",
                     },
                     {
                         "provider_symbol": "VWCE.F",
                         "exch_code": "GF",
+                        "mic": "XFRA",
                         "name": "Vanguard FTSE All-World",
                     },
                 ],
@@ -473,6 +485,7 @@ mod tests {
         let ambiguous = IsinLookup::Ambiguous(vec![LookupCandidate {
             provider_symbol: "VWCE.DE".into(),
             exch_code: "GY".into(),
+            mic: Some("XETR".into()),
             name: "Vanguard FTSE All-World".into(),
         }]);
         assert!(ambiguous.into_body().is_some(), "several listings is still an answer");

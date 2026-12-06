@@ -366,9 +366,20 @@ export interface components {
      * `provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's
      * exchange code, so a caller that shows the list shows two listings apart even when their
      * names are identical — which for a fund quoted in six venues they are.
+     *
+     * `mic` is the field a caller acts on. `exch_code` is OpenFIGI's own spelling and
+     * `AssetCreate.exchange` refuses it with a 400 (`normalise_mic` wants an ISO 10383 MIC), so
+     * without `mic` this route would hand out a listing the caller cannot create. The two
+     * candidate surfaces — here and `POST /api/assets/resolve-identity` — carry the same three
+     * venue fields for that reason; a picker pointed at either can send the same payload.
      */
     LookupCandidate: {
       exch_code: string;
+      /**
+       * @description The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or
+       * more than one venue. The create path sends `mic`, never `exch_code`.
+       */
+      mic?: string | null;
       name: string;
       provider_symbol: string;
     };
@@ -1389,12 +1400,20 @@ export interface operations {
           "application/json": components["schemas"]["AssetOut"];
         };
       };
+      /** @description The ISIN is malformed, or the venue is not a MIC this deployment knows. Nothing was written. */
+      400: {
+        content: never;
+      };
       /** @description Not authenticated */
       401: {
         content: never;
       };
       /** @description Asset not found */
       404: {
+        content: never;
+      };
+      /** @description Another asset in this portfolio already carries this ISIN. Nothing was written. */
+      409: {
         content: never;
       };
     };

@@ -77,8 +77,12 @@ const PROTECTED_ROUTES: &[(&str, &str, Option<Access>)] = &[
     ("GET", "/api/assets/lookup", None),
     // Authenticated, and it resolves nothing the caller supplies: the batch names ISIN+MIC
     // pairs, and everything it answers is either public market data or a resolution already
-    // paid for. It touches no portfolio, asset or transaction row, so there is no id for the
-    // chokepoint to grade - the same reason `GET /api/assets/lookup` is `None` above.
+    // paid for. It writes no portfolio, asset or transaction row, and it reads `assets` only
+    // through `asset_pricing_identity` — the identity join in
+    // `identity_preview::known_identities`, which reaches an asset to get its `isin` and
+    // `exchange`, not to read a holding. So there is no id for the chokepoint to grade - the
+    // same reason `GET /api/assets/lookup` is `None` above. What may cross that read is
+    // pinned by `tests/isolation_test.rs`.
     ("POST", "/api/assets/resolve-identity", None),
     // Authenticates but resolves no caller-supplied id, so `None` — the same
     // shape as `POST /api/portfolios/`.

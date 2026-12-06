@@ -1939,7 +1939,7 @@
       },
       "LookupCandidate": {
         "type": "object",
-        "description": "One listing an ISIN maps to, in the provider's own spelling.\n\nThis is what the resolver found, carried to the caller rather than reduced to one row.\n`provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's\nexchange code, so a caller that shows the list shows two listings apart even when their\nnames are identical — which for a fund quoted in six venues they are.",
+        "description": "One listing an ISIN maps to, in the provider's own spelling.\n\nThis is what the resolver found, carried to the caller rather than reduced to one row.\n`provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's\nexchange code, so a caller that shows the list shows two listings apart even when their\nnames are identical — which for a fund quoted in six venues they are.\n\n`mic` is the field a caller acts on. `exch_code` is OpenFIGI's own spelling and\n`AssetCreate.exchange` refuses it with a 400 (`normalise_mic` wants an ISO 10383 MIC), so\nwithout `mic` this route would hand out a listing the caller cannot create. The two\ncandidate surfaces — here and `POST /api/assets/resolve-identity` — carry the same three\nvenue fields for that reason; a picker pointed at either can send the same payload.",
         "required": [
           "provider_symbol",
           "exch_code",
@@ -1948,6 +1948,11 @@
         "properties": {
           "exch_code": {
             "type": "string"
+          },
+          "mic": {
+            "type": "string",
+            "description": "The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or\nmore than one venue. The create path sends `mic`, never `exch_code`.",
+            "nullable": true
           },
           "name": {
             "type": "string"

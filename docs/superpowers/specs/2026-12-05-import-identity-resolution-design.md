@@ -304,6 +304,23 @@ Twelve backend gates in `AGENTS.md`'s order, plus:
 - **Two providers, one preview.** Identity comes from OpenFIGI, priceability from Yahoo, and they can
   disagree. The design keeps them in different places (§4 versus §5) so a disagreement is visible
   rather than averaged.
+- **The table read is global, not portfolio-scoped.** §4.2 scoped the lookup to "an asset in the
+  caller's portfolio"; the implementation reads `asset_pricing_identity` for every caller, on purpose.
+  The reasoning is D1's: `(isin, exchange)` names an instrument, not a holding, so a second tenant
+  importing the same fund should not pay the provider for the answer the first one already bought. The
+  disclosure is real and worth saying plainly — a `source='human'` row written by one tenant is served
+  to another, labelled `rule: "human"` — which is why §8's isolation case exists: it pins that the
+  answer carries the provider symbol and the rule and nothing else, no asset id, no portfolio id, no
+  symbol, no name, no count of the rows the join matched.
+- **The preview byte budget is a backstop now, not a client-fit guarantee.** This slice added a
+  per-asset resolution array to the staging preview, and `MAX_PREVIEW_BYTES` moved from 16 KB to 24 KB
+  to carry it. The measurements behind that move: the largest legal preview with **no** resolution on
+  it was already 14,153 B against the old 16 KB cap — about 4% from refusing a legal batch before this
+  slice existed — and the largest legal preview with resolution is 22,850 B, which is above the
+  client's 20 KB truncation threshold. No value of the constant holds both properties any more, so the
+  cap is now the guard against a future preview field that nothing bounds, and a preview past 20 KB
+  says so as the first entry in `warnings` instead of being silently truncated in the middle. This is
+  a pre-existing problem the slice made likely, not one it created.
 
 ## 11. Register
 

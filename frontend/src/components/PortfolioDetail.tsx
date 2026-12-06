@@ -200,11 +200,12 @@ export default function PortfolioDetail({
       if (candidates.length > 0) {
         // Several listings, and the API named them instead of picking one. Pre-filling any of
         // them would be a guess made here rather than by the API, so the form stays empty and
-        // the message says why. The picker that lets one be chosen is slice 2; until it ships,
-        // the symbol has to be typed in.
+        // the message says why. A listing picker exists — `ListingPicker`, and the CSV
+        // importer uses it — but this form does not carry one, so here the symbol has to be
+        // typed in after reading the list.
         const shown = candidates.slice(0, 3).map(c => c.provider_symbol).join(', ');
         setLookupError(
-          `This ISIN is listed ${candidates.length} times (${shown}${candidates.length > 3 ? ', …' : ''}) — a listing must be chosen. The listing picker is not built yet, so enter the symbol directly.`
+          `This ISIN is listed ${candidates.length} times (${shown}${candidates.length > 3 ? ', …' : ''}) — a listing must be chosen, and this form has no listing picker: enter the symbol directly.`
         );
       } else if (outcome.kind === 'failed') {
         // A 5xx or a dropped connection, not a verdict on the ISIN.
