@@ -1,8 +1,11 @@
 # Identity resolution for the import paths
 
 - **Date:** 2026-12-05
-- **Status:** Design approved in conversation 2026-12-05; written spec awaiting review. No
-  implementation plan yet.
+- **Status:** **Implemented 2026-12-05** — 11 commits, `8f90962^..232a35a` on
+  `feat/import-identity-resolution-spec`, which is what `git log --oneline` counts over that
+  range; the caret form is what makes the first of them, `8f90962`, part of the count. The design
+  and plan documents sit below the range at `2399082` and `3a73b6e`, and this record is the commit
+  on top of `232a35a`.
 - **Predecessors:** `2026-12-01-pricing-identity-design.md` — this is its **slice 2** (§6), the last
   of the four slices. Slices 1a, 1b and 3 (the price-table split) are on this branch. It answers
   **O10**, the one implementation question §14 still held open, and it consumes **O8**'s
@@ -304,11 +307,11 @@ Twelve backend gates in `AGENTS.md`'s order, plus:
 
 ## 11. Register
 
-| # | Question | Blocks |
+| # | Question | Answer |
 | --- | --- | --- |
-| R1 | **Is the 100-item cap right?** It is one user's whole minute against the anonymous window. A keyed Secret would make it a formality (100 items = 1 request). | Implementation; cheap to change now, expensive after the UI is built around a page size |
-| R2 | **Does the MCP surface need a batch tool?** `lookup_asset` answers one ISIN. Staging now resolves in bulk, so the agent may never need it — but an agent that wants to preview before staging has only the per-item tool. | Nothing in this slice; recorded so it is not rediscovered as an omission |
-| R3 | **Who puts `OPENFIGI_API_KEY` in the Secret, and do we want to?** It changes the arithmetic from 250/min to 25,000/min and makes R1 moot. It also means a key in a sops-encrypted file in `k8s-titan`. | Nothing; it is an operator decision with a cost of one line |
+| R1 | **Is the 100-item cap right?** It is one user's whole minute against the anonymous window. A keyed Secret would make it a formality (100 items = 1 request). | **Carried forward as an operator decision.** Implemented as specified: 100 items per request. Current answer is **unchanged** — the cap stays 100 until a keyed Secret lands, at which point it is worth revisiting (100 items would be one keyed request). |
+| R2 | **Does the MCP surface need a batch tool?** `lookup_asset` answers one ISIN. Staging now resolves in bulk, so the agent may never need it — but an agent that wants to preview before staging has only the per-item tool. | **Carried forward explicitly, not answered.** Nothing in this slice blocks on it. Staging resolves in bulk, so the agent may never need a batch tool; an agent that wants to preview before staging still has only the per-item tool. Recorded so it is not rediscovered as an omission. |
+| R3 | **Who puts `OPENFIGI_API_KEY` in the Secret, and do we want to?** It changes the arithmetic from 250/min to 25,000/min and makes R1 moot. It also means a key in a sops-encrypted file in `k8s-titan`. | **Operator decision, and the current answer is unchanged: the deployment is anonymous.** No key is in the Secret, and the keyed `batch_size() == 100` path stays unexercised. |
 
 | # | Answer |
 | --- | --- |

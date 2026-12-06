@@ -156,6 +156,16 @@ If the database is only reachable from inside the cluster, port-forward first
 forwarded port. All three exit `2` when they cannot answer — treat that as "unknown", not
 as "clean".
 
+### Re-resolving an existing database is not one of these
+
+Re-resolving what a database already holds is `--reresolve-identity --apply`, not a walk of the
+import preview. The preview caps at 100 rows per request, so a paced HTTP walk would reach
+nginx's timeout long before it reached the end of a real asset population; the command has no cap
+and reads the table before the provider. It is a flag on the binary, so unlike the audits above it
+runs where the binary is — `kubectl exec` into the pod and pass the flag, with `DATABASE_URL`
+already in the environment. It is checked before configuration, so the pod having no OIDC
+configuration does not stop it. Dry run is the default: `--apply` writes.
+
 ### Rolling back past `0006` is not a clean operation
 
 `0006_asset_symbol_unique.sql` deliberately does **not** rewrite `assets.symbol`, because

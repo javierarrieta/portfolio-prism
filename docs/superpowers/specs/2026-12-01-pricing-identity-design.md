@@ -3,8 +3,8 @@
 - **Date:** 2026-12-01, rewritten 2026-12-02 after review round 2.
 - **Status:** **1a and 1b shipped.** Three decisions were taken on 2026-12-02 to close round 2's
   design holes. Slice 3, the price-table split, has landed on this branch too (`d8c254b..dc42efc`),
-  so what §14 still holds open is one implementation question — **O10**, slice 2's import endpoint —
-  and **O11**, which is operator work on deploy day rather than code.
+  and slice 2 — **O10**, the import endpoint — was answered and built on 2026-12-05 (§6, §14), so
+  what §14 still holds open is **O11**, which is operator work on deploy day rather than code.
   **Slice 1a shipped 2026-12-02** (14 commits, `e09db93..b5f91df` on `feat/pricing-identity-1a`,
   merged to `docs/pricing-identity-spec`): the column, the identity table, the resolver and its
   adapter, the write-path wiring, the bundle `v2` and the repair command, with all eleven gates
@@ -501,6 +501,21 @@ create path (`AssetCreate`, `AssetOut`, `insert`'s column list — D8), not only
 trip per asset; no endpoint is named, no batch size is set against the 25/minute limit, and
 nothing defines a provider that goes down mid-preview. O10 (§14).
 
+**Answered and built 2026-12-05.** `POST /api/assets/resolve-identity` is this section's endpoint
+(`backend_rust/src/api_routes/resolve_identity.rs`): one request per batch, 100 items, one outcome
+per item in request order so a preview lines up without a second lookup, and a `provider_status`
+of `ok | rate_limited | down` that leaves the rows which resolved resolved — so a preview renders
+during a provider's bad minute instead of refusing over it. The cap is arithmetic against the
+25/minute window, not a page size chosen for the UI. The design is
+`2026-12-05-import-identity-resolution-design.md` §4, and §14's O10 row records the answer.
+
+**The currency half of this section is deferred again, to its own spec.** The reasoning is §2.3 of
+that spec and it is short: the resolver cannot supply a currency. `ResolveOutcome::Resolved`
+carries none (D7), the provider's mapping response carries none, and filling it means reading the
+Yahoo chart envelope's `meta.currency` — a pricing-layer change with its own three-site inventory.
+So after this slice the preview still shows a guessed currency, and for most instruments that guess
+is still `USD`.
+
 ## 7. Failure taxonomy
 
 `#92`'s split — `NoData` ("we asked, there is nothing") versus `ProviderUnavailable` ("we could
@@ -740,7 +755,7 @@ slice 2, which is why they no longer block 1a.
 | --- | --- | --- |
 | O8 | **What `GET /api/assets/lookup` and MCP `lookup_asset` return for `Ambiguous` and `NoUniversalId`.** **ANSWERED 2026-12-03: a `candidates` array.** `symbol`, `name` and `asset_type` became nullable; `Ambiguous` answers 200 with nulls plus the listings the resolver found, on both surfaces, and no longer falls through to Yahoo — that fall-through was the guess. Every other outcome keeps the Yahoo failover, so an unlabelled Yahoo search hit still returns as `Resolved`: a residual guess, left because §2 reuses failover rather than redesigning it. | Built; the picker that consumes `candidates` is slice 2 (O10). |
 | O9 | **Resolution cache policy.** **ANSWERED 2026-12-02: no TTL.** A resolution never expires on a timer; `resolved_at` is a display date, not a freshness gate, and nothing reads it for a decision. An automated resolve never overwrites a row with `source='human'` — a human's listing choice outranks the resolver permanently. The consequence, stated rather than discovered: a **wrong** resolution is also permanent until something forces a re-resolve. That is §11's ticker-reuse risk with a named remedy: a `--force` mode on the repair command that re-resolves assets whose identity is not a human's, printing old and new before writing. Not in 1b; it is the smallest thing that makes "no TTL" livable — and it is what got built next (2026-12-03), so the remedy is no longer outstanding while the no-TTL policy itself is unchanged. | Resolved for 1b; `--force` followed and is built. |
-| O10 | §6's endpoint: no route named, no batch size, no mid-preview outage behaviour. | Slice 2 |
+| O10 | §6's endpoint: no route named, no batch size, no mid-preview outage behaviour. **ANSWERED 2026-12-05: `POST /api/assets/resolve-identity`.** The route is `backend_rust/src/api_routes/resolve_identity.rs`; the batch is capped at 100 items and an over-cap request is a `422` naming the cap rather than a truncation; a row with no ISIN is an outcome, not a refusal; and an outage is per item — the rows that resolved stay resolved and `provider_status` says `rate_limited` or `down`, so an import is never blocked by a third party. Batches answer from the identity table before the provider, so a re-import of a resolved database costs no request. Built by `2026-12-05-import-identity-resolution-design.md`, which is also where the question of whether the cap is right is carried forward (§11 R1) and where D7's currency work is deferred (§2.3). | Slice 2 — shipped. |
 | O11 | Who runs `0007`, and the `--reresolve-identity` pass, on the day. | 1a deploy |
 
 **Resolved**, one line each, so a reader can tell the two apart:
