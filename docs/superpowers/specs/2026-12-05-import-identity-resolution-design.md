@@ -1,16 +1,24 @@
 # Identity resolution for the import paths
 
 - **Date:** 2026-12-05
-- **Status:** **Implemented 2026-12-05** — 11 commits, `8f90962^..232a35a` on
+- **Status:** **Implemented 2026-12-05** — 17 commits, `8f90962^..326cf64` on
   `feat/import-identity-resolution-spec`, which is what `git log --oneline` counts over that
-  range; the caret form is what makes the first of them, `8f90962`, part of the count. The design
-  and plan documents sit below the range at `2399082` and `3a73b6e`, and this record is the commit
-  on top of `232a35a`.
+  range; the caret form is what makes the first of them, `8f90962`, part of the count. Thirteen are
+  the task commits; four are the fix rounds the whole-branch review asked for. The design and plan
+  documents sit below the range at `2399082` and `3a73b6e`.
 - **Predecessors:** `2026-12-01-pricing-identity-design.md` — this is its **slice 2** (§6), the last
   of the four slices. Slices 1a, 1b and 3 (the price-table split) are on this branch. It answers
   **O10**, the one implementation question §14 still held open, and it consumes **O8**'s
   `candidates` array.
-- **Review record:** not yet written; this is the first draft.
+- **Review record:** every task was reviewed as it landed, then the whole branch was reviewed at
+  `0ff7f0b`, which found one Critical and five Important findings — an unbounded candidate list that
+  made staging refuse a batch, a venue edit that skipped create's ISIN validation and silently
+  discarded one of its three input shapes, the missing isolation case §8 asked for, a staging
+  pre-pass that spent provider requests it never paid for, and a lookup route still handing out the
+  venue code the create path refuses. All six are fixed, each with a test that names the mutation it
+  pins, and a scoped re-review of the fixes found one more hole in the same rule (a venue-only PATCH
+  completing a pair another asset already held). Twelve gates green at `326cf64`. The findings and
+  the rulings on them are in `.superpowers/sdd/2026-12-05-import-identity-resolution/progress.md`.
 - **Scope:** the resolution endpoint, the write-boundary checks, the staging pre-pass, and the venue
   edit. **Not** D7's currency work — see §2.3, which defers it to its own spec.
 
