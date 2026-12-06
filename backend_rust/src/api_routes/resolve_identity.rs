@@ -64,6 +64,9 @@ pub struct ItemResultDto {
 pub struct CandidateDto {
     pub provider_symbol: String,
     pub exch_code: String,
+    /// The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or
+    /// more than one venue. The create path sends `mic`, never `exch_code`.
+    pub mic: Option<String>,
     pub name: String,
 }
 
@@ -101,10 +104,12 @@ fn dto(client_ref: &str, outcome: ItemOutcome) -> ItemResultDto {
                         |Candidate {
                              provider_symbol,
                              exch_code,
+                             mic,
                              name,
                          }| CandidateDto {
                             provider_symbol,
                             exch_code,
+                            mic,
                             name,
                         },
                     )

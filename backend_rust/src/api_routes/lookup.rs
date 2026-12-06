@@ -389,11 +389,13 @@ mod tests {
                 Candidate {
                     provider_symbol: "VWCE.DE".into(),
                     exch_code: "GY".into(),
+                    mic: Some("XETR".into()),
                     name: "Vanguard FTSE All-World".into(),
                 },
                 Candidate {
                     provider_symbol: "VWCE.F".into(),
                     exch_code: "GF".into(),
+                    mic: Some("XFRA".into()),
                     name: "Vanguard FTSE All-World".into(),
                 },
             ]),

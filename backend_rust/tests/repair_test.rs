@@ -130,6 +130,7 @@ async fn apply_writes_only_resolved_rows_and_leaves_ambiguous_alone() {
             ResolveOutcome::Ambiguous(vec![Candidate {
                 provider_symbol: "VWCE.DE".into(),
                 exch_code: "GY".into(),
+                mic: Some("XETR".into()),
                 name: "Vanguard FTSE All-World".into(),
             }]),
         ),

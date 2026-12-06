@@ -128,6 +128,18 @@ pub fn exch_code_for(mic: &str) -> Option<&'static str> {
         .map(|(_, c)| *c)
 }
 
+/// The MIC for an OpenFIGI exchange code. `None` when the code maps to zero or more than
+/// one MIC: the join is not a bijection, and `US` belongs to NYSE, Nasdaq and NYSE Arca.
+/// Answering one of those would be a guess — exactly the ambiguity the candidate list exists
+/// to remove, and why a `Candidate` carries this as an `Option` rather than a venue.
+pub fn mic_for_exch_code(code: &str) -> Option<&'static str> {
+    let mut matches = MIC_TO_EXCH_CODE.iter().filter(|(_, c)| *c == code);
+    match (matches.next(), matches.next()) {
+        (Some((mic, _)), None) => Some(mic),
+        _ => None,
+    }
+}
+
 /// Whether one provider call can price this symbol — the roadmap's "can this be priced?",
 /// reduced to the three answers `classify_chart_failure` can already tell apart.
 ///
@@ -175,6 +187,10 @@ pub struct ResolveQuery<'a> {
 pub struct Candidate {
     pub provider_symbol: String,
     pub exch_code: String,
+    /// The ISO 10383 MIC for `exch_code`, when that code names exactly one MIC. `None`
+    /// either for an unknown code or for an ambiguous one like `US` (NYSE, Nasdaq, Arca):
+    /// a caller must not turn a guessed venue into an `AssetCreate.exchange`.
+    pub mic: Option<String>,
     pub name: String,
 }
 
@@ -512,10 +528,17 @@ fn outcome_for(records: &[FigiRecord], mic: Option<&str>) -> ResolveOutcome {
 fn candidate_for(record: &FigiRecord) -> Candidate {
     let ticker = record.ticker.clone().unwrap_or_default();
     let provider_symbol = provider_symbol_for(record).unwrap_or_else(|| ticker.clone());
+    let exch_code = record.exch_code.clone().unwrap_or_default();
+    let mic = record
+        .exch_code
+        .as_deref()
+        .and_then(mic_for_exch_code)
+        .map(|mic| mic.to_string());
     Candidate {
         name: record.name.clone().unwrap_or_else(|| provider_symbol.clone()),
         provider_symbol,
-        exch_code: record.exch_code.clone().unwrap_or_default(),
+        exch_code,
+        mic,
     }
 }
 
@@ -628,8 +651,8 @@ mod tests {
         let r = FakeResolver::new(vec![(
             vec!["IE00BK5BQT80"],
             ResolveOutcome::Ambiguous(vec![
-                Candidate { provider_symbol: "VWCE.DE".into(), exch_code: "GY".into(), name: "Vanguard FTSE All-World".into() },
-                Candidate { provider_symbol: "VWCE.AS".into(), exch_code: "NA".into(), name: "Vanguard FTSE All-World".into() },
+                Candidate { provider_symbol: "VWCE.DE".into(), exch_code: "GY".into(), mic: Some("XETR".into()), name: "Vanguard FTSE All-World".into() },
+                Candidate { provider_symbol: "VWCE.AS".into(), exch_code: "NA".into(), mic: Some("XAMS".into()), name: "Vanguard FTSE All-World".into() },
             ]),
         )]);
         let out = r.resolve_many(&[query("IE00BK5BQT80", None)]).await;
@@ -688,6 +711,13 @@ mod tests {
         assert_eq!(exch_code_for("XETR"), Some("GY"));
         assert_eq!(exch_code_for("xetr"), None, "callers normalise first");
         assert_eq!(exch_code_for("ZZZZ"), None);
+    }
+
+    #[test]
+    fn the_openfigi_code_maps_back_to_at_most_one_mic() {
+        assert_eq!(mic_for_exch_code("IM"), Some("XMIL"), "a 1:1 code resolves");
+        assert_eq!(mic_for_exch_code("US"), None, "US is three MICs, never a guess");
+        assert_eq!(mic_for_exch_code("ZZ"), None, "an unknown code is no venue");
     }
 
     #[test]
@@ -798,6 +828,7 @@ mod tests {
             ResolveOutcome::Ambiguous(vec![Candidate {
                 provider_symbol: "2330".into(),
                 exch_code: "ZZ".into(),
+                mic: None,
                 name: "TSMC".into(),
             }])
         );

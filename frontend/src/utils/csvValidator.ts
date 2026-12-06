@@ -1,4 +1,5 @@
 import type { ColumnMapping, CsvValidationRow } from '../types/csv';
+import { isinProblem } from './isinValidator';
 
 interface DateFormat {
   regex: RegExp;
@@ -364,6 +365,26 @@ function validateFee(
   return errors;
 }
 
+function validateIsin(
+  isinStr: string,
+  row: number
+): CsvValidationRow[] {
+  const errors: CsvValidationRow[] = [];
+
+  const trimmed = isinStr.trim();
+  // A missing ISIN is "the statement did not say", not a refusal. A present-but-invalid
+  // ISIN would be refused by the write path with a 400, so it is flagged here instead.
+  if (!trimmed) {
+    return errors;
+  }
+
+  if (isinProblem(trimmed) !== null) {
+    errors.push({ row, field: 'isin', message: `Invalid ISIN: "${trimmed}"` });
+  }
+
+  return errors;
+}
+
 export interface ValidatedRow {
   row: number;
   date: string;
@@ -430,6 +451,7 @@ export function validateCsvRow(
   allErrors.push(...validateQuantity(qtyRaw, rowNum));
   allErrors.push(...validatePrice(priceRaw, rowNum));
   allErrors.push(...validateFee(feeRaw, rowNum));
+  allErrors.push(...validateIsin(isinRaw, rowNum));
 
   const upperType = typeRaw.trim().toUpperCase();
   const normalizedType: 'BUY' | 'SELL' | 'SPLIT' = (upperType === 'SELL' ? 'SELL' : upperType === 'SPLIT' ? 'SPLIT' : 'BUY');

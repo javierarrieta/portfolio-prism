@@ -1,6 +1,6 @@
 mod common;
 
-use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
+use backend_rust::services::identity::{Candidate, FakeResolver, ResolveOutcome};
 use common::{build_rocket_with_identity, db_with_user};
 
 fn body(items: serde_json::Value) -> serde_json::Value {
@@ -60,6 +60,51 @@ async fn the_cap_answers_422_and_a_junk_mic_answers_400() {
     assert_eq!(resp.status(), rocket::http::Status::BadRequest);
     let json: serde_json::Value = resp.into_json().await.unwrap();
     assert_eq!(json["client_ref"], "row-3", "the refusal names the row");
+}
+
+#[rocket::async_test]
+async fn a_candidate_carries_the_mic_for_a_1_to_1_code_and_none_for_us() {
+    // The picker's create payload must send `mic`, not `exch_code`: `XMIL` is what
+    // `normalise_mic` accepts, `IM` is not, and `US` names three venues at once.
+    let (pool, uid) = db_with_user("route-candidate-mic").await;
+    let client = rocket::local::asynchronous::Client::tracked(build_rocket_with_identity(
+        pool,
+        uid,
+        FakeResolver::new(vec![(
+            vec!["IE00BK5BQT80"],
+            ResolveOutcome::Ambiguous(vec![
+                Candidate {
+                    provider_symbol: "VWCE.MI".into(),
+                    exch_code: "IM".into(),
+                    mic: Some("XMIL".into()),
+                    name: "Vanguard FTSE All-World".into(),
+                },
+                Candidate {
+                    provider_symbol: "AAPL".into(),
+                    exch_code: "US".into(),
+                    mic: None,
+                    name: "Apple Inc.".into(),
+                },
+            ]),
+        )]),
+    ))
+    .await
+    .unwrap();
+
+    let resp = client
+        .post("/api/assets/resolve-identity")
+        .header(common::session_header())
+        .json(&body(serde_json::json!([{
+            "client_ref": "1",
+            "isin": "IE00BK5BQT80",
+            "exchange": "",
+        }])))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), rocket::http::Status::Ok);
+    let json: serde_json::Value = resp.into_json().await.unwrap();
+    assert_eq!(json["items"][0]["candidates"][0]["mic"], "XMIL");
+    assert!(json["items"][0]["candidates"][1]["mic"].is_null());
 }
 
 #[rocket::async_test]

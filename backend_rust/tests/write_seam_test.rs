@@ -647,11 +647,13 @@ async fn an_ambiguous_isin_answers_200_with_its_candidates_and_no_symbol() {
             Candidate {
                 provider_symbol: "VWCE.DE".into(),
                 exch_code: "GY".into(),
+                mic: Some("XETR".into()),
                 name: "Vanguard FTSE All-World".into(),
             },
             Candidate {
                 provider_symbol: "VWCE.F".into(),
                 exch_code: "GF".into(),
+                mic: Some("XFRA".into()),
                 name: "Vanguard FTSE All-World".into(),
             },
         ]),

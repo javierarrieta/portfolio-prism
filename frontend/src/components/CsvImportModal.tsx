@@ -216,6 +216,7 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
         continue;
       }
 
+      const selectedListing = selectedListings[String(row.row)];
       let asset = assets.find((a) => a.symbol.toUpperCase() === row.symbol.toUpperCase());
 
       if (!asset) {
@@ -229,7 +230,7 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
               asset_type: 'STOCK',
               currency: 'USD',
               isin: row.isin,
-              exchange: selectedListings[String(row.row)]?.exch_code ?? row.exchange,
+              exchange: selectedListing ? (selectedListing.mic ?? '') : row.exchange,
             }),
           });
           if (!res.ok) {
@@ -658,7 +659,9 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
                               <ListingPicker candidates={item.candidates} onPick={(c) => handlePick(item.client_ref, c)} />
                               {selected && (
                                 <span data-testid={`listing-selected-${item.client_ref}`}>
-                                  Using {selected.provider_symbol} on {selected.exch_code}
+                                  {selected.mic
+                                    ? `Using ${selected.provider_symbol} on ${selected.mic}`
+                                    : 'will be priced by its label'}
                                 </span>
                               )}
                             </div>

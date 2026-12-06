@@ -2,10 +2,17 @@
  *
  * Two listings of one fund have identical names — that is not a bug in the data, it is what
  * a fund quoted in six venues looks like — so the ticker and the venue are what tell them
- * apart. The value handed back is the venue (`exch_code`), because a human choosing a listing
- * is choosing where it trades, and the provider symbol is derived server-side from that.
+ * apart. The create path sends the listing's MIC (`mic`), never `exch_code` — a human
+ * choosing a listing is choosing where it trades, and the provider symbol is derived
+ * server-side from that. `mic` is `null` when the provider's code names zero or more than
+ * one venue; a picked listing with no MIC is priced by its label instead.
  */
-export type Candidate = { provider_symbol: string; exch_code: string; name: string };
+export type Candidate = {
+  provider_symbol: string;
+  exch_code: string;
+  mic: string | null;
+  name: string;
+};
 
 export default function ListingPicker({ candidates, onPick }: {
   candidates: Candidate[];

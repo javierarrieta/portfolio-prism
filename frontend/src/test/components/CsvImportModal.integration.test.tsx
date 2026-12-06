@@ -323,8 +323,8 @@ describe('CsvImportModal integration', () => {
               security_type: null,
               rule: null,
               candidates: [
-                { provider_symbol: 'AAPL.US', exch_code: 'US', name: 'Apple Inc.' },
-                { provider_symbol: 'AAPL.MX', exch_code: 'MX', name: 'Apple Inc.' },
+                { provider_symbol: 'AAPL.US', exch_code: 'US', mic: null, name: 'Apple Inc.' },
+                { provider_symbol: 'AAPL.MX', exch_code: 'MX', mic: null, name: 'Apple Inc.' },
               ],
               retry_after_seconds: null,
             },
@@ -349,9 +349,9 @@ describe('CsvImportModal integration', () => {
 
     const csvContent = [
       'date,symbol,type,quantity,price,isin,exchange',
-      '2024-01-15,VWCE,BUY,10,150.00,IE00BK5BZW86,XETR',
+      '2024-01-15,VWCE,BUY,10,150.00,IE00BK5BQT80,XETR',
       '2024-01-16,AAPL,BUY,5,180.00,US0378331005,',
-      '2024-01-17,FOO,BUY,1,10.00,US1234567890,',
+      '2024-01-17,FOO,BUY,1,10.00,US5949181045,',
     ].join('\n');
 
     await uploadAndReachReview(csvContent);
@@ -363,13 +363,13 @@ describe('CsvImportModal integration', () => {
 
     expect(resolveBodies).toHaveLength(1);
     expect(resolveBodies[0].items).toEqual([
-      { client_ref: '1', isin: 'IE00BK5BZW86', exchange: 'XETR' },
+      { client_ref: '1', isin: 'IE00BK5BQT80', exchange: 'XETR' },
       { client_ref: '2', isin: 'US0378331005', exchange: '' },
-      { client_ref: '3', isin: 'US1234567890', exchange: '' },
+      { client_ref: '3', isin: 'US5949181045', exchange: '' },
     ]);
   });
 
-  test('a picked listing sends the venue, never the provider symbol', async () => {
+  test('a picked listing sends the MIC, never the provider code or symbol', async () => {
     const assetBodies: Record<string, unknown>[] = [];
     server.use(
       http.post('/api/assets/resolve-identity', async () => {
@@ -384,8 +384,8 @@ describe('CsvImportModal integration', () => {
               security_type: null,
               rule: null,
               candidates: [
-                { provider_symbol: 'VWCE.DE', exch_code: 'GER', name: 'Vanguard FTSE All-World' },
-                { provider_symbol: 'VWCE.MI', exch_code: 'MIL', name: 'Vanguard FTSE All-World' },
+                { provider_symbol: 'VWCE.DE', exch_code: 'GY', mic: 'XETR', name: 'Vanguard FTSE All-World' },
+                { provider_symbol: 'VWCE.MI', exch_code: 'IM', mic: 'XMIL', name: 'Vanguard FTSE All-World' },
               ],
               retry_after_seconds: null,
             },
@@ -415,10 +415,11 @@ describe('CsvImportModal integration', () => {
       })
     );
 
-    const csvContent = 'date,symbol,type,quantity,price,isin\n2024-01-15,VWCE,BUY,10,150.00,IE00BK5BZW86';
+    const csvContent = 'date,symbol,type,quantity,price,isin\n2024-01-15,VWCE,BUY,10,150.00,IE00BK5BQT80';
     await uploadAndReachReview(csvContent);
 
     await userEvent.click(await screen.findByRole('button', { name: /VWCE\.MI/ }));
+    expect(await screen.findByTestId('listing-selected-1')).toHaveTextContent('Using VWCE.MI on XMIL');
     fireEvent.click(screen.getByRole('button', { name: /confirm and import/i }));
 
     await waitFor(() => {
@@ -426,8 +427,69 @@ describe('CsvImportModal integration', () => {
     });
 
     expect(assetBodies).toHaveLength(1);
-    expect(assetBodies[0]).toMatchObject({ symbol: 'VWCE', isin: 'IE00BK5BZW86', exchange: 'MIL' });
+    expect(assetBodies[0]).toMatchObject({ symbol: 'VWCE', isin: 'IE00BK5BQT80', exchange: 'XMIL' });
     expect(assetBodies[0]).not.toHaveProperty('provider_symbol');
+  });
+
+  test('a picked listing with no MIC sends an empty exchange', async () => {
+    const assetBodies: Record<string, unknown>[] = [];
+    server.use(
+      http.post('/api/assets/resolve-identity', async () => {
+        return HttpResponse.json({
+          items: [
+            {
+              client_ref: '1',
+              kind: 'ambiguous',
+              provider_symbol: null,
+              ticker: null,
+              name: null,
+              security_type: null,
+              rule: null,
+              candidates: [
+                { provider_symbol: 'AAPL', exch_code: 'US', mic: null, name: 'Apple Inc.' },
+                { provider_symbol: 'AAPL.B', exch_code: 'US', mic: null, name: 'Apple Inc.' },
+              ],
+              retry_after_seconds: null,
+            },
+          ],
+          provider_status: 'ok',
+          resolved: 0,
+          unverified: 0,
+        });
+      }),
+      http.post('/api/portfolios/:portfolioId/assets', async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        assetBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: 43,
+            portfolio_id: 1,
+            symbol: 'AAPL',
+            name: 'AAPL',
+            asset_type: 'STOCK',
+            sector: undefined,
+            currency: 'USD',
+            isin: null,
+            transactions: [],
+          },
+          { status: 201 }
+        );
+      })
+    );
+
+    const csvContent = 'date,symbol,type,quantity,price,isin,exchange\n2024-01-15,AAPL,BUY,5,180.00,US0378331005,XNAS';
+    await uploadAndReachReview(csvContent);
+
+    await userEvent.click(await screen.findByRole('button', { name: /AAPL US/ }));
+    expect(await screen.findByTestId('listing-selected-1')).toHaveTextContent('will be priced by its label');
+    fireEvent.click(screen.getByRole('button', { name: /confirm and import/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 transactions imported successfully/i)).toBeInTheDocument();
+    });
+
+    expect(assetBodies).toHaveLength(1);
+    expect(assetBodies[0]).toMatchObject({ symbol: 'AAPL', isin: 'US0378331005', exchange: '' });
   });
 
   test('previews at most the first 100 rows and says so', async () => {

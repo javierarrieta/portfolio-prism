@@ -1810,6 +1810,11 @@
           "exch_code": {
             "type": "string"
           },
+          "mic": {
+            "type": "string",
+            "description": "The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or\nmore than one venue. The create path sends `mic`, never `exch_code`.",
+            "nullable": true
+          },
           "name": {
             "type": "string"
           },
