@@ -476,6 +476,15 @@ pub async fn seed_asset(pool: &DbPool, portfolio_id: i64, symbol: &str, name: &s
     res.0
 }
 
+/// An asset with no identity row — the state a venue edit is the fix for. The caller gets
+/// both ids: the route path needs the portfolio, and the assertions need the asset.
+#[allow(dead_code)]
+pub async fn seed_asset_for_edit(pool: &DbPool, uid: i64, symbol: &str) -> (i64, i64) {
+    let pid = seed_portfolio(pool, uid, "P", "EUR").await;
+    let aid = seed_asset(pool, pid, symbol, symbol).await;
+    (pid, aid)
+}
+
 /// An asset carrying the identity columns 1a added, for tests that resolve rather than price.
 #[allow(dead_code)]
 pub async fn seed_asset_identity(

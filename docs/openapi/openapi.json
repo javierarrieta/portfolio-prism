@@ -1736,6 +1736,15 @@
         "properties": {
           "currency": {
             "type": "string"
+          },
+          "exchange": {
+            "type": "string",
+            "nullable": true
+          },
+          "isin": {
+            "type": "string",
+            "description": "Optional: an absent field means \"unchanged\", which is why these are `Option` and\n`currency` is not. `symbol` is deliberately absent — the bundle is label-keyed, so a\nrename changes how a future restore matches price rows (§7).",
+            "nullable": true
           }
         }
       },

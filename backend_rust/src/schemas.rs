@@ -136,6 +136,13 @@ pub struct PortfolioUpdate {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct AssetUpdate {
     pub currency: String,
+    /// Optional: an absent field means "unchanged", which is why these are `Option` and
+    /// `currency` is not. `symbol` is deliberately absent — the bundle is label-keyed, so a
+    /// rename changes how a future restore matches price rows (§7).
+    #[serde(default)]
+    pub isin: Option<String>,
+    #[serde(default)]
+    pub exchange: Option<String>,
 }
 
 // --- API error ---
@@ -907,10 +914,14 @@ mod tests {
     fn test_asset_update_roundtrip() {
         let u = AssetUpdate {
             currency: "GBP".to_string(),
+            isin: Some("IE00BK5BZW84".to_string()),
+            exchange: Some("XETR".to_string()),
         };
         let json = serde_json::to_string(&u).unwrap();
         let deserialized: AssetUpdate = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.currency, "GBP");
+        assert_eq!(deserialized.isin.as_deref(), Some("IE00BK5BZW84"));
+        assert_eq!(deserialized.exchange.as_deref(), Some("XETR"));
     }
 
     #[test]

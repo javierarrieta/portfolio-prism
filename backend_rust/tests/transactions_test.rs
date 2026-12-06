@@ -1,6 +1,7 @@
 mod common;
 
-use common::{build_rocket, db_with_user, seed_asset, seed_portfolio, seed_transaction};
+use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
+use common::{build_rocket, build_rocket_with_identity, db_with_user, seed_asset, seed_portfolio, seed_transaction};
 use rocket::http::Status;
 use rocket::local::asynchronous::Client;
 use rocket::serde::json::Json;
@@ -293,6 +294,67 @@ async fn test_update_asset_currency() {
     // Verify the change persisted by listing transactions (which includes asset info)
     let resp = client.get(format!("/api/portfolios/{}/transactions", port_id)).dispatch().await;
     assert_eq!(resp.status(), Status::Ok);
+}
+
+#[rocket::async_test]
+async fn a_venue_edit_re_resolves_and_is_stored_as_a_human_choice() {
+    let (pool, uid) = db_with_user("venue-edit").await;
+    let (pid, aid) = common::seed_asset_for_edit(&pool, uid, "GTQ1").await;
+    let resolver = FakeResolver::new(vec![(vec!["IE00BK5BZW84"], ResolveOutcome::Resolved {
+        provider_symbol: "VWCE.DE".into(), ticker: Some("VWCE".into()),
+        name: Some("Vanguard".into()), security_type: Some("ETF".into()),
+    })]);
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool.clone(), uid, resolver)).await.unwrap();
+
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "isin": "IE00BK5BZW84", "exchange": "XETR"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), rocket::http::Status::Ok);
+
+    let (source, provider_symbol, exchange): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT i.source, i.provider_symbol, a.exchange
+           FROM asset_pricing_identity i JOIN assets a ON a.id = i.asset_id WHERE a.id = $1")
+        .bind(aid).fetch_one(&pool).await.unwrap();
+    assert_eq!(source, "human");
+    assert_eq!(provider_symbol, "VWCE.DE");
+    assert_eq!(exchange.as_deref(), Some("XETR"), "the venue is stored on the asset too");
+}
+
+#[rocket::async_test]
+async fn a_body_that_tries_to_rename_the_symbol_is_refused_or_ignored() {
+    // `symbol` stays out of the payload (spec §7). `AssetUpdate` has no such field, so serde
+    // ignores it - and this test says so out loud, so adding the field breaks it.
+    let (pool, uid) = db_with_user("venue-rename").await;
+    let (pid, aid) = common::seed_asset_for_edit(&pool, uid, "GTQ1").await;
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool.clone(), uid, FakeResolver::always(ResolveOutcome::NoUniversalId))
+    ).await.unwrap();
+
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "symbol": "VWCE"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), rocket::http::Status::Ok);
+    let (symbol,): (String,) = sqlx::query_as("SELECT symbol FROM assets WHERE id = $1")
+        .bind(aid).fetch_one(&pool).await.unwrap();
+    assert_eq!(symbol, "GTQ1", "a rename must not be possible through this route");
+}
+
+#[rocket::async_test]
+async fn a_junk_venue_on_patch_is_a_400_not_a_500() {
+    let (pool, uid) = db_with_user("venue-junk").await;
+    let (pid, aid) = common::seed_asset_for_edit(&pool, uid, "GTQ1").await;
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool, uid, FakeResolver::always(ResolveOutcome::NoUniversalId))
+    ).await.unwrap();
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "exchange": "nope"}))
+        .dispatch().await;
+    // `normalise_mic` upper-cases then validates; `nope` is not a MIC.
+    assert_eq!(resp.status(), rocket::http::Status::BadRequest);
 }
 
 #[tokio::test]

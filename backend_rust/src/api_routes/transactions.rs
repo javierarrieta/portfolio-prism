@@ -10,7 +10,7 @@ use crate::db::DbPool;
 use crate::models::{Asset, Transaction};
 use crate::schemas::{ApiError, AssetCreate, AssetDeleteConfirm, AssetOut, AssetUpdate, TransactionCreate, TransactionOut};
 use crate::services::currency_service::CurrencyService;
-use crate::services::identity::{priceability, IdentityResolver, Priceability};
+use crate::services::identity::{normalise_mic, priceability, IdentityResolver, Priceability};
 use crate::access::{require, require_asset, require_asset_in, require_transaction, Access};
 use crate::auth::guard::AuthedUser;
 
@@ -119,18 +119,32 @@ async fn resolve_for_create(
     resolver: &std::sync::Arc<dyn IdentityResolver>,
     create: &AssetCreate,
 ) -> Option<crate::services::assets::Resolution> {
-    use crate::services::identity::{normalise_mic, ResolveOutcome, ResolveQuery};
+    use crate::services::identity::normalise_mic;
     let isin = create.isin.trim().to_ascii_uppercase();
-    if isin.is_empty() {
-        return None;
-    }
     // An unknown MIC is `insert`'s refusal to make (`WriteError::MicInvalid`), not this
     // helper's: the venue is not resolvable here anyway, so `None` means "no venue stated"
     // and the query says `isin-unique` rather than claiming a venue was used.
     let mic = normalise_mic(&create.exchange).ok().flatten();
+    resolve_for_pair(resolver, &isin, mic).await
+}
+
+/// One resolution request for an already-normalised ISIN and MIC.
+///
+/// The venue edit shares this with [`resolve_for_create`]: the request shape is the same, only
+/// the caller's field layout differs. Both paths resolve before a connection is taken, so the
+/// provider call never holds a pooled connection or a row lock.
+async fn resolve_for_pair(
+    resolver: &std::sync::Arc<dyn IdentityResolver>,
+    isin: &str,
+    mic: Option<String>,
+) -> Option<crate::services::assets::Resolution> {
+    use crate::services::identity::{ResolveOutcome, ResolveQuery};
+    if isin.is_empty() {
+        return None;
+    }
     let outcome = resolver
         .resolve_many(&[ResolveQuery {
-            isin: &isin,
+            isin,
             mic: mic.as_deref(),
         }])
         .await;
@@ -160,22 +174,63 @@ pub async fn update_asset(
     portfolio_id: i64,
     asset_id: i64,
     pool: &State<DbPool>,
+    resolver: &State<std::sync::Arc<dyn IdentityResolver>>,
     update: Json<AssetUpdate>
 ) -> Result<Json<AssetOut>, Status> {
     require_asset_in(pool.inner(), user.id, portfolio_id, asset_id, Access::Editor).await?;
 
-    // The `AND portfolio_id = ?` predicate below stays on purpose. The guard and the
-    // write are two statements; the predicate is what makes the write itself
-    // incapable of crossing portfolios if the guard is ever refactored away.
+    // A venue is a human decision, so it is resolved and written the same way a create's is:
+    // by the server, stored as `source='human'`. A junk MIC is a 400 here for the same reason
+    // it is on create — the column's CHECK would otherwise surface it as a 500.
+    let exchange = match update.exchange.as_deref() {
+        Some(raw) => Some(normalise_mic(raw).map_err(|_| Status::BadRequest)?.ok_or(Status::BadRequest)?),
+        None => None,
+    };
+    let isin = update.isin.as_ref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+
+    // Resolve before the connection is taken, for the same reason `create_asset` does: the
+    // resolver is a network call, and holding a pooled connection or a row lock across it
+    // would make a slow provider a slow database. A PATCH that changes only `currency` never
+    // reaches this call, so it spends no provider request and leaves the identity row alone.
+    let identity = match &exchange {
+        Some(venue) => resolve_for_pair(resolver, isin.as_deref().unwrap_or(""), Some(venue.clone())).await,
+        None => None,
+    };
+
+    // The `AND portfolio_id = ?` predicates below stay on purpose. The guard and the writes
+    // are separate statements; the predicate is what makes each write itself incapable of
+    // crossing portfolios if the guard is ever refactored away.
+    let mut tx = pool
+        .inner()
+        .begin()
+        .await
+        .map_err(|_| Status::InternalServerError)?;
     sqlx::query!(
         "UPDATE assets SET currency = $1 WHERE id = $2 AND portfolio_id = $3",
         &update.currency,
         asset_id,
         portfolio_id
     )
-    .execute(pool.inner())
+    .execute(&mut *tx)
     .await
     .map_err(|_| Status::InternalServerError)?;
+    if let Some(venue) = &exchange {
+        sqlx::query("UPDATE assets SET exchange = $1 WHERE id = $2 AND portfolio_id = $3")
+            .bind(venue).bind(asset_id).bind(portfolio_id).execute(&mut *tx).await
+            .map_err(|_| Status::InternalServerError)?;
+        if let Some(isin) = &isin {
+            sqlx::query("UPDATE assets SET isin = $1 WHERE id = $2 AND portfolio_id = $3")
+                .bind(isin).bind(asset_id).bind(portfolio_id).execute(&mut *tx).await
+                .map_err(|_| Status::InternalServerError)?;
+        }
+        if let Some(identity) = &identity {
+            crate::services::assets::upsert_identity(&mut tx, asset_id, identity).await
+                .map_err(|_| Status::InternalServerError)?;
+        }
+    }
+    tx.commit()
+        .await
+        .map_err(|_| Status::InternalServerError)?;
 
     let asset = sqlx::query_as!(
         Asset,
