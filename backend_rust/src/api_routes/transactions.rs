@@ -6,10 +6,12 @@ use rocket::{
     request::Request,
     serde::json::Json,
 };
+use crate::api_routes::lookup::is_valid_isin;
 use crate::db::DbPool;
 use crate::models::{Asset, Transaction};
 use crate::schemas::{ApiError, AssetCreate, AssetDeleteConfirm, AssetOut, AssetUpdate, TransactionCreate, TransactionOut};
 use crate::services::currency_service::CurrencyService;
+use crate::services::error::WriteError;
 use crate::services::identity::{normalise_mic, priceability, IdentityResolver, Priceability};
 use crate::access::{require, require_asset, require_asset_in, require_transaction, Access};
 use crate::auth::guard::AuthedUser;
@@ -165,7 +167,9 @@ async fn resolve_for_pair(
     path = "/api/portfolios/<portfolio_id>/assets/<asset_id>",
     responses(
         (status = 200, description = "Asset updated", body = AssetOut),
-        (status = 404, description = "Asset not found")
+        (status = 400, description = "The ISIN is malformed, or the venue is not a MIC this deployment knows. Nothing was written."),
+        (status = 404, description = "Asset not found"),
+        (status = 409, description = "Another asset in this portfolio already carries this ISIN. Nothing was written.")
     )
 )]
 #[patch("/portfolios/<portfolio_id>/assets/<asset_id>", data = "<update>")]
@@ -181,20 +185,69 @@ pub async fn update_asset(
 
     // A venue is a human decision, so it is resolved and written the same way a create's is:
     // by the server, stored as `source='human'`. A junk MIC is a 400 here for the same reason
-    // it is on create — the column's CHECK would otherwise surface it as a 500.
-    let exchange = match update.exchange.as_deref() {
-        Some(raw) => Some(normalise_mic(raw).map_err(|_| Status::BadRequest)?.ok_or(Status::BadRequest)?),
+    // it is on create — the column's CHECK would otherwise surface it as a 500. An *empty*
+    // venue is not a refusal and not a way to clear the column: it means "the statement did
+    // not say", exactly as on create, so it is treated as absent.
+    let body_exchange: Option<String> = match update.exchange.as_deref() {
+        Some(raw) => normalise_mic(raw).map_err(|_| Status::BadRequest)?,
         None => None,
     };
-    let isin = update.isin.as_ref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+    let body_isin = update.isin.as_ref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+
+    // What the row already carries, because a PATCH is a partial edit. The pair to resolve is
+    // the one the request *completes*, not the one it happens to mention: a venue-only edit
+    // used to store a venue its `provider_symbol` was never derived from, and an ISIN-only edit
+    // used to answer 200 having written nothing at all. This route is the named repair path for
+    // a row with a stored ISIN and no venue, so a 200 that fixes nothing is the worst answer it
+    // can give.
+    let stored = sqlx::query_as!(
+        Asset,
+        "SELECT * FROM assets WHERE id = $1 AND portfolio_id = $2",
+        asset_id,
+        portfolio_id
+    )
+    .fetch_optional(pool.inner())
+    .await
+    .map_err(|_| Status::InternalServerError)?
+    .ok_or(Status::NotFound)?;
+    let effective_isin = body_isin
+        .clone()
+        .or(stored.isin.clone())
+        .unwrap_or_default();
+    let effective_exchange = body_exchange.clone().or(stored.exchange.clone());
+
+    // Create's two ISIN rules, restated for an edit so this route cannot store what a POST
+    // would refuse: a bad check digit (400) and an ISIN a *different* asset in the same
+    // portfolio already carries (409). Both run before anything is written, so a refusal is a
+    // no-op, and both run before the resolve, so a refusal spends no provider request. The
+    // collision read excludes this asset: re-sending the ISIN it already carries is not a
+    // collision with itself.
+    if let Some(isin) = &body_isin {
+        if !is_valid_isin(isin) {
+            return Err(WriteError::IsinInvalid.into());
+        }
+        crate::services::assets::ensure_isin_free(
+            pool.inner(),
+            portfolio_id,
+            isin,
+            effective_exchange.as_deref(),
+            Some(asset_id),
+        )
+        .await?;
+    }
 
     // Resolve before the connection is taken, for the same reason `create_asset` does: the
     // resolver is a network call, and holding a pooled connection or a row lock across it
-    // would make a slow provider a slow database. A PATCH that changes only `currency` never
-    // reaches this call, so it spends no provider request and leaves the identity row alone.
-    let identity = match &exchange {
-        Some(venue) => resolve_for_pair(resolver, isin.as_deref().unwrap_or(""), Some(venue.clone())).await,
-        None => None,
+    // would make a slow provider a slow database. A PATCH that says nothing about identity —
+    // currency only, or an empty venue that means "absent" — never reaches this call, so it
+    // spends no provider request and leaves the identity row alone. When the effective pair has
+    // no ISIN to ask about there is nothing to resolve, and `resolve_for_pair` says so; the
+    // human's words are still written, and no identity row is stored, which is create's posture
+    // for a resolution the provider could not answer (§7).
+    let identity = if body_isin.is_none() && body_exchange.is_none() {
+        None
+    } else {
+        resolve_for_pair(resolver, &effective_isin, effective_exchange.clone()).await
     };
 
     // The `AND portfolio_id = ?` predicates below stay on purpose. The guard and the writes
@@ -214,19 +267,21 @@ pub async fn update_asset(
     .execute(&mut *tx)
     .await
     .map_err(|_| Status::InternalServerError)?;
-    if let Some(venue) = &exchange {
+    // Each supplied field is written on its own. They used to be nested, which is how an
+    // ISIN-only edit silently discarded its ISIN.
+    if let Some(venue) = &body_exchange {
         sqlx::query("UPDATE assets SET exchange = $1 WHERE id = $2 AND portfolio_id = $3")
             .bind(venue).bind(asset_id).bind(portfolio_id).execute(&mut *tx).await
             .map_err(|_| Status::InternalServerError)?;
-        if let Some(isin) = &isin {
-            sqlx::query("UPDATE assets SET isin = $1 WHERE id = $2 AND portfolio_id = $3")
-                .bind(isin).bind(asset_id).bind(portfolio_id).execute(&mut *tx).await
-                .map_err(|_| Status::InternalServerError)?;
-        }
-        if let Some(identity) = &identity {
-            crate::services::assets::upsert_identity(&mut tx, asset_id, identity).await
-                .map_err(|_| Status::InternalServerError)?;
-        }
+    }
+    if let Some(isin) = &body_isin {
+        sqlx::query("UPDATE assets SET isin = $1 WHERE id = $2 AND portfolio_id = $3")
+            .bind(isin).bind(asset_id).bind(portfolio_id).execute(&mut *tx).await
+            .map_err(|_| Status::InternalServerError)?;
+    }
+    if let Some(identity) = &identity {
+        crate::services::assets::upsert_identity(&mut tx, asset_id, identity).await
+            .map_err(|_| Status::InternalServerError)?;
     }
     tx.commit()
         .await

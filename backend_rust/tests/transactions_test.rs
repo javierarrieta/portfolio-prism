@@ -357,6 +357,176 @@ async fn a_junk_venue_on_patch_is_a_400_not_a_500() {
     assert_eq!(resp.status(), rocket::http::Status::BadRequest);
 }
 
+/// A `Resolved` answer carrying only what the write path reads.
+///
+/// `resolve_for_pair` reads `provider_symbol` and nothing else; `ticker`, `name` and
+/// `security_type` belong to the lookup route and to the staged import, not to this route.
+fn resolved(provider_symbol: &str) -> ResolveOutcome {
+    ResolveOutcome::Resolved {
+        provider_symbol: provider_symbol.into(),
+        ticker: None,
+        name: None,
+        security_type: None,
+    }
+}
+
+/// The asset's identity row as `(source, provider_symbol)`, or `None` when it has none.
+async fn stored_identity(pool: &backend_rust::db::DbPool, asset_id: i64) -> Option<(String, String)> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT source, provider_symbol FROM asset_pricing_identity WHERE asset_id = $1")
+        .bind(asset_id).fetch_optional(pool).await.unwrap()
+}
+
+async fn stored_asset(pool: &backend_rust::db::DbPool, asset_id: i64) -> (Option<String>, Option<String>, String) {
+    sqlx::query_as::<_, (Option<String>, Option<String>, String)>(
+        "SELECT isin, exchange, currency FROM assets WHERE id = $1")
+        .bind(asset_id).fetch_one(pool).await.unwrap()
+}
+
+#[rocket::async_test]
+async fn a_junk_isin_on_patch_is_a_400_and_writes_nothing() {
+    // The route upper-cased and stored whatever the body said, so `{"isin":"junk"}` left an
+    // asset carrying `JUNK` — the state create's `IsinInvalid` refusal exists to prevent.
+    let (pool, uid) = db_with_user("patch-isin-junk").await;
+    let pid = seed_portfolio(&pool, uid, "Patch Junk ISIN", "EUR").await;
+    let aid = common::seed_asset_identity(&pool, pid, "GTQ1", "Invesco", Some("IE00BK5BZW84"), Some("XETR")).await;
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool.clone(), uid, FakeResolver::always(resolved("VWCE.DE")))
+    ).await.unwrap();
+
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "isin": "junk"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), Status::BadRequest);
+
+    // *Nothing* was written, including the currency the body also carried: the refusal happens
+    // before the transaction opens, so a bad ISIN cannot ride in on an otherwise valid edit.
+    let (isin, exchange, currency) = stored_asset(&pool, aid).await;
+    assert_eq!(isin.as_deref(), Some("IE00BK5BZW84"), "the stored ISIN outlives a refused one");
+    assert_eq!(exchange.as_deref(), Some("XETR"));
+    assert_eq!(currency, "USD", "a refused PATCH writes no field, not even the valid one");
+}
+
+#[rocket::async_test]
+async fn an_isin_another_asset_in_the_portfolio_already_carries_is_a_409() {
+    let (pool, uid) = db_with_user("patch-isin-taken").await;
+    let pid = seed_portfolio(&pool, uid, "Patch ISIN Taken", "EUR").await;
+    common::seed_asset_identity(&pool, pid, "VWCE", "Vanguard", Some("IE00BK5BZW84"), Some("XETR")).await;
+    let aid = common::seed_asset_identity(&pool, pid, "VWRL", "Vanguard", Some("IE00B3RBWM25"), Some("XETR")).await;
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool.clone(), uid, FakeResolver::always(resolved("X")))
+    ).await.unwrap();
+
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "isin": "IE00BK5BZW84"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), Status::Conflict);
+    let (isin, _exchange, currency) = stored_asset(&pool, aid).await;
+    assert_eq!(isin.as_deref(), Some("IE00B3RBWM25"), "the refused ISIN was not stored");
+    assert_eq!(currency, "USD", "and nothing else was written either");
+
+    // The same body is fine when the ISIN is the one this asset already carries. Without the
+    // self-exclusion every honest re-save of an asset's own ISIN would answer 409.
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "isin": "IE00B3RBWM25"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), Status::Ok, "an asset colliding with itself is not a collision");
+    assert_eq!(stored_asset(&pool, aid).await.0.as_deref(), Some("IE00B3RBWM25"));
+}
+
+#[rocket::async_test]
+async fn a_venue_only_patch_re_resolves_against_the_stored_isin() {
+    // The body names no ISIN, and `resolve_for_pair` answers `None` for an empty one, so this
+    // PATCH used to update `assets.exchange` and nothing else: the asset ended up claiming a
+    // venue its stored `provider_symbol` was never derived from.
+    let (pool, uid) = db_with_user("patch-venue-only").await;
+    let pid = seed_portfolio(&pool, uid, "Patch Venue Only", "EUR").await;
+    let aid = common::seed_asset_identity(&pool, pid, "GTQ1", "Invesco", Some("IE00BK5BZW84"), Some("XETR")).await;
+    // One ISIN, three venues, three different answers. A resolver that answered the same for
+    // every venue could not tell a re-resolve from a no-op, which is the bug this test is for.
+    let resolver = FakeResolver::new_per_venue(vec![
+        ("IE00BK5BZW84", Some("XETR"), resolved("VWCE.DE")),
+        ("IE00BK5BZW84", Some("XAMS"), resolved("VWCE.NL")),
+        ("IE00BK5BZW84", None, resolved("VWCE")),
+    ]);
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool.clone(), uid, resolver)).await.unwrap();
+
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "exchange": "XAMS"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), Status::Ok);
+
+    let (exchange,): (Option<String>,) = sqlx::query_as("SELECT exchange FROM assets WHERE id = $1")
+        .bind(aid).fetch_one(&pool).await.unwrap();
+    assert_eq!(exchange.as_deref(), Some("XAMS"), "the venue itself is still written");
+    let (source, provider_symbol) = stored_identity(&pool, aid).await
+        .expect("a venue edit stores an identity row");
+    assert_eq!(source, "human", "a venue the human chose outranks later automation (D3)");
+    assert_eq!(provider_symbol, "VWCE.NL",
+        "the symbol comes from (stored isin, the venue the body named), not from the venue \
+         stored before it and not from no venue at all");
+}
+
+#[rocket::async_test]
+async fn an_isin_only_patch_actually_writes_the_isin() {
+    // The ISIN `UPDATE` used to sit inside `if let Some(venue)`, so this body answered 200 and
+    // changed nothing — on the route the spec names as the repair path for exactly such a row.
+    let (pool, uid) = db_with_user("patch-isin-only").await;
+    let pid = seed_portfolio(&pool, uid, "Patch ISIN Only", "EUR").await;
+    let aid = common::seed_asset_identity(&pool, pid, "AAPL", "Apple", None, None).await;
+    let resolver = FakeResolver::new_per_venue(vec![
+        ("US0378331005", None, resolved("AAPL")),
+        ("US0378331005", Some("XNAS"), resolved("AAPL.US")),
+    ]);
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool.clone(), uid, resolver)).await.unwrap();
+
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "isin": "US0378331005"}))
+        .dispatch().await;
+    assert_eq!(resp.status(), Status::Ok);
+    assert_eq!(stored_asset(&pool, aid).await.0.as_deref(), Some("US0378331005"),
+        "the ISIN the body named is the ISIN the row carries");
+
+    let (source, provider_symbol) = stored_identity(&pool, aid).await
+        .expect("the new ISIN resolved, so an identity row exists");
+    assert_eq!(provider_symbol, "AAPL", "no venue was stated, so none was asked about");
+    assert_eq!(source, "isin-unique", "no venue in the effective pair means no human choice");
+}
+
+#[rocket::async_test]
+async fn an_empty_exchange_on_patch_is_absent_not_a_clear_and_not_a_400() {
+    // "The statement did not say" is what an empty venue means on create, and it means the same
+    // here: not a 400, and not a way to blank the column.
+    let (pool, uid) = db_with_user("patch-empty-venue").await;
+    let pid = seed_portfolio(&pool, uid, "Patch Empty Venue", "EUR").await;
+    let aid = common::seed_asset_identity(&pool, pid, "GTQ1", "Invesco", Some("IE00BK5BZW84"), Some("XETR")).await;
+    common::seed_identity(&pool, aid, "openfigi", "VWCE", "isin-unique").await;
+    let client = rocket::local::asynchronous::Client::tracked(
+        build_rocket_with_identity(pool.clone(), uid, FakeResolver::always(resolved("SHOULD-NOT-BE-STORED")))
+    ).await.unwrap();
+
+    let resp = client.patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "exchange": "  "}))
+        .dispatch().await;
+    assert_eq!(resp.status(), Status::Ok, "an empty venue is not a refusal");
+
+    let (isin, exchange, currency) = stored_asset(&pool, aid).await;
+    assert_eq!(currency, "EUR", "the currency edit the body did make still lands");
+    assert_eq!(exchange.as_deref(), Some("XETR"), "an empty venue clears nothing");
+    assert_eq!(isin.as_deref(), Some("IE00BK5BZW84"));
+    assert_eq!(stored_identity(&pool, aid).await,
+        Some(("isin-unique".to_string(), "VWCE".to_string())),
+        "a body that said nothing about identity leaves the identity row alone");
+}
+
 #[tokio::test]
 async fn test_create_transaction_invalid_date_returns_400() {
     let (pool, user) = db_with_user("test_create_transaction_invalid_date_returns_400").await;

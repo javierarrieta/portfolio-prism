@@ -245,6 +245,11 @@ pub trait IdentityResolver: Send + Sync {
 #[derive(Debug)]
 pub struct FakeResolver {
     scripted: std::collections::HashMap<String, ResolveOutcome>,
+    /// Answers keyed by the exact `(isin, mic)` the caller asked about, checked before
+    /// [`Self::scripted`]. One ISIN is legitimately two listings, so a test that edits a
+    /// venue needs the two venues to answer differently — with a per-ISIN answer alone a
+    /// handler that re-resolved nothing would look identical to one that re-resolved.
+    scripted_pairs: std::collections::HashMap<(String, Option<String>), ResolveOutcome>,
     /// What an ISIN with no scripted row answers. `UnknownSymbol` unless
     /// [`FakeResolver::always`] said otherwise — a catch-all, not a literal `"*"` ISIN.
     fallback: ResolveOutcome,
@@ -265,6 +270,27 @@ impl FakeResolver {
         }
         Self {
             scripted,
+            scripted_pairs: Default::default(),
+            fallback: ResolveOutcome::UnknownSymbol,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Answers keyed by the exact `(isin, mic)` pair, where `None` means the caller asked
+    /// without naming a venue. Use this when the answer must depend on the venue; an
+    /// unscripted pair falls back to [`Self::new`]'s per-ISIN rows and then to
+    /// `UnknownSymbol`, so this adds a key, not a second rule.
+    pub fn new_per_venue(rows: Vec<(&str, Option<&str>, ResolveOutcome)>) -> Self {
+        let mut scripted_pairs = std::collections::HashMap::new();
+        for (isin, mic, outcome) in rows {
+            scripted_pairs.insert(
+                (isin.to_string(), mic.map(str::to_string)),
+                outcome.clone(),
+            );
+        }
+        Self {
+            scripted: Default::default(),
+            scripted_pairs,
             fallback: ResolveOutcome::UnknownSymbol,
             calls: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -274,6 +300,7 @@ impl FakeResolver {
     pub fn always(outcome: ResolveOutcome) -> Self {
         Self {
             scripted: Default::default(),
+            scripted_pairs: Default::default(),
             fallback: outcome,
             calls: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -294,9 +321,10 @@ impl IdentityResolver for FakeResolver {
         batch
             .iter()
             .map(|q| {
-                self.scripted
-                    .get(q.isin)
+                self.scripted_pairs
+                    .get(&(q.isin.to_string(), q.mic.map(str::to_string)))
                     .cloned()
+                    .or_else(|| self.scripted.get(q.isin).cloned())
                     .unwrap_or_else(|| self.fallback.clone())
             })
             .collect()

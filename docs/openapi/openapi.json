@@ -981,11 +981,17 @@
               }
             }
           },
+          "400": {
+            "description": "The ISIN is malformed, or the venue is not a MIC this deployment knows. Nothing was written."
+          },
           "401": {
             "description": "Not authenticated"
           },
           "404": {
             "description": "Asset not found"
+          },
+          "409": {
+            "description": "Another asset in this portfolio already carries this ISIN. Nothing was written."
           }
         }
       }
