@@ -126,16 +126,17 @@ theory, impossible in place.
 
 ### Pre-flight audits, and where to run them
 
-`0002`–`0006` all have shapes that refuse to apply to data that violates them, and
-`sqlx::migrate!` runs at startup — so a migration that cannot apply is a pod that does not
-boot, discovered after the rollout. Two scripts exist to catch that before the apply:
+`0002`–`0006` and `0008` all have shapes that refuse to apply to data that violates them,
+and `sqlx::migrate!` runs at startup — so a migration that cannot apply is a pod that does not
+boot, discovered after the rollout. Three scripts exist to catch that before the apply:
 
 | Script | Guards | Exit codes |
 | --- | --- | --- |
 | `backend_rust/scripts/audit_transaction_types.sh` | `0002`'s `CHECK` on `transactions.type` | `0` clean, `1` rows would be refused, `2` cannot tell |
 | `backend_rust/scripts/audit_asset_symbols.sh` | `0006`'s `uq_assets_portfolio_symbol` | `0` clean, `1` duplicates found, `2` cannot tell |
+| `backend_rust/scripts/audit_price_keys.sh` | `0008`'s price backfill, which raises when two spellings of one asset or pair disagree on a close. It ships in the same startup as `0009`, which drops `historical_prices` — so it must be run against a database that still has that table, i.e. before this deploy, and afterwards it exits `2` on purpose | `0` report complete (a disagreement is listed, not failed), `2` cannot tell |
 
-**Neither can run inside the backend pod.** The runtime image is `debian:bookworm-slim` with
+**None of them can run inside the backend pod.** The runtime image is `debian:bookworm-slim` with
 `ca-certificates` and nothing else — there is no `psql` in it. Run them from a host that can
 reach the database, with the DSN taken from the Secret the deployment already uses:
 
@@ -147,18 +148,29 @@ export DATABASE_URL="<that>"
 # psql is not installed here either; nix-shell provides it transiently.
 nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_asset_symbols.sh'
 nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_transaction_types.sh'
+nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_price_keys.sh'
 ```
 
 If the database is only reachable from inside the cluster, port-forward first
 (`kubectl port-forward svc/<cnpg-service> 5432:5432`) and point `DATABASE_URL` at the
-forwarded port. Both scripts exit `2` when they cannot answer — treat that as "unknown", not
+forwarded port. All three exit `2` when they cannot answer — treat that as "unknown", not
 as "clean".
+
+### Re-resolving an existing database is not one of these
+
+Re-resolving what a database already holds is `--reresolve-identity --apply`, not a walk of the
+import preview. The preview caps at 100 rows per request, so a paced HTTP walk would reach
+nginx's timeout long before it reached the end of a real asset population; the command has no cap
+and reads the table before the provider. It is a flag on the binary, so unlike the audits above it
+runs where the binary is — `kubectl exec` into the pod and pass the flag, with `DATABASE_URL`
+already in the environment. It is checked before configuration, so the pod having no OIDC
+configuration does not stop it. Dry run is the default: `--apply` writes.
 
 ### Rolling back past `0006` is not a clean operation
 
 `0006_asset_symbol_unique.sql` deliberately does **not** rewrite `assets.symbol`, because
-`historical_prices` is keyed by the symbol string and a rewrite would silently detach price
-history. The write path changed to match: `main` looked an asset up case-sensitively
+`historical_prices` was keyed by the symbol string and a rewrite would have silently detached
+price history. The write path changed to match: `main` looked an asset up case-sensitively
 (`api_routes/transactions.rs`, `AND symbol = $2`) and the branch looks it up with
 `upper(symbol) = $2` (`services/assets.rs`).
 
@@ -315,6 +327,14 @@ Two things the script tells you and the runbook has to act on:
 For each owner, with `include_prices=1`, and store the file **outside the cluster**. It is
 the only copy that matters.
 
+**`include_prices=1` is the difference between a recovery bundle and one that loses the
+charts.** A bundle exported without it carries no `prices[]`, and a reimport from it writes
+no closes at all — so the rollback ("drop the database, deploy, reimport the last bundle")
+comes back with every chart empty. For a symbol the provider still serves that is a wait;
+for a delisted one it is permanent, because no provider will ever answer for it again and
+no other copy exists. The restore side is the other half of the same fact, and it is in
+step 5: the closes only land if the target has `BACKUP_ALLOW_PRICE_RESTORE` set as well.
+
 **Say this out loud before you do it: a write that commits after the export's snapshot is
 taken and before step 3 stops writes is in no bundle, and nothing will ever report it.** A
 trade saved in that window is gone from the migrated data, the user will notice it gone, and
@@ -464,9 +484,18 @@ caller.
 Preview again here if anything changed since step 2b — the preview is free, and it is the
 same call. Then restore with `apply_prices=true` and `BACKUP_ALLOW_PRICE_RESTORE=1`.
 
-The flag is off by default because `historical_prices` has no `owner_id`: a restore that
-writes it is one tenant writing market data every other tenant's dated reports read. The
-backend prints a `WARN` on every start with it on; that warning is the flag working.
+**Both halves are needed, and they fail differently.** With `apply_prices=1` and the flag
+off, the restore is a `422` (`PricesDisabled`) and writes nothing — loud, and the bundle is
+still good. Omitting `apply_prices` is the quiet one: the restore answers `200`, writes
+every portfolio, asset and transaction, and writes **no closes at all**, which is the step-2
+mistake surfacing at the end of the window instead of at the start. A bundle that carried
+prices restores none of them if either half is missing.
+
+The flag is off by default because a restore that writes closes writes the restored
+portfolio's price history: `asset_prices` is keyed by `asset_id`, so those rows are the
+caller's own, but they are still history the caller did not record — whatever closes the
+bundle's author typed become the chart and the dated reports. The backend prints a `WARN` on
+every start with it on; that warning is the flag working.
 
 **Where the flag goes, and what it costs.** It is deliberately absent from
 `k8s/configmap.yaml`, so the deployed app has it off, and it is not a Secret value either —
@@ -510,14 +539,17 @@ measuring one thing, and two of them are expected to disagree:
   assets, transactions. `plan_for` counts them off the bundle and `apply` counts them off
   the inserts it made, and there is no `ON CONFLICT` on any of them. A difference here is a
   defect in `plan_for` versus `apply`, not a rounding error.
-- **`prices` vs `prices_inserted` legitimately differ, and usually do.** `plan_for` reports
-  `bundle.prices.len()` — how many bars the file carries. `apply` reports `rows_affected`
-  from inserts written `ON CONFLICT (symbol, date) DO NOTHING` — how many bars the database
-  did not already have. A second owner's restore conflicts with the bars the first owner
-  just wrote and reports fewer; re-posting the same bundle reports `0`, which is the correct
-  answer and not a failure. `docs/walkthrough.md` §4 step 6 says the same thing from the
-  other direction: on the instance the bars were read *from*, a price restore inserts zero,
-  by construction, and a count above zero there is the thing to investigate.
+- **`prices` vs `prices_inserted` differ for a designed reason, and only that reason
+  matters.** `plan_for` reports `bundle.prices.len()` — how many bars the file carries.
+  `apply` reports `rows_affected` from inserts into `asset_prices`, written once per **asset
+  it is creating** whose label matches the row's `symbol`, `ON CONFLICT (asset_id, date) DO
+  NOTHING`. The cutover mode is `copy`, so every asset is new and every `(asset_id, date)` is
+  new: `prices_inserted` is the file's rows times the assets holding each label — one per row
+  for a bundle carrying one asset of each symbol — and re-posting the bundle reports the same
+  number again rather than `0`, because the second restore allocates its own assets. A `0`
+  there means no restored asset held the label, which the preview warns about by count; the
+  only thing that makes the two numbers differ is a bundle carrying one `(label, date)` twice,
+  or a label several of the bundle's assets hold.
 
 So: `insert` vs `inserted` is a check. `prices` vs `prices_inserted` is information. Do not
 spend downtime-window minutes reconciling the second pair.
@@ -527,7 +559,7 @@ spend downtime-window minutes reconciling the second pair.
 Two baselines, and they are not the same thing:
 
 - **The bundle is the exact target** — for the tables a bundle carries. Portfolios, assets,
-  transactions, and `historical_prices` if you restored prices. Postgres was written from
+  transactions, and `asset_prices` (per restored asset) if you restored prices. Postgres was written from
   it, so those counts should match the bundle's, row for row.
 - **The audit's row-count block from step 1 is a lower bound.** It was taken while the app was
   still serving, so any table that grew between step 1 and step 3 grew into the lost window.
@@ -535,13 +567,14 @@ Two baselines, and they are not the same thing:
   a defect.
 
 ```bash
-# what landed in Postgres. `users` and `split_sync` are printed for the record and are
-# deliberately left out of the comparison below — see what they mean.
+# what landed in Postgres. `users`, `split_sync` and the price tables are printed for the
+# record and are deliberately left out of the comparison below — see what they mean.
 psql "$DATABASE_URL" -c "
 select 'portfolios'   t, count(*) from portfolios
 union all select 'assets',       count(*) from assets
 union all select 'transactions', count(*) from transactions
-union all select 'historical_prices', count(*) from historical_prices
+union all select 'asset_prices', count(*) from asset_prices
+union all select 'fx_rates',     count(*) from fx_rates
 union all select 'users',        count(*) from users
 union all select 'split_sync',   count(*) from split_sync"
 
@@ -556,7 +589,7 @@ print('prices      :', len(b.get('prices', [])))
 PY
 ```
 
-Only those four lines are comparable. The other two are not, and comparing them to a step-1
+Only those three lines are comparable. The rest are not, and comparing them to a step-1
 baseline is a mistake — the step-1 audit counted rows in a database the bundle never
 transports:
 
@@ -571,10 +604,16 @@ transports:
   Postgres it starts empty and grows as `POST /api/portfolios/<id>/sync-splits` runs, so its
   count means "how many of these assets have had a split sync since the cutover" and nothing
   more. A step-1 `split_sync` count has no relationship to it.
-- `historical_prices` is shared and has no owner, so it is only comparable if you exported
-  and restored prices, and it is only *equal* if nothing wrote a new bar in between — and
-  under `ON CONFLICT DO NOTHING` several owners' bundles can carry the same bars, so the
-  restore's own `prices_inserted` is the number that will differ (step 5).
+- `asset_prices` is keyed by `asset_id`, so a whole-table count is not the thing to compare:
+  it also counts every other asset's history. Count the restored portfolios' own rows
+  (`select count(*) from asset_prices where asset_id in (select id from assets where
+  portfolio_id = any(array[...]))` using the ids the restore returned), and compare that with
+  the restore's own `prices_inserted` (step 5). It is only *equal* if nothing fetched a new
+  bar for those assets in between, which is exactly why the restore reports the number it
+  wrote rather than the number the table holds.
+- `fx_rates` is never written by a restore. A bundle has no section for a pair rate — the
+  rate cache is repopulated by the app as reports ask for conversions — so the whole-table
+  count above is a record of what the new instance has fetched, not of what came across.
 - Then compare a report, not just a count: `GET /api/portfolios/<id>/tax-summary` for one
   portfolio must reproduce the pre-cutover realized-P&L figure. `docs/walkthrough.md` §6
   covers the performance endpoint, and says plainly which of its four figures are
@@ -595,6 +634,10 @@ step-2 bundle after the cutover is live therefore rolls back every write made si
 export — it is a rewind to the export's snapshot, not an undo of the last hour. If you do
 roll back, the SQLite file is still the authority, the Postgres rows are the ones being
 discarded, and the flag from step 5 goes back off.
+
+The price history comes back only from a bundle that carried it and a target that allows it:
+a reimport from a `prices[]`-less bundle leaves every chart empty, and a delisted symbol's
+history is then unrecoverable. That is step 2's warning, and this is where it is paid for.
 
 ## What changed in the manifests, and in which order
 

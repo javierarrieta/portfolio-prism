@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM assets\n         WHERE portfolio_id = $1 AND isin = $2\n           AND ($3::bigint IS NULL OR id <> $3)\n           AND NOT ($4::text IS NOT NULL AND exchange IS NOT NULL AND exchange <> $4)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f9bb0da4ed7c52bb7d5bc26df603ea8e1de2a8d8c65b0be2beef8bf7ae3e10d8"
+}

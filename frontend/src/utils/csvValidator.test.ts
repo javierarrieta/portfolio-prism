@@ -150,6 +150,24 @@ describe('validateCsvRow', () => {
     expect(result.errors.some((e) => e.field === 'symbol')).toBe(true);
   });
 
+  test('rejects a malformed ISIN but not a missing one', () => {
+    const mapping = detectColumns(['date', 'symbol', 'type', 'qty', 'price', 'isin']);
+    const base = { date: '2024-01-15', symbol: 'AAPL', type: 'BUY', qty: '100', price: '150.00' };
+
+    const missing = validateCsvRow({ ...base, isin: '' }, mapping, 1);
+    expect(missing.errors).toHaveLength(0);
+    expect(missing.isin).toBe('');
+
+    const wrongShape = validateCsvRow({ ...base, isin: 'US037833100' }, mapping, 1);
+    expect(wrongShape.errors.some((e) => e.field === 'isin')).toBe(true);
+
+    const wrongDigit = validateCsvRow({ ...base, isin: 'US0378331006' }, mapping, 1);
+    expect(wrongDigit.errors.some((e) => e.field === 'isin')).toBe(true);
+
+    const valid = validateCsvRow({ ...base, isin: 'US0378331005' }, mapping, 1);
+    expect(valid.errors).toHaveLength(0);
+  });
+
   test('rejects negative fee', () => {
     const row = { date: '2024-01-15', symbol: 'AAPL', type: 'BUY', qty: '100', price: '150.00', fee: '-5' };
     const result = validateCsvRow(row, columnMapping, 1);

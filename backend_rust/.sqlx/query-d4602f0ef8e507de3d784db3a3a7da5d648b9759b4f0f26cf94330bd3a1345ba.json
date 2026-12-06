@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT date, close_price FROM historical_prices\n                 WHERE symbol = $1 AND date >= $2 AND date <= $3 ORDER BY date",
+  "query": "SELECT date, close_price FROM fx_rates\n          WHERE currency_from = $1 AND currency_to = $2 AND date >= $3 AND date <= $4\n          ORDER BY date",
   "describe": {
     "columns": [
       {
@@ -17,6 +17,7 @@
     "parameters": {
       "Left": [
         "Text",
+        "Text",
         "Date",
         "Date"
       ]
@@ -26,5 +27,5 @@
       false
     ]
   },
-  "hash": "5015c0343f2e46d4cafe5df08878f85febf48151346c55cb4fbeddd8210b2573"
+  "hash": "d4602f0ef8e507de3d784db3a3a7da5d648b9759b4f0f26cf94330bd3a1345ba"
 }

@@ -1,4 +1,4 @@
-export type CsvTransactionField = 'date' | 'symbol' | 'type' | 'quantity' | 'price' | 'fee' | null;
+export type CsvTransactionField = 'date' | 'symbol' | 'type' | 'quantity' | 'price' | 'fee' | 'isin' | 'exchange' | null;
 
 export interface ColumnMapping {
   [columnIndex: number]: CsvTransactionField;

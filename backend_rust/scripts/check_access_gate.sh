@@ -70,8 +70,12 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 HANDLER_DIR="src/api_routes"
-# Files that legitimately never touch portfolios/assets/transactions.
-EXEMPT=( "lookup.rs" )
+# Files that legitimately resolve no caller-supplied id, and so have nothing to send
+# to the chokepoint. `lookup.rs` touches none of the three tables; `resolve_identity.rs`
+# resolves ISIN+MIC pairs into public market data or a resolution the table already
+# holds, never a portfolio/asset/transaction row by id. Both take `AuthedUser`, so Rule
+# C still applies to them.
+EXEMPT=( "lookup.rs" "resolve_identity.rs" )
 
 # The whole-line comment a handler carries when it resolves no caller-supplied id
 # and so has nothing to send to the chokepoint. Honoured per handler, never per
@@ -138,7 +142,7 @@ files_checked=0
 for file in "${FILES[@]}"; do
   name="$(basename "$file")"
   if is_exempt "$name"; then
-    echo "  exempt   $name (touches none of portfolios/assets/transactions)"
+    echo "  exempt   $name (no caller-supplied id to check)"
     continue
   fi
   files_checked=$((files_checked + 1))

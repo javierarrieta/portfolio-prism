@@ -2,15 +2,19 @@
 # The migration is the schema. This checks a Postgres database against it, and it pins
 # four things, because each one has a different way of going wrong silently:
 #
-#   1. every column's type and NOT NULL-ness (all 55 columns of the eight tables, 42 of
-#      them NOT NULL, not a sample — sqlx-postgres type-checks at run time, so a wrong
-#      column type is a request failing in production rather than a compile error, and a
-#      column made nullable is a `None` the Rust structs have no field for),
+#   1. every column's type and NOT NULL-ness (67 columns of the ten app tables, 51 of
+#      them NOT NULL — sqlx-postgres type-checks at run time, so a wrong column type is a
+#      request failing in production rather than a compile error, and a column made
+#      nullable is a `None` the Rust structs have no field for). The per-column pins cannot
+#      see a column that was *added*, so the counts are checked too (`want_column_inventory`
+#      at the end): an extra column fails the gate rather than passing because nothing
+#      pinned, or unpinned, it.
 #   2. ids being GENERATED *ALWAYS* identity, so a supplied id is refused: the SQL form
 #      of the bundle rule that ids are never trusted from the file,
-#   3. every `ON CONFLICT` target the code uses — `split_sync.asset_id`,
-#      `historical_prices (symbol, date)` and `uq_users_issuer_subj` — plus the
-#      split-dedupe index, which is the #50 dedupe and is not a key at all,
+#   3. every `ON CONFLICT` target — `split_sync.asset_id`, the two price-table keys `0008`
+#      adds (its own backfill already relies on both for `ON CONFLICT DO NOTHING`) and
+#      `uq_users_issuer_subj` — plus the split-dedupe index, which is the #50 dedupe and is
+#      not a key at all,
 #   4. that the database being inspected was built from *these* files: the ledger must
 #      hold one successful row per `*.sql` on disk (at least one) and each row's stored
 #      checksum must equal the sha384 of its file. A bare count match would still
@@ -98,6 +102,32 @@ want_pk() { # table expected-primary-key
     || { echo "FAIL could not read the primary key of $1 from $DATABASE_URL"; exit 1; }
   [ "$d" = "$2" ] || { echo "FAIL $1 primary key is '$d', expected '$2'"; exit 1; }
   echo "ok   $1 primary key = $2"
+}
+
+# The inventory the per-column pins below add up to. Every `want`/`want_notnull` line pins
+# one column, and none of them notices a column that was added: a migration that ALTERs a
+# table to add a column the Rust structs do not know about passes all of them. So the two
+# counts the header quotes are checked as well, against the app tables the script pins —
+# `_sqlx_migrations` is excluded because it is the ledger, and its shape is
+# `want_migration_ledger`'s business, not this.
+want_column_inventory() { # tables columns
+  local t c
+  t=$(q "select count(*) from information_schema.tables
+          where table_schema = 'public' and table_type = 'BASE TABLE'
+            and table_name <> '_sqlx_migrations'") \
+    || { echo "FAIL could not count the tables of $DATABASE_URL"; exit 1; }
+  [ "$t" = "$1" ] \
+    || { echo "FAIL the schema has $t app tables, expected $1: one was added or removed, and the header count in this script is the only thing that would have said so"; exit 1; }
+  c=$(q "select count(*)
+           from information_schema.columns c
+           join information_schema.tables t
+             on t.table_schema = c.table_schema and t.table_name = c.table_name
+          where c.table_schema = 'public' and t.table_type = 'BASE TABLE'
+            and c.table_name <> '_sqlx_migrations'") \
+    || { echo "FAIL could not count the columns of $DATABASE_URL"; exit 1; }
+  [ "$c" = "$2" ] \
+    || { echo "FAIL the schema has $c app columns, expected $2: one was added or removed, and the per-column pins below cannot see an addition"; exit 1; }
+  echo "ok   $1 app tables and $2 columns across them"
 }
 
 # A named unique index, keyed on exactly the given columns. Every ON CONFLICT target in
@@ -262,6 +292,23 @@ want_split_dedupe_index() {
   echo "ok   transactions.uq_split_asset_date = unique, partial on SPLIT, keyed on (asset_id, UTC day)"
 }
 
+# `assets.exchange` is stored uppercase, and this CHECK is the cheap half of the MIC rule —
+# the other half is the table lookup in `services::assets::insert`. Pinned by exact
+# definition for the reason `want_asset_symbol_index` states: a `\d` listing cannot tell a
+# case-folding CHECK from a membership CHECK.
+want_assets_exchange_check() {
+  local d
+  d=$(q "select coalesce(pg_get_constraintdef(oid), '') from pg_constraint
+          where conrelid = 'public.assets'::regclass and conname = 'assets_exchange_check'") \
+    || { echo "FAIL could not read assets_exchange_check from $DATABASE_URL"; exit 1; }
+  [ -n "$d" ] \
+    || { echo "FAIL assets has no exchange CHECK in $DATABASE_URL: migration 0007 has not been applied here"; exit 1; }
+  case "$d" in
+    *"upper(exchange)"*) echo "ok   assets.assets_exchange_check folds to upper(exchange)" ;;
+    *) echo "FAIL assets_exchange_check is '$d', expected the upper(exchange) form"; exit 1 ;;
+  esac
+}
+
 # The asset-identity index, pinned to its exact definition.
 #
 # Asset identity inside a portfolio is the rule the whole import path is written against,
@@ -337,6 +384,7 @@ want assets asset_type   text
 want assets sector       text
 want assets currency     text
 want assets isin         text
+want assets exchange     text
 want_notnull assets id
 want_notnull assets portfolio_id
 want_notnull assets symbol
@@ -362,13 +410,33 @@ want_notnull transactions price
 want_notnull transactions fee
 want_notnull transactions date
 
-# --- historical_prices --------------------------------------------------------------
-want historical_prices symbol      text
-want historical_prices date        date
-want historical_prices close_price text
-want_notnull historical_prices symbol
-want_notnull historical_prices date
-want_notnull historical_prices close_price
+# --- asset_prices -------------------------------------------------------------------
+# The asset-owned half of the split: a close is keyed by the asset, so deleting the asset
+# takes its history with it (`ON DELETE CASCADE`, counted in tests/foreign_keys_test.rs).
+# `close_price` stays TEXT, the shape the table it replaced had — NUMERIC is a separate
+# decision, and nothing here depends on leaving it.
+want asset_prices asset_id    bigint
+want asset_prices date        date
+want asset_prices close_price text
+want_notnull asset_prices asset_id
+want_notnull asset_prices date
+want_notnull asset_prices close_price
+# One close per asset per day is the key every reader will use; a second row would leave
+# the reader picking one by row order.
+want_pk asset_prices "PRIMARY KEY (asset_id, date)"
+
+# --- fx_rates -----------------------------------------------------------------------
+# Market data with no owner: the pair is spelled in currency codes, never in the provider's
+# `EURUSD=X` form.
+want fx_rates currency_from text
+want fx_rates currency_to   text
+want fx_rates date          date
+want fx_rates close_price   text
+want_notnull fx_rates currency_from
+want_notnull fx_rates currency_to
+want_notnull fx_rates date
+want_notnull fx_rates close_price
+want_pk fx_rates "PRIMARY KEY (currency_from, currency_to, date)"
 
 # --- split_sync ---------------------------------------------------------------------
 # last_synced_at is DATE, not TIMESTAMPTZ: it is written as date_naive() and compared as
@@ -435,6 +503,26 @@ want_notnull api_token label
 want_notnull api_token scopes
 want_notnull api_token created_at
 
+# --- asset_pricing_identity ----------------------------------------------------------
+# The resolution cache `0007` adds: which provider symbol an asset's identity resolved to.
+# `currency` is nullable because a resolver may know the symbol and not the currency, which
+# is a different state from "no resolution" (no row at all); the NOT NULLs are the columns
+# a row is meaningless without.
+want asset_pricing_identity asset_id        bigint
+want asset_pricing_identity provider        text
+want asset_pricing_identity provider_symbol text
+want asset_pricing_identity source          text
+want asset_pricing_identity currency        text
+want asset_pricing_identity resolved_at     date
+want_notnull asset_pricing_identity asset_id
+want_notnull asset_pricing_identity provider
+want_notnull asset_pricing_identity provider_symbol
+want_notnull asset_pricing_identity source
+want_notnull asset_pricing_identity resolved_at
+# One resolution per asset per provider is the shape every write path assumes: a second row
+# for the same pair would leave the reader picking one by row order.
+want_pk asset_pricing_identity "PRIMARY KEY (asset_id, provider)"
+
 # --- keys, identity, and the ledger -------------------------------------------------
 want_identity api_token    id
 want_identity agent_staged_batch id
@@ -443,10 +531,9 @@ want_identity portfolios   id
 want_identity assets       id
 want_identity transactions id
 
-# The two keys a query is written against rather than inferred: `split_sync` is upserted
-# and deleted by asset_id alone, and price restore upserts on (symbol, date).
-want_pk split_sync        "PRIMARY KEY (asset_id)"
-want_pk historical_prices "PRIMARY KEY (symbol, date)"
+# A key a query is written against rather than inferred: `split_sync` is upserted and
+# deleted by asset_id alone. The price keys are pinned above, beside their tables.
+want_pk split_sync "PRIMARY KEY (asset_id)"
 
 # The third ON CONFLICT target: provision_or_update inserts the user row with
 # `ON CONFLICT (issuer, subj) DO NOTHING` (auth/oidc.rs:304), so without this index every
@@ -462,8 +549,10 @@ want_unique api_token api_token_secret_hash_key "(secret_hash)"
 
 want_split_dedupe_index
 want_asset_symbol_index
+want_assets_exchange_check
 want_type_check
 want_status_check
+want_column_inventory 10 67
 want_migration_ledger
 
 echo "schema shape ok"

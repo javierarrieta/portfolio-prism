@@ -16,14 +16,18 @@ use std::collections::HashSet;
 
 /// Method, path, and the level required where one exists.
 ///
-/// `None` for the six routes that authenticate but check no resource id:
+/// `None` for the eleven routes that authenticate but check no resource id. The
+/// original set is named here and the later ones document their own reason at their
+/// entries:
 /// `POST /api/portfolios/` (the caller becomes the owner),
 /// `GET /api/assets/lookup` (touches none of the three tables),
+/// `POST /api/assets/resolve-identity` (resolves ISIN+MIC pairs, no caller id),
 /// `GET /api/backup/capabilities` (reports server limits, no caller data),
 /// `POST /api/backup/preview` (the only thing it reads is the caller's own upload),
 /// `POST /api/backup/restore` (the same, and every row it writes is owned by the
-/// caller because the caller's own id is the only owner it is given), and
-/// `GET /api/backup/owned` (reads the caller's own rows and no one else's).
+/// caller because the caller's own id is the only owner it is given),
+/// `GET /api/backup/owned` (reads the caller's own rows and no one else's), plus
+/// the staged-batch list route and the three session-only token routes below.
 ///
 /// Routes outside `/api/` — `/`, `/api-docs/openapi.json`, `/auth/*`,
 /// `/_auth/denied` — are deliberately **not** in this inventory: the first two are
@@ -71,6 +75,15 @@ const PROTECTED_ROUTES: &[(&str, &str, Option<Access>)] = &[
     ("DELETE", "/api/transactions/<id>", Some(Access::Editor)),
     ("GET", "/api/transactions/<id>/pnl", Some(Access::Viewer)),
     ("GET", "/api/assets/lookup", None),
+    // Authenticated, and it resolves nothing the caller supplies: the batch names ISIN+MIC
+    // pairs, and everything it answers is either public market data or a resolution already
+    // paid for. It writes no portfolio, asset or transaction row, and it reads `assets` only
+    // through `asset_pricing_identity` — the identity join in
+    // `identity_preview::known_identities`, which reaches an asset to get its `isin` and
+    // `exchange`, not to read a holding. So there is no id for the chokepoint to grade - the
+    // same reason `GET /api/assets/lookup` is `None` above. What may cross that read is
+    // pinned by `tests/isolation_test.rs`.
+    ("POST", "/api/assets/resolve-identity", None),
     // Authenticates but resolves no caller-supplied id, so `None` — the same
     // shape as `POST /api/portfolios/`.
     ("GET", "/api/backup/capabilities", None),
@@ -197,7 +210,7 @@ async fn every_mounted_api_route_is_in_the_published_document() {
     // 21 on main, +3 token routes, +3 staged-batch routes, +1 for `revoke-all`. Both
     // branches wrote 24 from the same base; git took the identical edit and the sum is only
     // visible now.
-    assert_eq!(checked, 28, "the mounted /api surface is 28 operations");
+    assert_eq!(checked, 29, "the mounted /api surface is 29 operations");
 }
 
 #[tokio::test]
@@ -336,7 +349,7 @@ async fn the_route_inventory_matches_the_mounted_surface_exactly() {
         extra.is_empty(),
         "PROTECTED_ROUTES names routes that are not mounted: {extra:?}"
     );
-    assert_eq!(PROTECTED_ROUTES.len(), 28);
+    assert_eq!(PROTECTED_ROUTES.len(), 29);
 }
 
 #[test]
@@ -352,9 +365,10 @@ fn every_inventory_entry_with_a_level_is_enforced_by_a_handler_call() {
     assert_eq!(
         // 15 on main, 17 with the staged-batch routes, 16 with the token routes, and 18
         // with both. Each branch counted honestly from the same base; only the merge can
-        // know the sum.
+        // know the sum. The resolve-identity route joins the `None` side, so this number
+        // does not move.
         with_level, 18,
-        "eight routes authenticate without checking an id"
+        "eleven routes authenticate without checking an id"
     );
 }
 

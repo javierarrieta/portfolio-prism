@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO fx_rates (currency_from, currency_to, date, close_price)\n                 VALUES ($1, $2, $3, $4)\n                 ON CONFLICT(currency_from, currency_to, date) DO UPDATE\n                     SET close_price = excluded.close_price",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Date",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0a54d688be222aef0d8ede8d90ad46236648d6b771b8468fd8dde75b8cc8f728"
+}

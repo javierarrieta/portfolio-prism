@@ -6,10 +6,13 @@ use rocket::{
     request::Request,
     serde::json::Json,
 };
+use crate::api_routes::lookup::is_valid_isin;
 use crate::db::DbPool;
 use crate::models::{Asset, Transaction};
 use crate::schemas::{ApiError, AssetCreate, AssetDeleteConfirm, AssetOut, AssetUpdate, TransactionCreate, TransactionOut};
 use crate::services::currency_service::CurrencyService;
+use crate::services::error::WriteError;
+use crate::services::identity::{normalise_mic, priceability, IdentityResolver, Priceability};
 use crate::access::{require, require_asset, require_asset_in, require_transaction, Access};
 use crate::auth::guard::AuthedUser;
 
@@ -27,7 +30,8 @@ pub async fn create_asset(
     user: AuthedUser,
     portfolio_id: i64,
     pool: &State<DbPool>,
-    _currency_service: &State<std::sync::Arc<CurrencyService>>,
+    currency_service: &State<std::sync::Arc<CurrencyService>>,
+    resolver: &State<std::sync::Arc<dyn IdentityResolver>>,
     asset: Json<AssetCreate>
 ) -> Result<Json<AssetOut>, Status> {
     // This also fixes a pre-existing hole: the insert used to accept any
@@ -35,12 +39,60 @@ pub async fn create_asset(
     // exist. A nonexistent portfolio is now 404 instead of 201-with-a-dangling-row.
     require(pool.inner(), user.id, portfolio_id, Access::Editor).await?;
 
-    let mut conn = pool
+    // Resolve BEFORE the connection is taken: the resolver is a network call, and holding a
+    // pooled connection across it would make a slow provider a slow database. The check
+    // above runs first so a request that is going to be refused spends no resolution.
+    // The `source` is decided by where the venue came from: a request that stated one is a
+    // human's choice (D3), and it outranks any later automated resolve for the life of the row.
+    let identity = resolve_for_create(resolver, &asset).await;
+
+    // A transaction, where this used to be `pool.acquire()` and one statement. It buys one
+    // thing: the identity row is written in it too, so an asset cannot land priced by its
+    // label because the second write was lost. A commit failure is a 500 rather than a
+    // silent success — sqlx rolls back on drop, so nothing was written if this returns.
+    let mut tx = pool
         .inner()
-        .acquire()
+        .begin()
         .await
         .map_err(|_| Status::InternalServerError)?;
-    let res = crate::services::assets::insert(&mut conn, portfolio_id, &asset).await?;
+    let res = crate::services::assets::insert_with_identity(
+        &mut tx,
+        portfolio_id,
+        &asset,
+        identity.as_ref(),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| Status::InternalServerError)?;
+
+    // The roadmap's check, at the only place it is cheap: one provider call per asset that is
+    // actually being created, never one per previewed row. It cannot refuse the create - an
+    // import proceeds when the provider is down (§7) - so its whole output is a sentence.
+    //
+    // After the commit, and by asset id, because `get_price` is asset-keyed now and the row
+    // it needs is the one just written. A probe inside the transaction would hold a pool
+    // connection across a network call, which is the rule this handler already states above.
+    let mut warnings = Vec::new();
+    let probe_symbol = identity
+        .as_ref()
+        .map(|i| i.provider_symbol.clone())
+        .unwrap_or_else(|| res.symbol.clone());
+    match priceability(
+        currency_service.inner().as_ref(),
+        res.id,
+        &probe_symbol,
+        res.isin.as_deref(),
+        pool.inner(),
+    )
+    .await
+    {
+        Priceability::UnknownSymbol => warnings.push(format!(
+            "the pricing provider does not know {probe_symbol}: reports will fail to price this \
+             asset until it is renamed or re-resolved"
+        )),
+        Priceability::Priced | Priceability::ProviderDown => {}
+    }
 
     Ok(Json(AssetOut {
         id: res.id,
@@ -52,7 +104,62 @@ pub async fn create_asset(
         currency: res.currency,
         isin: res.isin,
         transactions: vec![],
+        warnings,
     }))
+}
+
+/// What the provider answered about this asset, or `None` when it could not answer.
+///
+/// `None` is not an error here: §7's import column says a resolution failure must not fail a
+/// write, because every row of a CSV import creates an asset and a provider outage would
+/// otherwise take the whole import path with it. The asset is stored identity-less and priced
+/// by its label, which is the state §13.1 repairs later.
+///
+/// Called before the transaction opens, so the network call is never holding a pooled
+/// connection or a row lock.
+async fn resolve_for_create(
+    resolver: &std::sync::Arc<dyn IdentityResolver>,
+    create: &AssetCreate,
+) -> Option<crate::services::assets::Resolution> {
+    use crate::services::identity::normalise_mic;
+    let isin = create.isin.trim().to_ascii_uppercase();
+    // An unknown MIC is `insert`'s refusal to make (`WriteError::MicInvalid`), not this
+    // helper's: the venue is not resolvable here anyway, so `None` means "no venue stated"
+    // and the query says `isin-unique` rather than claiming a venue was used.
+    let mic = normalise_mic(&create.exchange).ok().flatten();
+    resolve_for_pair(resolver, &isin, mic).await
+}
+
+/// One resolution request for an already-normalised ISIN and MIC.
+///
+/// The venue edit shares this with [`resolve_for_create`]: the request shape is the same, only
+/// the caller's field layout differs. Both paths resolve before a connection is taken, so the
+/// provider call never holds a pooled connection or a row lock.
+async fn resolve_for_pair(
+    resolver: &std::sync::Arc<dyn IdentityResolver>,
+    isin: &str,
+    mic: Option<String>,
+) -> Option<crate::services::assets::Resolution> {
+    use crate::services::identity::{ResolveOutcome, ResolveQuery};
+    if isin.is_empty() {
+        return None;
+    }
+    let outcome = resolver
+        .resolve_many(&[ResolveQuery {
+            isin,
+            mic: mic.as_deref(),
+        }])
+        .await;
+    match outcome.into_iter().next()? {
+        ResolveOutcome::Resolved { provider_symbol, .. } => {
+            Some(crate::services::assets::Resolution {
+                provider: resolver.provider().to_string(),
+                provider_symbol,
+                source: if mic.is_some() { "human" } else { "isin-unique" },
+            })
+        }
+        _ => None,
+    }
 }
 
 #[utoipa::path(
@@ -60,7 +167,9 @@ pub async fn create_asset(
     path = "/api/portfolios/<portfolio_id>/assets/<asset_id>",
     responses(
         (status = 200, description = "Asset updated", body = AssetOut),
-        (status = 404, description = "Asset not found")
+        (status = 400, description = "The ISIN is malformed, or the venue is not a MIC this deployment knows. Nothing was written."),
+        (status = 404, description = "Asset not found"),
+        (status = 409, description = "Another asset in this portfolio already carries this ISIN. Nothing was written.")
     )
 )]
 #[patch("/portfolios/<portfolio_id>/assets/<asset_id>", data = "<update>")]
@@ -69,22 +178,127 @@ pub async fn update_asset(
     portfolio_id: i64,
     asset_id: i64,
     pool: &State<DbPool>,
+    resolver: &State<std::sync::Arc<dyn IdentityResolver>>,
     update: Json<AssetUpdate>
 ) -> Result<Json<AssetOut>, Status> {
     require_asset_in(pool.inner(), user.id, portfolio_id, asset_id, Access::Editor).await?;
 
-    // The `AND portfolio_id = ?` predicate below stays on purpose. The guard and the
-    // write are two statements; the predicate is what makes the write itself
-    // incapable of crossing portfolios if the guard is ever refactored away.
+    // A venue is a human decision, so it is resolved and written the same way a create's is:
+    // by the server, stored as `source='human'`. A junk MIC is a 400 here for the same reason
+    // it is on create — the column's CHECK would otherwise surface it as a 500. An *empty*
+    // venue is not a refusal and not a way to clear the column: it means "the statement did
+    // not say", exactly as on create, so it is treated as absent.
+    let body_exchange: Option<String> = match update.exchange.as_deref() {
+        Some(raw) => normalise_mic(raw).map_err(|_| Status::BadRequest)?,
+        None => None,
+    };
+    let body_isin = update.isin.as_ref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+
+    // What the row already carries, because a PATCH is a partial edit. The pair to resolve is
+    // the one the request *completes*, not the one it happens to mention: a venue-only edit
+    // used to store a venue its `provider_symbol` was never derived from, and an ISIN-only edit
+    // used to answer 200 having written nothing at all. This route is the named repair path for
+    // a row with a stored ISIN and no venue, so a 200 that fixes nothing is the worst answer it
+    // can give.
+    let stored = sqlx::query_as!(
+        Asset,
+        "SELECT * FROM assets WHERE id = $1 AND portfolio_id = $2",
+        asset_id,
+        portfolio_id
+    )
+    .fetch_optional(pool.inner())
+    .await
+    .map_err(|_| Status::InternalServerError)?
+    .ok_or(Status::NotFound)?;
+    let effective_isin = body_isin
+        .clone()
+        .or(stored.isin.clone())
+        .unwrap_or_default();
+    let effective_exchange = body_exchange.clone().or(stored.exchange.clone());
+
+    // Create's two ISIN rules, restated for an edit so this route cannot store what a POST
+    // would refuse: a bad check digit (400) and an ISIN a *different* asset in the same
+    // portfolio already carries (409). Both run before anything is written, so a refusal is a
+    // no-op, and both run before the resolve, so a refusal spends no provider request. The
+    // check digit is only asked about when the body brought an ISIN — a stored one was checked
+    // by the write that put it there.
+    if let Some(isin) = &body_isin
+        && !is_valid_isin(isin)
+    {
+        return Err(WriteError::IsinInvalid.into());
+    }
+
+    // The collision read tests the **effective pair**, not the fields the body happened to
+    // mention, because the identity is `(isin, exchange)` and a PATCH can complete it from
+    // either side. A venue-only edit is the case that mattered: with A = (ISIN X, XETR) and
+    // B = (ISIN X, XAMS) side by side — legal, one ISIN legitimately at two venues —
+    // `PATCH B {"exchange":"XETR"}` used to write the venue with no check at all and leave two
+    // assets for one instrument at one venue, the split cost basis the predicate exists to
+    // prevent, and two `known_identities` rows for one key with an arbitrary winner. The read
+    // excludes this asset, so re-stating a row's own pair is still not a collision with itself.
+    // A body naming neither field (currency only) changes no pair, so it spends no check and no
+    // provider request; an asset with no ISIN anywhere in the pair has nothing to collide with.
+    if !effective_isin.is_empty() && (body_isin.is_some() || body_exchange.is_some()) {
+        crate::services::assets::ensure_isin_free(
+            pool.inner(),
+            portfolio_id,
+            &effective_isin,
+            effective_exchange.as_deref(),
+            Some(asset_id),
+        )
+        .await?;
+    }
+
+    // Resolve before the connection is taken, for the same reason `create_asset` does: the
+    // resolver is a network call, and holding a pooled connection or a row lock across it
+    // would make a slow provider a slow database. A PATCH that says nothing about identity —
+    // currency only, or an empty venue that means "absent" — never reaches this call, so it
+    // spends no provider request and leaves the identity row alone. When the effective pair has
+    // no ISIN to ask about there is nothing to resolve, and `resolve_for_pair` says so; the
+    // human's words are still written, and no identity row is stored, which is create's posture
+    // for a resolution the provider could not answer (§7).
+    let identity = if body_isin.is_none() && body_exchange.is_none() {
+        None
+    } else {
+        resolve_for_pair(resolver, &effective_isin, effective_exchange.clone()).await
+    };
+
+    // The `AND portfolio_id = ?` predicates below stay on purpose. The guard and the writes
+    // are separate statements; the predicate is what makes each write itself incapable of
+    // crossing portfolios if the guard is ever refactored away.
+    let mut tx = pool
+        .inner()
+        .begin()
+        .await
+        .map_err(|_| Status::InternalServerError)?;
     sqlx::query!(
         "UPDATE assets SET currency = $1 WHERE id = $2 AND portfolio_id = $3",
         &update.currency,
         asset_id,
         portfolio_id
     )
-    .execute(pool.inner())
+    .execute(&mut *tx)
     .await
     .map_err(|_| Status::InternalServerError)?;
+    // Each supplied field is written on its own. They used to be nested, which is how an
+    // ISIN-only edit silently discarded its ISIN.
+    if let Some(venue) = &body_exchange {
+        sqlx::query("UPDATE assets SET exchange = $1 WHERE id = $2 AND portfolio_id = $3")
+            .bind(venue).bind(asset_id).bind(portfolio_id).execute(&mut *tx).await
+            .map_err(|_| Status::InternalServerError)?;
+    }
+    if let Some(isin) = &body_isin {
+        sqlx::query("UPDATE assets SET isin = $1 WHERE id = $2 AND portfolio_id = $3")
+            .bind(isin).bind(asset_id).bind(portfolio_id).execute(&mut *tx).await
+            .map_err(|_| Status::InternalServerError)?;
+    }
+    if let Some(identity) = &identity {
+        crate::services::assets::upsert_identity(&mut tx, asset_id, identity).await
+            .map_err(|_| Status::InternalServerError)?;
+    }
+    tx.commit()
+        .await
+        .map_err(|_| Status::InternalServerError)?;
 
     let asset = sqlx::query_as!(
         Asset,
@@ -107,6 +321,7 @@ pub async fn update_asset(
             currency: a.currency,
             isin: a.isin,
             transactions: vec![],
+            warnings: vec![],
         })),
         None => Err(Status::NotFound),
     }

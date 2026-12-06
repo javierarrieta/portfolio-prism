@@ -19,6 +19,7 @@ use backend_rust::auth::{AuthMode, OidcConfig, StartupConfig};
 use backend_rust::backup::BackupConfig;
 use backend_rust::db::DbPool;
 use backend_rust::services::currency_service::CurrencyService;
+use backend_rust::services::identity::{offline_identity_resolver, IdentityResolver};
 use backend_rust::{build_rocket as lib_build_rocket, ensure_bootstrap_owner, get_cors_options};
 use chrono::{DateTime, NaiveDate, Utc};
 use rocket::http::{Header, HeaderMap, Status};
@@ -103,7 +104,7 @@ pub fn oidc_config() -> StartupConfig {
 /// Build the app running as `as_user` (development mode). Tests that need the
 /// cookie path construct `AuthMode::Oidc(oidc_cfg())` themselves.
 pub fn build_rocket(pool: DbPool, as_user: i64) -> Rocket<Build> {
-    rocket_with_service(pool, offline_pricing_service(), as_user)
+    rocket_with_service(pool, offline_pricing_service(), as_user, offline_identity_resolver())
 }
 
 /// `build_rocket` with pricing pointed at a specific provider URL — normally a
@@ -112,7 +113,12 @@ pub fn build_rocket(pool: DbPool, as_user: i64) -> Rocket<Build> {
 /// provider to answer *something*.
 #[allow(dead_code)]
 pub fn build_rocket_pricing(pool: DbPool, as_user: i64, base_url: &str) -> Rocket<Build> {
-    rocket_with_service(pool, CurrencyService::with_base_url(base_url), as_user)
+    rocket_with_service(
+        pool,
+        CurrencyService::with_base_url(base_url),
+        as_user,
+        offline_identity_resolver(),
+    )
 }
 
 #[allow(dead_code)]
@@ -122,16 +128,41 @@ pub fn offline_pricing_service() -> CurrencyService {
     CurrencyService::with_base_url(mock_pricing_url())
 }
 
+/// `build_rocket` with an identity resolver a test supplies.
+///
+/// The resolver is a Rocket managed value, so it can only enter through `build_rocket` —
+/// `std::env::set_var` is not a seam, and Rocket refuses a second `.manage` of a type it
+/// already holds. Every other `build_*` here passes [`offline_identity_resolver`], which
+/// answers every ISIN with `ProviderDown`: the honest "no network here" answer, and the one
+/// that must never fail a write.
+#[allow(dead_code)]
+pub fn build_rocket_with_identity(
+    pool: DbPool,
+    as_user: i64,
+    resolver: impl IdentityResolver + 'static,
+) -> Rocket<Build> {
+    rocket_with_service(pool, offline_pricing_service(), as_user, std::sync::Arc::new(resolver))
+}
+
 #[allow(dead_code)]
 fn rocket_with_service(
     pool: DbPool,
     currency_service: CurrencyService,
     as_user: i64,
+    identity: std::sync::Arc<dyn IdentityResolver>,
 ) -> Rocket<Build> {
     let cors = get_cors_options(vec!["http://localhost:5173".to_string()]);
     #[cfg(debug_assertions)]
     let mode = AuthMode::Disabled { as_user };
-    lib_build_rocket(pool, currency_service, cors, mode, BackupConfig::default(), AgentConfig::default())
+    lib_build_rocket(
+        pool,
+        currency_service,
+        identity,
+        cors,
+        mode,
+        BackupConfig::default(),
+        AgentConfig::default(),
+    )
 }
 
 /// `build_rocket` with a specific `BackupConfig`. There is no other way to set the
@@ -148,7 +179,15 @@ pub fn build_rocket_with_backup_config(
     let cors = get_cors_options(vec!["http://localhost:5173".to_string()]);
     #[cfg(debug_assertions)]
     let mode = AuthMode::Disabled { as_user };
-    lib_build_rocket(pool, offline_pricing_service(), cors, mode, backup_cfg, AgentConfig::default())
+    lib_build_rocket(
+        pool,
+        offline_pricing_service(),
+        offline_identity_resolver(),
+        cors,
+        mode,
+        backup_cfg,
+        AgentConfig::default(),
+    )
 }
 
 /// `build_rocket` with a specific `AgentConfig`. Same reason as
@@ -166,6 +205,7 @@ pub fn build_rocket_with_agent_config(
     lib_build_rocket(
         pool,
         offline_pricing_service(),
+        offline_identity_resolver(),
         cors,
         mode,
         BackupConfig::default(),
@@ -181,6 +221,7 @@ pub fn build_rocket_oidc(pool: DbPool) -> Rocket<Build> {
     lib_build_rocket(
         pool,
         currency_service,
+        offline_identity_resolver(),
         cors,
         AuthMode::Oidc(oidc_cfg()),
         BackupConfig::default(),
@@ -197,6 +238,7 @@ pub fn build_rocket_oidc_with_cors(pool: DbPool, origins: Vec<String>) -> Rocket
     lib_build_rocket(
         pool,
         currency_service,
+        offline_identity_resolver(),
         cors,
         AuthMode::Oidc(oidc_cfg()),
         BackupConfig::default(),
@@ -434,6 +476,50 @@ pub async fn seed_asset(pool: &DbPool, portfolio_id: i64, symbol: &str, name: &s
     res.0
 }
 
+/// An asset with no identity row — the state a venue edit is the fix for. The caller gets
+/// both ids: the route path needs the portfolio, and the assertions need the asset.
+#[allow(dead_code)]
+pub async fn seed_asset_for_edit(pool: &DbPool, uid: i64, symbol: &str) -> (i64, i64) {
+    let pid = seed_portfolio(pool, uid, "P", "EUR").await;
+    let aid = seed_asset(pool, pid, symbol, symbol).await;
+    (pid, aid)
+}
+
+/// An asset carrying the identity columns 1a added, for tests that resolve rather than price.
+#[allow(dead_code)]
+pub async fn seed_asset_identity(
+    pool: &DbPool,
+    portfolio_id: i64,
+    symbol: &str,
+    name: &str,
+    isin: Option<&str>,
+    exchange: Option<&str>,
+) -> i64 {
+    let res = sqlx::query_as::<_, (i64,)>(
+        "INSERT INTO assets (portfolio_id, symbol, name, asset_type, currency, isin, exchange)
+         VALUES ($1, $2, $3, 'STOCK', 'USD', $4, $5) RETURNING id",
+    )
+    .bind(portfolio_id).bind(symbol).bind(name).bind(isin).bind(exchange)
+    .fetch_one(pool).await.unwrap();
+    res.0
+}
+
+/// One identity row. `source` is the column's own vocabulary (`isin+venue`, `isin-unique`,
+/// `human`) — the CHECK in 0007 refuses anything else, which is the point of passing it here.
+#[allow(dead_code)]
+pub async fn seed_identity(
+    pool: &DbPool, asset_id: i64, provider: &str, provider_symbol: &str, source: &str,
+) {
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (asset_id, provider) DO UPDATE
+           SET provider_symbol = EXCLUDED.provider_symbol, source = EXCLUDED.source",
+    )
+    .bind(asset_id).bind(provider).bind(provider_symbol).bind(source)
+    .execute(pool).await.unwrap();
+}
+
 /// `seed_asset` hardcodes `'USD'`, which is why no fixture in the suite could tell a
 /// correct dated-FX implementation from the broken one: the asset currency and the
 /// portfolio base currency were always the same string, so every conversion was a
@@ -533,8 +619,9 @@ pub async fn seed_transaction_at(
     res.0
 }
 
-/// One stored close. The pricing layer reads `historical_prices` before the provider, so
-/// a seeded row is what makes a test hermetic. Which row is needed depends on the path:
+/// One stored close, for one asset. The pricing layer reads `asset_prices` before the
+/// provider, so a seeded row is what makes a test hermetic. Which row is needed depends on
+/// the path:
 ///
 /// * `get_price` answers only from a row whose `date`
 ///   equals the date asked for, and today's tax-summary route asks for
@@ -545,13 +632,18 @@ pub async fn seed_transaction_at(
 ///
 /// Do not assume the window rule covers a `get_price` call: a row two days old satisfies
 /// the window and still reaches Yahoo.
+///
+/// Keyed by the asset, not by a spelling. A fixture that seeded `"AAA"` and a report that
+/// asked the provider for `"AAA.DE"` used to describe two different histories for one
+/// instrument; here the spelling is not part of the key at all, which is the property the
+/// split exists to give.
 #[allow(dead_code)]
-pub async fn seed_price(pool: &DbPool, symbol: &str, date: NaiveDate, close: &str) {
+pub async fn seed_price(pool: &DbPool, asset_id: i64, date: NaiveDate, close: &str) {
     sqlx::query(
-        "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)
-             ON CONFLICT(symbol, date) DO UPDATE SET close_price = excluded.close_price",
+        "INSERT INTO asset_prices (asset_id, date, close_price) VALUES ($1, $2, $3)
+             ON CONFLICT (asset_id, date) DO UPDATE SET close_price = excluded.close_price",
     )
-    .bind(symbol)
+    .bind(asset_id)
     .bind(date)
     .bind(close)
     .execute(pool)
@@ -559,18 +651,43 @@ pub async fn seed_price(pool: &DbPool, symbol: &str, date: NaiveDate, close: &st
     .unwrap();
 }
 
-/// A close for `symbol` on every calendar day in `[start, end]`. Dense on purpose: the
+/// One stored pair rate, keyed the way `fx_rates` holds it: currency codes, never the
+/// provider's ticker. `get_rate` reads this table before the provider, so a seeded pair is
+/// what makes a conversion hermetic.
+///
+/// Both codes are upper-cased here, because every reader upper-cases them (`rates_from_db`
+/// does it itself so the writer's canonical form is the one read back). A lower-case seed
+/// would land a row no reader asks for — a fixture that keeps compiling and seeds nothing,
+/// which is the failure this normalisation exists to prevent.
+#[allow(dead_code)]
+pub async fn seed_rate(pool: &DbPool, from: &str, to: &str, date: NaiveDate, close: &str) {
+    sqlx::query(
+        "INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
+         VALUES ($1, $2, $3, $4)
+             ON CONFLICT (currency_from, currency_to, date) DO UPDATE
+                 SET close_price = excluded.close_price",
+    )
+    .bind(from.to_uppercase())
+    .bind(to.to_uppercase())
+    .bind(date)
+    .bind(close)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A close for one asset on every calendar day in `[start, end]`. Dense on purpose: the
 /// pricing layer answers from the database only when the newest stored row is within
 /// `PRICE_WINDOW_FRESH_DAYS` of the date asked for, so a sparse seed reaches the
 /// provider and the test is no longer hermetic. `analytics_test.rs`'s own fixture skips
 /// weekends for the opposite reason — to exercise the gap — and that is why this one is
 /// shared rather than copied.
 #[allow(dead_code)]
-pub async fn seed_daily_prices(pool: &DbPool, symbol: &str, start: &str, end: &str, close: &str) {
+pub async fn seed_daily_prices(pool: &DbPool, asset_id: i64, start: &str, end: &str, close: &str) {
     let mut day = NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap();
     let last = NaiveDate::parse_from_str(end, "%Y-%m-%d").unwrap();
     while day <= last {
-        seed_price(pool, symbol, day, close).await;
+        seed_price(pool, asset_id, day, close).await;
         day = day.succ_opt().expect("a date has a successor");
     }
 }

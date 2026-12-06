@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT close_price FROM asset_prices WHERE asset_id = $1 AND date = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "close_price",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Date"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ebf963e50bfbe6c9f58c75c5ae4dd0003afef21d168df5e56f781ce51b6e7745"
+}

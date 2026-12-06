@@ -858,7 +858,7 @@ export default function BackupPanel({ portfolios }: Props) {
             {plan.prices > 0 && (
               <p data-testid="preview-prices" className="text-muted">
                 {`This bundle carries ${plan.prices} price row${plan.prices === 1 ? '' : 's'}. `
-                  + 'Price history is shared market data and is restored by an operator, not from this panel.'}
+                  + 'Price history is written per asset and is restored by an operator, not from this panel.'}
               </p>
             )}
             {plan.warnings.map((w) => (
@@ -1030,7 +1030,7 @@ function ExportCard({ portfolios, caps }: { portfolios: PortfolioOption[]; caps:
               setIncludePrices(e.target.checked);
             }}
           />{' '}
-          Include price history (shared market data, not your data)
+          Include price history (per-asset closes)
         </label>
       )}
       {/* Rendered only with a selection, because an empty selection is a 422 and an

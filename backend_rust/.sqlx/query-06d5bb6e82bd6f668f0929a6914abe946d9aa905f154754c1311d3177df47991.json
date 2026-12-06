@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin)\n         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+  "query": "SELECT id, symbol, name, asset_type, sector, currency, isin, exchange FROM assets WHERE portfolio_id = $1 ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -10,49 +10,43 @@
       },
       {
         "ordinal": 1,
-        "name": "portfolio_id",
-        "type_info": "Int8"
-      },
-      {
-        "ordinal": 2,
         "name": "symbol",
         "type_info": "Text"
       },
       {
-        "ordinal": 3,
+        "ordinal": 2,
         "name": "name",
         "type_info": "Text"
       },
       {
-        "ordinal": 4,
+        "ordinal": 3,
         "name": "asset_type",
         "type_info": "Text"
       },
       {
-        "ordinal": 5,
+        "ordinal": 4,
         "name": "sector",
         "type_info": "Text"
       },
       {
-        "ordinal": 6,
+        "ordinal": 5,
         "name": "currency",
         "type_info": "Text"
       },
       {
-        "ordinal": 7,
+        "ordinal": 6,
         "name": "isin",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "exchange",
         "type_info": "Text"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text"
+        "Int8"
       ]
     },
     "nullable": [
@@ -60,11 +54,11 @@
       false,
       false,
       false,
-      false,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "300e539d1c9f8c4ba7c22066891fa5b1188c07cefa898aa619be86c58dcb3b64"
+  "hash": "06d5bb6e82bd6f668f0929a6914abe946d9aa905f154754c1311d3177df47991"
 }

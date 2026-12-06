@@ -545,6 +545,7 @@ mod tests {
             sector: None,
             currency: currency.into(),
             isin: None,
+            exchange: None,
             transactions: txs,
         }
     }

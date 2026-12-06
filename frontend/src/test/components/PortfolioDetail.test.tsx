@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import PortfolioDetail from '../../components/PortfolioDetail'
 import type { Portfolio, TaxSummary } from '../../types'
@@ -55,6 +55,30 @@ const emptyTaxSummary: TaxSummary = {
 }
 
 const noop = async () => {}
+
+/** The ambiguous answer the route gives for a multi-listing ISIN: three nulls and the list. */
+const ambiguousLookupBody = () => ({
+  symbol: null,
+  name: null,
+  asset_type: null,
+  candidates: [
+    { provider_symbol: 'VWCE.DE', exch_code: 'GY', name: 'Vanguard FTSE All-World' },
+    { provider_symbol: 'VWCE.F', exch_code: 'GF', name: 'Vanguard FTSE All-World' },
+    { provider_symbol: 'VWCE.AS', exch_code: 'NA', name: 'Vanguard FTSE All-World' },
+  ],
+})
+
+/** The add-asset modal's controls carry no `htmlFor`, so the label's own group is walked. */
+function formGroupFor(label: string): HTMLElement | null | undefined {
+  const labelEl = Array.from(document.querySelectorAll('.form-group label')).find(el =>
+    el.textContent?.startsWith(label)
+  )
+  return labelEl?.parentElement
+}
+const formInputFor = (label: string) =>
+  formGroupFor(label)?.querySelector('input') as HTMLInputElement
+const formSelectFor = (label: string) =>
+  formGroupFor(label)?.querySelector('select') as HTMLSelectElement
 
 describe('PortfolioDetail', () => {
   it('shows "Log Transaction" button when assets exist', () => {
@@ -607,5 +631,155 @@ describe('PortfolioDetail', () => {
     fireEvent.click(addButton)
 
     expect(screen.getByPlaceholderText('e.g. US0378331005')).toBeInTheDocument()
+  })
+
+  it('does not prefill a symbol when the ISIN maps to several listings', async () => {
+    // The route answers three nulls and a candidate list for a multi-listing ISIN, because
+    // which of VWCE's venues is the user's is not a question it can answer. Filling the form
+    // from `candidates[0]` would put the guess back on this side of the wire, and the user
+    // would save an instrument nobody chose.
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ambiguousLookupBody(),
+    } as Response)
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      render(
+        <PortfolioDetail
+          portfolio={{ ...mockPortfolio, assets: [] }}
+          taxSummary={emptyTaxSummary}
+          onAddAsset={noop}
+          onDeleteAsset={noop}
+          onDeletePortfolio={noop}
+          onFetchPortfolioData={noop}
+          onAddTransaction={noop}
+          strategy="FIFO"
+          setStrategy={() => {}}
+          thresholdDays={30}
+          setThresholdDays={() => {}}
+        />
+      )
+
+      fireEvent.click(screen.getByText('Add Asset Symbol'))
+      const isinInput = screen.getByPlaceholderText('e.g. US0378331005') as HTMLInputElement
+      fireEvent.change(isinInput, { target: { value: 'IE00BK5BQT80' } })
+
+      // The count has to be named: "not found" would be wrong (it was found, three times) and
+      // a bare "choose a listing" would not say how many there are to choose from.
+      await waitFor(() =>
+        expect(screen.getByText(/listed 3 times .*a listing must be chosen/i)).toBeVisible()
+      )
+      expect(String(fetchMock.mock.calls[0][0])).toContain('/api/assets/lookup?isin=IE00BK5BQT80')
+
+      // Neither the symbol nor the name is filled, and the ISIN the user typed is kept.
+      expect(formInputFor('Symbol').value).toBe('')
+      expect(formInputFor('Name').value).toBe('')
+      expect(isinInput.value).toBe('IE00BK5BQT80')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('clears the symbol an earlier lookup filled when the next ISIN is ambiguous', async () => {
+    // Two lookups in one form, which the fresh-form test above cannot see. The submit guard is
+    // `if (!assetForm.symbol || !assetForm.name) return;`, so a pair left over from a previous
+    // lookup both keeps Save enabled and pairs it with the new ISIN: `IE00BK5BQT80` stored
+    // under `AAPL`, silently, which is the failure this whole change exists to remove. The
+    // asset type goes back to the default with them, because it is echoed into tax summaries
+    // and a fund's `ETF` beside a hand-typed `AAPL` is the same mistake one field over.
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const body = String(input).includes('US0378331005')
+        ? { symbol: 'VUSA.DE', name: 'Vanguard S&P 500', asset_type: 'ETF', candidates: [] }
+        : ambiguousLookupBody()
+      return { ok: true, status: 200, json: async () => body } as Response
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      render(
+        <PortfolioDetail
+          portfolio={{ ...mockPortfolio, assets: [] }}
+          taxSummary={emptyTaxSummary}
+          onAddAsset={noop}
+          onDeleteAsset={noop}
+          onDeletePortfolio={noop}
+          onFetchPortfolioData={noop}
+          onAddTransaction={noop}
+          strategy="FIFO"
+          setStrategy={() => {}}
+          thresholdDays={30}
+          setThresholdDays={() => {}}
+        />
+      )
+
+      fireEvent.click(screen.getByText('Add Asset Symbol'))
+      const isinInput = screen.getByPlaceholderText('e.g. US0378331005') as HTMLInputElement
+
+      // 1. One listing: the form fills, as it always has.
+      fireEvent.change(isinInput, { target: { value: 'US0378331005' } })
+      await waitFor(() => expect(formInputFor('Symbol').value).toBe('VUSA.DE'))
+      expect(formInputFor('Name').value).toBe('Vanguard S&P 500')
+      expect(formSelectFor('Asset Type').value).toBe('ETF')
+
+      // 2. The human edits the ISIN to one with several listings. None of what step 1 filled
+      //    may survive it: nothing was chosen for this ISIN, so nothing may be offered —
+      //    including its asset type, which would otherwise be stored as the ETF's.
+      fireEvent.change(isinInput, { target: { value: 'IE00BK5BQT80' } })
+      await waitFor(() => expect(screen.getByText(/listed 3 times/i)).toBeVisible())
+      expect(formInputFor('Symbol').value).toBe('')
+      expect(formInputFor('Name').value).toBe('')
+      expect(formSelectFor('Asset Type').value).toBe('STOCK')
+      expect(isinInput.value).toBe('IE00BK5BQT80')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('names a failed lookup as a failure instead of saying the ISIN does not exist', async () => {
+    // `lookupIsin` used to answer `null` for a `404` and for a dropped connection alike, so an
+    // offline browser or a `5xx` produced "ISIN not found" — a verdict on data the server never
+    // looked at, and a message that sends the user hunting for a typo. The outcome is now
+    // discriminated; only a real `404` says "not found". Both failure shapes are exercised:
+    // a rejected request, then a `500`.
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('US0378331005')) throw new TypeError('Failed to fetch')
+      return { ok: false, status: 500, json: async () => ({ error: 'internal' }) } as Response
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      render(
+        <PortfolioDetail
+          portfolio={{ ...mockPortfolio, assets: [] }}
+          taxSummary={emptyTaxSummary}
+          onAddAsset={noop}
+          onDeleteAsset={noop}
+          onDeletePortfolio={noop}
+          onFetchPortfolioData={noop}
+          onAddTransaction={noop}
+          strategy="FIFO"
+          setStrategy={() => {}}
+          thresholdDays={30}
+          setThresholdDays={() => {}}
+        />
+      )
+
+      fireEvent.click(screen.getByText('Add Asset Symbol'))
+      const isinInput = screen.getByPlaceholderText('e.g. US0378331005') as HTMLInputElement
+
+      fireEvent.change(isinInput, { target: { value: 'US0378331005' } })
+      await waitFor(() => expect(screen.getByText(/lookup failed/i)).toBeVisible())
+      expect(screen.queryByText(/ISIN not found/i)).not.toBeInTheDocument()
+      expect(formInputFor('Symbol').value).toBe('')
+
+      fireEvent.change(isinInput, { target: { value: 'IE00BK5BQT80' } })
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+      await waitFor(() => expect(screen.getByText(/lookup failed/i)).toBeVisible())
+      expect(screen.queryByText(/ISIN not found/i)).not.toBeInTheDocument()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

@@ -235,7 +235,7 @@ fn parse_query_flag(raw: Option<&str>) -> Option<bool> {
         ("include_prices" = Vec<String>, Query, style = Form, explode = false, description = "Include the price-history section: 1/true/yes to include, 0/false/no to omit; optional, absent means omit; the parameter may appear only once, with one value"),
     ),
     responses(
-        (status = 200, description = "The bundle; see docs/backup-schema/v1.json for its shape", body = serde_json::Value),
+        (status = 200, description = "The bundle; see docs/backup-schema/v2.json for its shape", body = serde_json::Value),
         (status = 404, description = "A portfolio id is not yours", body = serde_json::Value),
         (status = 422, description = "No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; or a selection over the row or byte ceiling", body = serde_json::Value),
         (status = 500, description = "The read failed for a reason that is not a lock", body = serde_json::Value),

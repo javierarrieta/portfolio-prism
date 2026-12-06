@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{NaiveDate, Utc};
 use crate::models::{Portfolio, Asset, Transaction};
 use crate::services::currency_service::{
-    fx_symbol, select_rate, stored_window_is_fresh, CurrencyService, PricingError,
+    prices_from_db, select_rate, stored_window_is_fresh, CurrencyService, PricingError,
     FX_LOOKBACK_DAYS,
 };
 use crate::engines::tax_engine::TaxLotEngine;
@@ -180,11 +180,24 @@ pub(crate) async fn undated_summary(
         .await
         .map_err(|e| ReportError::internal(e.to_string()))?;
 
+        // §5.4's fallback: the provider's spelling of the instrument when one is resolved,
+        // the label otherwise. Absence of a resolution is a cache miss, not a failure — it is
+        // the ordinary state of every CSV-imported asset until slice 2 gives one an ISIN.
+        // One element, because this loop already reads this asset's transactions and its
+        // price one asset at a time; the batched read is where the loop is otherwise query-free
+        // (`build_tax_report`, `sync_portfolio_splits`).
+        let provider_symbols =
+            crate::services::identity::provider_symbols_for(pool, &[asset.id]).await;
+        let price_symbol = provider_symbols
+            .get(&asset.id)
+            .map(String::as_str)
+            .unwrap_or(&asset.symbol);
+
         // A pricing failure is still exactly what it was on this path: a zero, and a 200
         // response. This endpoint is undated, so the type change must not move a number
         // here; a dated report is where an `Err` becomes an error instead.
         let current_price = match currency_service
-            .get_price(&asset.symbol, asset.isin.as_deref(), pool)
+            .get_price(asset.id, price_symbol, asset.isin.as_deref(), pool)
             .await
         {
             Ok(price) => price,
@@ -262,12 +275,23 @@ pub async fn sync_portfolio_splits(
     let pool = pool.inner();
     let assets = load_assets(pool, id).await?;
 
+    // The provider spelling when one is resolved, the label otherwise (§5.4). One read for
+    // the whole portfolio, before the loop: a per-asset read here would be an N+1 over a
+    // portfolio the caller can have arbitrarily many assets in.
+    let ids: Vec<i64> = assets.iter().map(|a| a.id).collect();
+    let provider_symbols = crate::services::identity::provider_symbols_for(pool, &ids).await;
+
     let mut out = SyncSplitsOut {
         assets_checked: assets.len(),
         ..Default::default()
     };
     for asset in &assets {
-        match currency_service.sync_splits_for_asset(asset, pool).await {
+        // Absence is a cache miss, not a failure: fall back to the label.
+        let split_symbol = provider_symbols
+            .get(&asset.id)
+            .map(String::as_str)
+            .unwrap_or(&asset.symbol);
+        match currency_service.sync_splits_for_asset(split_symbol, asset.id, pool).await {
             Ok(n) => out.splits_inserted += n,
             Err(e) => out.failures.push(SyncSplitFailure {
                 asset_id: asset.id,
@@ -868,8 +892,12 @@ enum CloseFailure {
     Database(String),
 }
 
-/// The close for `symbol` on or before `to`, with the date that actually priced it and
+/// The close for one asset on or before `to`, with the date that actually priced it and
 /// which source answered.
+///
+/// `asset_id` is the key and `symbol` is only what the provider is asked for: the read is
+/// the asset's own history, so two spellings of one instrument (or one label held by two
+/// portfolios) cannot be confused for each other.
 ///
 /// The read order is the pricing layer's, reused rather than re-invented:
 /// `stored_window_is_fresh` is the *same* predicate `get_historical_prices` applies, so
@@ -880,13 +908,13 @@ enum CloseFailure {
 async fn resolve_close(
     currency_service: &CurrencyService,
     pool: &DbPool,
+    asset_id: i64,
     symbol: &str,
     to: NaiveDate,
 ) -> Result<(Decimal, NaiveDate, PriceSource), CloseFailure> {
     let window_start = to - chrono::Duration::days(FX_LOOKBACK_DAYS);
 
-    let stored = currency_service
-        .get_historical_prices_from_db(symbol, window_start, to, pool)
+    let stored = prices_from_db(asset_id, window_start, to, pool)
         .await
         .map_err(|e| CloseFailure::Database(e.to_string()))?;
     let newest = stored.iter().map(|(date, _)| *date).max();
@@ -896,7 +924,10 @@ async fn resolve_close(
         return Ok((close, date_used, PriceSource::Database));
     }
 
-    match currency_service.get_historical_prices(symbol, window_start, to, pool).await {
+    match currency_service
+        .get_historical_prices(asset_id, symbol, window_start, to, pool)
+        .await
+    {
         Ok(series) => match select_rate(&series, to, FX_LOOKBACK_DAYS) {
             Some((date_used, close)) => Ok((close, date_used, PriceSource::Provider)),
             None => Err(CloseFailure::NoData),
@@ -962,12 +993,23 @@ pub async fn build_tax_report(
         .min();
     let requested_from = window.from.or(first_in_scope);
 
+    // One read for the whole portfolio, before the loop: this route runs on every portfolio
+    // open, and a per-asset read here would be an N+1 on the hottest path in the app.
+    let ids: Vec<i64> = loaded.iter().map(|(a, _)| a.id).collect();
+    let provider_symbols = crate::services::identity::provider_symbols_for(pool, &ids).await;
+
     let mut missing = MissingItems::new();
     let mut asset_totals = Vec::new();
     let mut rows = Vec::new();
     let mut totals = ReportTotals::zero();
 
     for (asset, txs) in &loaded {
+        // §5.4's fallback: a resolved symbol when there is one, the label otherwise. Absence
+        // of a resolution is a cache miss, not a failure.
+        let price_symbol = provider_symbols
+            .get(&asset.id)
+            .map(String::as_str)
+            .unwrap_or(&asset.symbol);
         // Same case-insensitive identity rule as above and as in the engine.
         let fx_applied = !asset.currency.eq_ignore_ascii_case(&portfolio.base_currency);
         // A split dated after the window end changed nothing inside the window, and the
@@ -988,13 +1030,25 @@ pub async fn build_tax_report(
             if expired() {
                 return Err(ReportError::deadline());
             }
-            let pair = fx_symbol(&asset.currency, &portfolio.base_currency);
+            // The pair, not the provider's ticker: `fx_rates` is keyed by currency codes and
+            // `get_historical_rates` is the reader that names them. It writes what it fetches
+            // to the same table, so the prefetch below and `replay_at`'s per-date `get_rate`
+            // share one store.
             let earliest = txs.iter()
                 .map(|tx| tx.date.date_naive())
                 .min()
                 .expect("the asset has at least one transaction");
             let warm_start = earliest - chrono::Duration::days(FX_LOOKBACK_DAYS);
-            match currency_service.get_historical_prices(&pair, warm_start, window.to, pool).await {
+            match currency_service
+                .get_historical_rates(
+                    &asset.currency,
+                    &portfolio.base_currency,
+                    warm_start,
+                    window.to,
+                    pool,
+                )
+                .await
+            {
                 Ok(_) => {}
                 Err(PricingError::NoData) => {
                     missing.add_rate(&asset.currency, &portfolio.base_currency);
@@ -1009,8 +1063,12 @@ pub async fn build_tax_report(
         if expired() {
             return Err(ReportError::deadline());
         }
+        // `price_symbol`, not `asset.symbol`: the provider is asked for the spelling it
+        // knows the instrument under. It is the only thing the spelling decides now — the
+        // stored close is keyed by the asset, so `resolve_close` reads this asset's own
+        // history whether the user's label or the provider's symbol filled the cache.
         let (mut price_date_used, mut price_source, replay) =
-            match resolve_close(currency_service, pool, &asset.symbol, window.to).await {
+            match resolve_close(currency_service, pool, asset.id, price_symbol, window.to).await {
                 Ok((close, date_used, source)) => {
                     let replay = match TaxLotEngine::replay_at(
                         txs, window.to, window.to, close, &asset.currency,

@@ -17,8 +17,9 @@
 //! every insert and every delete commits together or not at all.
 
 use crate::backup::export::{DbFailure, classify};
-use crate::backup::{BackupConfig, Bundle};
+use crate::backup::{BackupConfig, Bundle, label_fan_out};
 use crate::db::DbPool;
+use crate::services::identity::normalise_mic;
 use serde::Serialize;
 
 /// What to do with what the caller already owns. Merge is deliberately absent:
@@ -102,11 +103,44 @@ pub async fn plan_for(
         // caller with nothing to clear is not told about rows they have none of.
         warnings
             .push("replace also clears the split-sync throttle rows for your assets".to_string());
+        // And a table the counts cannot see at all: `asset_prices` hangs off the asset
+        // with `ON DELETE CASCADE`, so the same `DELETE FROM assets` takes every cached
+        // close the caller owned — and only what this bundle carries is written back.
+        // The common bundle carries none (export omits `prices[]` unless it is asked
+        // for), so a `replace` can empty every chart the caller has, silently, which is
+        // the under-report this list exists to prevent. Same gate as the throttle rows:
+        // no assets, no closes to lose.
+        warnings.push(
+            "replace also deletes every cached close for the assets you own; only the \
+             closes this bundle carries are written back"
+                .to_string(),
+        );
     }
     if !bundle.prices.is_empty() {
+        // What `apply` does with the section, in the user's terms: a `prices[]` row names
+        // a label, and the row lands on every asset of theirs holding that label. It used
+        // to say the opposite — "shared market data, not your data" — which was true of
+        // the shared table and is false of per-asset closes.
         warnings.push(
-            "this bundle carries price history; it is shared market data, not your data".into(),
+            "this bundle carries price history: each close is written to every restored \
+             asset holding its label"
+                .into(),
         );
+        // A close whose label no asset in the bundle holds is dropped rather than
+        // written, and the plan's `prices` counts the file's rows, so without this the
+        // number would promise rows the restore will not write.
+        let held = label_fan_out(bundle);
+        let dropped = bundle
+            .prices
+            .iter()
+            .filter(|p| !held.contains_key(&p.symbol.to_uppercase()))
+            .count();
+        if dropped > 0 {
+            warnings.push(format!(
+                "{dropped} price row(s) name a symbol no restored asset holds, so each is \
+                 dropped rather than written"
+            ));
+        }
     }
 
     Ok(Plan {
@@ -129,6 +163,9 @@ pub struct RestoreOutcome {
     /// The database ids the restore allocated, in bundle order. Returned so the UI
     /// can link straight to what appeared — and as proof that the ids are new.
     pub portfolio_ids: Vec<i64>,
+    /// `asset_prices` rows written, which is not `bundle.prices.len()`: one bundle
+    /// price fans out to every restored asset holding that label, and a label none of
+    /// them holds writes nothing at all.
     pub prices_inserted: usize,
 }
 
@@ -203,11 +240,13 @@ pub async fn apply(
         return Err(ApplyError::PricesDisabled);
     }
 
-    // The spec's "restore logs the version it read". There is no second half to it
-    // yet — nothing upgrades, because `ACCEPTED_VERSIONS` holds one version — so the
-    // line names only what was read, and the upgrade half lands with the first
-    // upgrader. `eprintln!` is this codebase's logging: there is no logging macro to
-    // reach for (`access.rs`, `export.rs` and `auth/` all warn the same way).
+    // The spec's "restore logs the version it read". By the time a bundle reaches this
+    // function `parse_and_validate` has already upgraded it, so this names the shape
+    // being applied rather than the bytes that arrived: a `v1` upload prints `2`.
+    // The upgrade itself is `backup::upgrade_to_current`; nothing in this module moves
+    // a field between versions. `eprintln!` is this codebase's logging: there is no
+    // logging macro to reach for (`access.rs`, `export.rs` and `auth/` all warn the
+    // same way).
     eprintln!(
         "INFO: backup: restoring schema_version {} in {} mode ({} portfolio(s), {} price row(s))",
         bundle.schema_version,
@@ -249,6 +288,13 @@ pub async fn apply(
         // and `split_sync.asset_id` to `assets` — and none of them declares
         // `ON DELETE CASCADE`, so deleting a parent with children still attached is an
         // error, not a cascade.
+        //
+        // `asset_prices` is the one child that is not listed, and it is not an
+        // oversight: `0008_price_tables.sql` declares
+        // `asset_id BIGINT REFERENCES assets(id) ON DELETE CASCADE`, so the
+        // `DELETE FROM assets` below takes the caller's closes with it. The price
+        // inserts run after it, which is why the restored assets get their own
+        // history and the old one is gone rather than merged.
         //
         // Uncounted on purpose: `Counts` counts the three tables a bundle has rows in,
         // and `split_sync` is throttle state no bundle describes, so there is no field
@@ -321,9 +367,20 @@ pub async fn apply(
         inserted.portfolios += 1;
 
         for a in &p.assets {
+            // Normalised through the write path's own MIC rule, because this function
+            // does not trust its caller: `collect` refuses a non-uppercase MIC over
+            // HTTP, but `apply` is public and a hand-edited value that reached this
+            // insert must not surface as a `500` from the `assets.exchange` CHECK.
+            // A value that cannot be normalised cannot be written either, so it
+            // abandons the transaction the way an unparseable date does.
+            let exchange = match a.exchange.as_deref().map(normalise_mic) {
+                None => None,
+                Some(Ok(mic)) => mic,
+                Some(Err(_)) => return Err(ApplyError::Db(DbFailure::Other)),
+            };
             let new_asset: i64 = sqlx::query_scalar!(
-                "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+                "INSERT INTO assets (portfolio_id, symbol, name, asset_type, sector, currency, isin, exchange) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
                 new_portfolio,
                 &a.symbol,
                 &a.name,
@@ -337,7 +394,8 @@ pub async fn apply(
                 // one security. Validation already proved it is a valid ISIN, and
                 // `is_valid_isin` upper-cases internally, so this only normalises what is
                 // stored.
-                a.isin.as_ref().map(|isin| isin.to_uppercase())
+                a.isin.as_ref().map(|isin| isin.to_uppercase()),
+                exchange.as_deref()
             )
             .fetch_one(&mut *tx)
             .await
@@ -386,20 +444,31 @@ pub async fn apply(
         for price in &bundle.prices {
             let day = chrono::NaiveDate::parse_from_str(&price.date, "%Y-%m-%d")
                 .map_err(|_| ApplyError::Db(DbFailure::Other))?;
-            // DO NOTHING, not DO UPDATE: existing cached prices stay authoritative,
-            // so a bundle can fill gaps but cannot overwrite what is already there.
-            // The `PRIMARY KEY (symbol, date)` backs this; it is the constraint that
-            // `enforce_price_uniqueness` used to install on a live SQLite table.
+            // One bundle row, every restored asset that holds the label. `prices[]` has
+            // no way to say which asset a close is for, so the assets in this restore
+            // whose label matches are the ones whose history it can be — and a symbol
+            // none of them holds writes nothing, where the shared table would have
+            // taken a row no asset claimed.
+            //
+            // DO NOTHING, not DO UPDATE: a bundle fills gaps and cannot overwrite what
+            // is already cached. The `PRIMARY KEY (asset_id, date)` backs this, and the
+            // restored assets are fresh rows, so in practice the only collision it can
+            // absorb is a bundle carrying the same `(label, date)` twice.
             let res = sqlx::query!(
-                "INSERT INTO historical_prices (symbol, date, close_price) \
-                 VALUES ($1, $2, $3) ON CONFLICT (symbol, date) DO NOTHING",
+                "INSERT INTO asset_prices (asset_id, date, close_price) \
+                 SELECT a.id, $2, $3 FROM assets a \
+                  WHERE upper(a.symbol) = upper($1) AND a.portfolio_id = ANY($4) \
+                 ON CONFLICT (asset_id, date) DO NOTHING",
                 &price.symbol,
                 day,
-                &price.close_price
+                &price.close_price,
+                &portfolio_ids[..]
             )
             .execute(&mut *tx)
             .await
             .map_err(classify)?;
+            // Asset rows, not bundle rows: one price fans out to every restored asset
+            // holding the label, and this is what the caller is told was written.
             prices_inserted += res.rows_affected() as usize;
         }
     }
@@ -466,6 +535,7 @@ mod tests {
                         sector: None,
                         currency: "USD".into(),
                         isin: None,
+                        exchange: None,
                         transactions: vec![tx],
                     },
                     BundleAsset {
@@ -476,6 +546,7 @@ mod tests {
                         sector: None,
                         currency: "USD".into(),
                         isin: None,
+                        exchange: None,
                         transactions: vec![],
                     },
                 ],

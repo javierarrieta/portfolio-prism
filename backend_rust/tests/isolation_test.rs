@@ -10,7 +10,10 @@
 
 mod common;
 
-use common::{build_rocket, db_with_user, seed_asset, seed_portfolio, seed_transaction};
+use common::{
+    build_rocket, db_with_user, seed_asset, seed_asset_identity, seed_identity, seed_portfolio,
+    seed_transaction,
+};
 use rocket::http::{Header, Status};
 use rocket::local::asynchronous::Client;
 use backend_rust::db::DbPool;
@@ -296,6 +299,115 @@ async fn two_users_sharing_an_email_cannot_reach_each_other_s_rows() {
 // F1 sweep in `auth_test.rs`; the second touches none of the three tables.
 
 // ---------------------------------------------------------------------------
+// Identity resolution.
+//
+// `POST /api/assets/resolve-identity` is the third route with no id to attack, and the one
+// of the three that does read a table. §4.2 of the import-identity spec scoped its lookup to
+// "an asset in the caller's portfolio"; the implementation reads `asset_pricing_identity`
+// globally instead, on the reasoning that an `(isin, exchange)` pair names an instrument and
+// not a holding, so a second tenant importing the same fund should not pay the provider for
+// the answer the first tenant already bought. That is a deliberate disclosure, and this is
+// the case that keeps it a bounded one: the shared answer is the instrument, and nothing else
+// crosses.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn b_resolving_a_s_isin_and_venue_receives_nothing_of_a_s_rows() {
+    // Spec §8's one case for the new route.
+    let (pool, _) = db_with_user("b_resolving_a_s_isin_and_venue_receives_nothing").await;
+    let u = seed_two_users(&pool).await;
+    // A's holding, with a symbol and a name distinctive enough that either one appearing in
+    // B's response is visible rather than hidden behind a generic label.
+    let a_asset = seed_asset_identity(
+        &pool,
+        u.a_portfolio,
+        "ACMEWORLD",
+        "Acme All-World Fund",
+        Some("IE00BK5BQT80"),
+        Some("XETR"),
+    )
+    .await;
+    seed_identity(&pool, a_asset, "openfigi", "VWCE.DE", "human").await;
+    // A second identity row, so a response that counted the rows the join matched would say
+    // 2 here and cannot be confused with the caller's own batch of one.
+    let a_bond = seed_asset_identity(
+        &pool,
+        u.a_portfolio,
+        "ACMEBOND",
+        "Acme Aggregate Bond",
+        Some("IE00B3LQBW43"),
+        Some("XETR"),
+    )
+    .await;
+    seed_identity(&pool, a_bond, "openfigi", "AGGH.DE", "human").await;
+
+    let b = client_as(pool, u.b).await;
+    let res = b
+        .post("/api/assets/resolve-identity")
+        .header(json())
+        .body(r#"{"items":[{"client_ref":"row-1","isin":"IE00BK5BQT80","exchange":"XETR"}]}"#)
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: serde_json::Value = res.into_json().await.unwrap();
+
+    // What B *is* meant to receive: A's `provider_symbol`, labelled `rule: "human"`. That is
+    // the shared answer, not the leak — the pair names the same fund in both portfolios, and
+    // B's own write path stores B's own identity row from it. `build_rocket`'s resolver
+    // answers `provider_down`, so a resolved row here can only have come off the table: this
+    // is the §4.2 read being exercised, not described.
+    let item = &body["items"][0];
+    assert_eq!(item["kind"], "resolved");
+    assert_eq!(item["provider_symbol"], "VWCE.DE");
+    assert_eq!(item["rule"], "human");
+
+    // And nothing else. The key sets are the assertion that cannot rot: a future field
+    // carrying an asset id, a portfolio id or a count of matched rows fails here, where a
+    // substring search on the body would be satisfied by whatever name it was given. The
+    // ids themselves are pinned this way rather than by `!body.contains("4")`, which could
+    // never hold — `client_ref: "row-1"` and `resolved: 1` are numbers too.
+    let mut item_keys: Vec<&str> = item.as_object().unwrap().keys().map(String::as_str).collect();
+    item_keys.sort();
+    assert_eq!(
+        item_keys,
+        [
+            "candidates",
+            "client_ref",
+            "kind",
+            "name",
+            "provider_symbol",
+            "retry_after_seconds",
+            "rule",
+            "security_type",
+            "ticker",
+        ],
+        "the answer carries the instrument and nothing about whose row it came from: {body}"
+    );
+    let mut body_keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    body_keys.sort();
+    assert_eq!(body_keys, ["items", "provider_status", "resolved", "unverified"]);
+
+    // The two counts are the caller's batch, not the table's: one row asked, one answered,
+    // although A holds two identity rows.
+    assert_eq!(body["resolved"], 1);
+    assert_eq!(body["unverified"], 0);
+
+    // A table answer carries no label at all, which is what keeps "no user-supplied symbol or
+    // name" true rather than merely unobserved: the columns exist on the row and stay null.
+    assert!(item["ticker"].is_null(), "no symbol of A's: {body}");
+    assert!(item["name"].is_null(), "no name of A's: {body}");
+    assert!(item["security_type"].is_null());
+    assert!(item["candidates"].is_array());
+
+    // The text-level half of the same claim: none of A's own labels appear anywhere in the
+    // body.
+    let text = body.to_string();
+    for mine in ["ACMEWORLD", "Acme All-World Fund", "ACMEBOND", "Acme Aggregate Bond", "A portfolio"] {
+        assert!(!text.contains(mine), "the response leaked A's {mine}: {text}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Export.
 //
 // The static access gate cannot see these: the ids arrive in a query string and
@@ -353,6 +465,58 @@ async fn an_export_never_contains_another_user_s_rows() {
     let text = body.to_string();
     assert!(text.contains("Asset A"), "A's own bundle must contain A's asset: {text}");
     assert!(!text.contains("Asset B"), "A's bundle must not contain B's asset: {text}");
+}
+
+#[tokio::test]
+async fn b_cannot_reach_a_s_asset_prices_but_a_can() {
+    // `asset_prices` is the row `historical_prices` could not own: it hangs off an asset,
+    // and the asset hangs off a portfolio, so a close is transitively owned. The static
+    // gate cannot see this — `check_access_gate.sh` inspects `src/api_routes`, and no
+    // route names a price table — so this test is the gate that can.
+    //
+    // Both users hold the *same* label on purpose: a reader that keyed the price list by
+    // symbol rather than by asset would hand B the close A's asset holds, which is
+    // precisely the leak the split removed.
+    let (pool, _) = db_with_user("b_cannot_reach_a_s_asset_prices_but_a_can").await;
+    let u = seed_two_users(&pool).await;
+    let b_asset = seed_asset(&pool, u.b_portfolio, "AAA", "Asset B").await;
+    let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 1).expect("a real date");
+    common::seed_price(&pool, u.a_asset, day, "111.11").await;
+    common::seed_price(&pool, b_asset, day, "222.22").await;
+
+    let b = client_as(pool.clone(), u.b).await;
+    let res = b
+        .get(format!(
+            "/api/backup/export?portfolio_ids={}&include_prices=1",
+            u.b_portfolio
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: serde_json::Value = res.into_json().await.unwrap();
+    assert_eq!(
+        body["prices"],
+        serde_json::json!([{ "symbol": "AAA", "date": "2024-01-01", "close_price": "222.22" }]),
+        "B's bundle must carry B's close and nothing of A's: {body}"
+    );
+
+    // The owner's half: A's own close is still readable, so the denial above is not an
+    // export that reads no prices at all.
+    let a = client_as(pool.clone(), u.a).await;
+    let res = a
+        .get(format!(
+            "/api/backup/export?portfolio_ids={}&include_prices=1",
+            u.a_portfolio
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: serde_json::Value = res.into_json().await.unwrap();
+    assert_eq!(
+        body["prices"],
+        serde_json::json!([{ "symbol": "AAA", "date": "2024-01-01", "close_price": "111.11" }]),
+        "A must still read their own close: {body}"
+    );
 }
 
 // ---------------------------------------------------------------------------
