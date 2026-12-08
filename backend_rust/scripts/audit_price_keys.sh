@@ -1,98 +1,142 @@
 #!/usr/bin/env bash
 # Pre-flight audit for migration 0008. Run this BEFORE the deploy that carries it.
 #
-# It is a pre-flight and not a post-deploy check: `0009` drops `historical_prices` in the same
-# startup, so once this deploy has run, every query below names a table that no longer exists
-# and this script exits 2 by design. Run it against the database as it is now, before the
-# apply — not afterwards to see how it went.
+# WHAT THIS IS, AND WHY IT IS A DRY RUN
 #
-# Why it exists: `sqlx::migrate!` runs at startup (`main.rs`), so a migration that raises
-# means the app does not boot — exit 1, crashloop, and the reason is in a container log
-# rather than in front of whoever is deploying. `0008_price_tables.sql` raises in exactly
-# two situations, which are one rule seen from its two halves:
+# This script used to answer "will 0008 refuse?" by re-implementing 0008's conflict rule in
+# its own SQL. That put one rule — *compare the closes as numbers; fall back to text when a
+# close will not parse* — in seven statements across two files, and they drifted within one
+# commit of the rule's invention: the migration moved to numeric comparison and the audit's
+# pair half stayed textual, so the audit raised a false deploy stop over `100` beside
+# `100.0` (`1ce8276`, found by a reviewer, not by a test). A prediction that can drift from
+# the thing it predicts is the defect. The fix is to stop predicting.
 #
-#   asset — for one asset and one date, the close strings collected across every spelling
-#           that reaches the asset are not all identical.
-#   pair  — for one currency pair and one date, the close strings collected from every
-#           FX-shaped spelling that maps to it are not all identical.
+# So this script now copies the database and RUNS 0008 on the copy:
 #
-# On the asset side a spelling is the label (`assets.symbol`) and each resolved provider
-# symbol the asset holds (`asset_pricing_identity.provider_symbol`), matched
-# case-insensitively — so the same symbol stored as `SWDA` and `swda` is one spelling with
-# two rows. A label against a provider, a case variant against its own spelling, and a
-# formatting difference like '100' against '100.0' are all that same situation. On the pair
-# side `EURUSD=X` and `eurusd=x` are one spelling in the same way.
+#     pg_dump -> scratch database -> sqlx migrate run --target-version 0008 -> report -> drop
 #
-# The migration refuses rather than picking a winner, because both rows claim to fill the
-# same key and one of them is going to disappear: choosing silently puts a number on a tax
-# statement with nothing to show a choice was made. This audit is the same question asked
-# while the answer is still "fix these rows" rather than "the site is down".
+# The verdict is the migration's own exit status, and when it refuses, the migration's own
+# `RAISE` text. There is one implementation of the agreement rule — the one that runs on
+# deploy day — and a guard added to 0008 next year is covered here the moment it is written.
+# No parity test between two files can claim that, which is why there is no parity test.
 #
-# The other two numbers are the ones that do NOT raise, so nobody is surprised after the fact:
+# It is a pre-flight and not a post-deploy check: `0009` drops `historical_prices` in the
+# same startup, so after this deploy there is nothing left to preview and every table check
+# below fails on purpose. Run it against the database as it is now.
 #
-#   orphans  — rows in `historical_prices` that no asset claims, by either spelling. They are
-#              dropped, not refused: a deleted asset's prices are legitimately orphaned, and
-#              raising on them would block every database where anything was ever deleted.
-#   fx       — rows shaped like a currency pair. These are NOT orphans: they become
-#              `fx_rates` rows with the pair spelled in currency codes. The predicate is the
-#              six-letter `=X` shape `currency_service`'s `pair_from_symbol` parses — stricter
-#              than that function, which also accepts the six letters with no suffix. How many
-#              rows that produces is reported, not assumed: two spellings of one pair-date
-#              collapse onto one key, so it is not the row count.
+# WHAT IT NEEDS THAT A `SELECT` DOES NOT
 #
-# Spellings that AGREE are not a conflict and are not counted — and agreement is numeric, not
-# textual: `100` and `100.0` are one value written two ways, one value is what gets written,
-# and nothing is decided. A close that will not parse as a number cannot be compared to
-# anything, so a group containing one is judged on its text and is printed.
+#   * `pg_dump`, `pg_restore`, `psql` and `sqlx` on PATH, and a client at least as new as the
+#     server — `pg_dump` refuses a server newer than itself, which is checked up front
+#     because the alternative is a confusing dump error blamed on the data.
+#   * The role behind DATABASE_URL must be able to `CREATE DATABASE` on that server. On a
+#     CNPG cluster that is usually the admin role and not the app role, so this may need an
+#     admin URL. It creates exactly one database, `prism_audit_dryrun_<pid>`, and drops that
+#     name and no other, on every exit path including a kill.
+#
+# WHAT IT PRINTS, AND WHICH OF THOSE NUMBERS CAN BE WRONG WITHOUT LYING
+#
+#   * the verdict — APPLY or REFUSE. Not a prediction; it is what happened to the copy.
+#   * row counts read off the copy *after* 0008 ran, so they are results, not estimates.
+#   * the owner count, which is not a price check at all: it is the precondition of the
+#     rollback this change ships with, and the one number here that changes what the deploy
+#     is allowed to do. See the split spec's §9.
+#   * orphans and near-misses, which are informational. They read the same columns the
+#     migration reads, but they decide nothing, so if one drifts the cost is a bad footnote
+#     and not a wrong deploy decision. The old script let them decide a deploy.
 #
 # Exit codes, in the order a caller should read them:
-#   0  the report is complete, whatever it found. This is a preview, not a gate — a
-#      disagreement is something to resolve, not something to fail a build over.
-#   2  could not run: no DATABASE_URL, no psql, a missing table, or the query failed. Not a
-#      finding, and deliberately distinct from 0: an audit that inspected nothing must not
-#      read as "clean".
-#
-# Prints what it inspected. A report that silently inspects nothing is worse than no report.
+#   0  the dry run completed, whatever it found. APPLY and REFUSE both exit 0: this is a
+#      preview and not a gate, and the verdict is in the text.
+#   2  the dry run could not run: no DATABASE_URL, a missing tool, a client too old, a role
+#      that cannot create a database, a database that is not a prism database, or one that
+#      already has 0008. Not a finding, and deliberately distinct from 0: an audit that
+#      inspected nothing must not read as "clean".
 
 set -uo pipefail
 
-if [ -z "${DATABASE_URL:-}" ]; then
-  echo "AUDIT FAILED — DATABASE_URL is not set. It is the database the deploy will migrate."
-  exit 2
-fi
+SCRATCH_PREFIX="prism_audit_dryrun"
+SCRATCH=""
+DUMP=""
+TARGET_URL=""
 
-if ! command -v psql >/dev/null 2>&1; then
-  echo "AUDIT FAILED — psql is not on PATH."
-  exit 2
-fi
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MIGRATIONS="$(cd "$HERE/../migrations" 2>/dev/null && pwd || true)"
 
-q() { psql "$DATABASE_URL" -Atq -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
+redact() { printf '%s' "$1" | sed -E 's#://[^/@]*@#://***@#'; }
 
-echo "auditing price keys in $DATABASE_URL"
-
-# The three tables the report is computed from. A missing one is not "nothing found", it is
-# "could not look" — exit 2 rather than print zeros over an unmigrated database.
-for table in assets historical_prices asset_pricing_identity; do
-  if [ "$(q "select count(*) from information_schema.tables
-             where table_schema='public' and table_name='$table'")" != "1" ]; then
-    echo "AUDIT FAILED — no '$table' table in $DATABASE_URL; this is not a prism database"
-    echo "               migrated to at least 0007"
-    exit 2
+cleanup() {
+  [ -n "$DUMP" ] && rm -f "$DUMP"
+  if [ -n "$SCRATCH" ]; then
+    # Never a name this script did not build. The pattern is the guard: a scratch name that
+    # does not match `prism_audit_dryrun_<digits>` is not dropped, whatever else happened.
+    case "$SCRATCH" in
+      "${SCRATCH_PREFIX}_"*[0-9])
+        psql "${DATABASE_URL:-}" -q -c "DROP DATABASE IF EXISTS \"$SCRATCH\"" >/dev/null 2>&1
+        ;;
+    esac
   fi
+  return 0
+}
+trap cleanup EXIT
+
+# INT and TERM only re-enter exit so that cleanup runs: a Ctrl-C during the dump or the restore
+# would otherwise leave the scratch database and the dump file behind for the next run to trip
+# over. The dump is a copy of a real book; it does not belong in /tmp indefinitely.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fail() { echo "AUDIT FAILED — $*"; exit 2; }
+
+[ -n "${DATABASE_URL:-}" ] || fail "DATABASE_URL is not set. It is the database the deploy will migrate."
+[ -n "$MIGRATIONS" ] || fail "no migrations/ directory beside this script (looked in $HERE/../migrations)"
+for tool in psql pg_dump pg_restore sqlx; do
+  command -v "$tool" >/dev/null 2>&1 || fail "$tool is not on PATH"
 done
 
-count() { # label sql
+q() { psql "$DATABASE_URL" -Atq -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
+tq() { psql "$TARGET_URL" -Atq -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
+
+count() { # label sql — a count that cannot be read is a failure, not a zero
   local out
   out=$(q "$2")
   case "$out" in
-    ''|*[!0-9]*)
-      echo "AUDIT FAILED — could not count $1: $out"
-      exit 2 ;;
+    ''|*[!0-9]*) echo "AUDIT FAILED — could not count $1: $out"; exit 2 ;;
   esac
   echo "$out"
 }
 
-# --- 0. who this database belongs to -------------------------------------------------
+echo "auditing price keys in $(redact "$DATABASE_URL")"
+
+# --- 0. is this a database 0008 has not been applied to yet? ----------------------------
+# The three tables the copy is built from. A missing one is "could not look", not "nothing
+# found" — which is also how this script says "the deploy already ran".
+for table in assets historical_prices asset_pricing_identity; do
+  if [ "$(q "select count(*) from information_schema.tables
+             where table_schema='public' and table_name='$table'")" != "1" ]; then
+    echo "AUDIT FAILED — no '$table' table in $(redact "$DATABASE_URL"); this is not a prism"
+    echo "               database migrated to at least 0007"
+    exit 2
+  fi
+done
+if [ "$(q "select count(*) from information_schema.tables
+           where table_schema='public' and table_name='_sqlx_migrations'")" != "1" ]; then
+  fail "$(redact "$DATABASE_URL") has no _sqlx_migrations table, so it was not migrated by sqlx"
+fi
+if [ "$(q "select count(*) from _sqlx_migrations where version = 8")" != "0" ]; then
+  fail "0008 is already applied here — there is nothing left to preview. After the deploy this script exits 2 on purpose."
+fi
+
+# --- 1. can pg_dump read this server? ---------------------------------------------------
+srv_major=$(q "show server_version" | cut -d. -f1)
+cli_major=$(pg_dump --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+case "$srv_major" in ''|*[!0-9]*) fail "could not read the server's version" ;; esac
+case "$cli_major" in ''|*[!0-9]*) fail "could not read pg_dump's version" ;; esac
+if [ "$cli_major" -lt "$srv_major" ]; then
+  fail "pg_dump $cli_major cannot dump a $srv_major server — pg_dump refuses a newer server than itself. Run this with a client at least as new as the server (it is a client-tool version, not a database problem)."
+fi
+
+# --- 2. who this database belongs to ----------------------------------------------------
 # Not a price check. It is the precondition of the rollback this change ships with, and it is
 # here because this script is the one thing that runs before the deploy while the deploy is
 # still abortable. The rollback is "drop the database, deploy, reimport the last bundle", and
@@ -117,219 +161,142 @@ if [ "$unowned" != "0" ]; then
   echo "       it from. Repair or confirm the deletion before deploying."
 fi
 
-# --- 1. asset-date pairs priced more than one way ------------------------------------
-# The same rule the migration raises on, evaluated the same way: group the rows every claimed
-# spelling reaches by (asset, date) and compare their closes **as numbers**. A group printed
-# here is exactly a future `RAISE`, and the two cannot disagree about what a conflict is.
-# `100` beside `100.0` is not one — same number, different text, and a deploy is not stopped
-# for a formatting difference. A close that does not parse as a number cannot be compared, so
-# any group containing one falls back to text and is printed.
-conflicts=$(count "conflicted asset-date pairs" "
-  with claimed as (
-      select a.id as asset_id, upper(a.symbol) as spelling from assets a
-      union
-      select i.asset_id, upper(i.provider_symbol) from asset_pricing_identity i
-  ), matched as (
-      select c.asset_id, hp.date, hp.close_price,
-             case when pg_input_is_valid(hp.close_price, 'numeric')
-                  then hp.close_price::numeric end as close_numeric
-        from claimed c
-        join historical_prices hp on upper(hp.symbol) = c.spelling
-  )
-  select count(*) from (
-      select asset_id, date
-        from matched
-       group by asset_id, date
-      having (count(*) filter (where close_numeric is null) > 0
-                  and count(distinct close_price) > 1)
-              or (count(*) filter (where close_numeric is null) = 0
-                      and count(distinct close_numeric) > 1)) g")
-if [ "$conflicts" != "0" ]; then
-  echo "FOUND — $conflicts asset-date pair(s) whose spellings do not agree on one number:"
-  q "with claimed as (
-         select a.id as asset_id, upper(a.symbol) as spelling from assets a
-         union
-         select i.asset_id, upper(i.provider_symbol) from asset_pricing_identity i
-     ), matched as (
-         select c.asset_id, hp.date, hp.close_price,
-                case when pg_input_is_valid(hp.close_price, 'numeric')
-                     then hp.close_price::numeric end as close_numeric
-           from claimed c
-           join historical_prices hp on upper(hp.symbol) = c.spelling
-     )
-     select format('asset %s (%s) %s: %s distinct closes: %s',
-                   m.asset_id, a.symbol, m.date,
-                   count(distinct m.close_price),
-                   string_agg(distinct quote_literal(m.close_price), ', '
-                              order by quote_literal(m.close_price)))
-       from matched m
-       join assets a on a.id = m.asset_id
-      group by m.asset_id, a.symbol, m.date
-     having (count(*) filter (where m.close_numeric is null) > 0
-                 and count(distinct m.close_price) > 1)
-             or (count(*) filter (where m.close_numeric is null) = 0
-                     and count(distinct m.close_numeric) > 1)
-      order by m.asset_id, m.date
-      limit 10" | sed 's/^/    /'
-  if [ "$conflicts" -gt 10 ]; then
-    echo "    (first 10 of $conflicts)"
+# --- 3. the dry run ---------------------------------------------------------------------
+# Build the scratch URL by replacing only the database name, so every credential, host, port
+# and query parameter in DATABASE_URL is carried over untouched and none of it is re-typed.
+SCRATCH="${SCRATCH_PREFIX}_$$"
+base="${DATABASE_URL%%\?*}"
+extra=""
+[ "$base" = "$DATABASE_URL" ] || extra="?${DATABASE_URL#*\?}"
+root="${base%/*}"
+dbname="${base##*/}"
+case "$root" in *://*) : ;; *) fail "cannot derive a scratch database name from $(redact "$DATABASE_URL")" ;; esac
+[ -n "$dbname" ] && [ "$dbname" != "$base" ] || fail "DATABASE_URL names no database to copy"
+TARGET_URL="$root/$SCRATCH$extra"
+
+DUMP="$(mktemp -t prism_audit_dump.XXXXXX)" || fail "could not create a temporary file"
+err="$(mktemp -t prism_audit_err.XXXXXX)" || fail "could not create a temporary file"
+
+echo "dry run: dumping the source database ..."
+if ! pg_dump -Fc -f "$DUMP" "$DATABASE_URL" 2>"$err"; then
+  sed 's/^/    /' "$err"; rm -f "$err"
+  fail "pg_dump could not read $(redact "$DATABASE_URL")"
+fi
+rm -f "$err"
+
+echo "dry run: restoring into scratch database $SCRATCH ..."
+if ! out=$(psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$SCRATCH\"" 2>&1); then
+  printf '%s\n' "$out" | sed 's/^/    /'
+  fail "could not create $SCRATCH — the role behind DATABASE_URL needs CREATE DATABASE on this server (on CNPG that is usually the admin role, not the app role)"
+fi
+if ! out=$(pg_restore -d "$TARGET_URL" --no-owner --no-privileges --single-transaction "$DUMP" 2>&1); then
+  printf '%s\n' "$out" | sed 's/^/    /'
+  fail "pg_restore into $SCRATCH failed"
+fi
+rm -f "$DUMP"; DUMP=""
+
+# A dry run is only worth its verdict if the copy is the source. A restore that silently
+# loaded nothing — a wrong file, a partial dump, a schema mismatch swallowed by --single-
+# transaction — would migrate an empty database cleanly and print APPLY over a book that is
+# about to crashloop. So the copy is compared to the source before anything is concluded,
+# and a mismatch is a failure to run and not a finding.
+src_shape=$(q "select (select count(*) from historical_prices) || '/' || (select count(*) from assets)")
+copy_shape=$(tq "select (select count(*) from historical_prices) || '/' || (select count(*) from assets)")
+if [ "$src_shape" != "$copy_shape" ]; then
+  fail "the copy holds $copy_shape (price rows/asset rows) and the source holds $src_shape — refusing to report on a database that is not this one"
+fi
+echo "ok   the copy matches the source ($copy_shape price rows/asset rows)"
+
+echo "dry run: applying 0008 to the copy ..."
+mr_out=$(DATABASE_URL="$TARGET_URL" sqlx migrate run --no-dotenv --source "$MIGRATIONS" --target-version 0008 2>&1)
+mr_rc=$?
+
+if [ "$mr_rc" -ne 0 ]; then
+  # A checksum mismatch is not a finding about the data; it means the migration files in
+  # hand are not the ones this database was migrated with. Saying so is the difference
+  # between "fix these rows" and "you are auditing the wrong branch".
+  case "$mr_out" in
+    *hecksum*)
+      fail "the copy's recorded migration checksums do not match the files in $MIGRATIONS — this is a branch or file mismatch, not a data finding" ;;
+  esac
+  echo "FOUND — 0008 REFUSES to apply. This is what the deploy would do, in the migration's own words:"
+  # sqlx appends "at line N" to the server's message, where N is an offset into what sqlx sent
+  # the server and not a line in the migration file — 0008 is 207 lines, and it once reported
+  # "at line 3939". The RAISE text names the asset, the date and both values, which is what
+  # an operator has to act on, so the misleading suffix is dropped rather than passed through.
+  printf '%s\n' "$mr_out" | sed -e 's/ at line [0-9][0-9]*$//' | sed 's/^/    /'
+  echo "    Fix the rows it names and run this again. 0008 stops at the first disagreement,"
+  echo "    so a second run may name another. Do not disable the check."
+else
+  echo "ok   0008 applied cleanly to a copy of this database — the deploy will not crashloop on it"
+
+  # --- 4. what the backfill actually produced ------------------------------------------
+  # Read off the copy after the insert, so these are results and not estimates: the old
+  # script predicted how many fx_rates rows the collapse would produce and had to explain
+  # why the prediction could be wrong. Nothing to explain now.
+  ap=$(tq "select count(*) from asset_prices")
+  fxr=$(tq "select count(*) from fx_rates")
+  fxp=$(tq "select count(distinct (currency_from, currency_to)) from fx_rates")
+  case "$ap$fxr$fxp" in ''|*[!0-9]*) fail "could not read the backfill's row counts from the copy" ;; esac
+  echo "ok   the backfill wrote $ap asset_prices row(s) and $fxr fx_rates row(s) over $fxp distinct pair(s)"
+
+  # --- 5. what the backfill did not carry, and what is near the FX shape ----------------
+  # Informational only. Both read `historical_prices`, which 0008 leaves alone and 0009
+  # removes, so this is the last moment either number is knowable: after the drop the orphan
+  # count is unrecoverable, and the migration cannot report it because sqlx swallows
+  # `RAISE NOTICE` (measured — see the split spec's §5).
+  orphans=$(tq "
+    select count(*)
+      from historical_prices hp
+     where not exists (
+             select 1
+               from assets a
+               left join asset_pricing_identity i on i.asset_id = a.id
+              where upper(hp.symbol) = upper(a.symbol)
+                 or upper(hp.symbol) = upper(i.provider_symbol))
+       and upper(hp.symbol) !~ '^[A-Z]{6}=X\$'")
+  case "$orphans" in ''|*[!0-9]*) fail "could not count orphans on the copy" ;; esac
+  if [ "$orphans" != "0" ]; then
+    echo "NOTE — $orphans price row(s) match no asset by either spelling. 0008 did not carry them"
+    echo "       and 0009 removes them with the rest of historical_prices. First 10:"
+    tq "select format('%s %s = %s', hp.symbol, hp.date, quote_literal(hp.close_price))
+          from historical_prices hp
+         where not exists (
+                 select 1
+                   from assets a
+                   left join asset_pricing_identity i on i.asset_id = a.id
+                  where upper(hp.symbol) = upper(a.symbol)
+                     or upper(hp.symbol) = upper(i.provider_symbol))
+           and upper(hp.symbol) !~ '^[A-Z]{6}=X\$'
+         order by hp.symbol, hp.date
+         limit 10" | sed 's/^/    /'
+    echo "    0008 does NOT raise on these: a deleted asset's history is legitimately orphaned."
+  else
+    echo "ok   every asset-shaped price row was carried into asset_prices"
   fi
-  echo "    0008 will refuse to apply. Decide which close is real per asset and date and"
-  echo "    delete the other row by hand, or make them agree. Two texts of one number are"
-  echo "    already agreement and are not listed here. Do not disable the check."
-else
-  echo "ok   every asset-date has a single close across its spellings"
-fi
 
-# --- 2. rows no asset claims ---------------------------------------------------------
-# "Claims" is both spellings, because those are the two the backfill accepts. A row that
-# matches neither is dropped by the backfill and disappears with the old table in 0009.
-# FX-shaped rows are reported separately rather than folded in: they are migrated, not
-# dropped, and counting them as orphans would overstate what is lost.
-orphans=$(count "orphaned price rows" "
-  select count(*)
-    from historical_prices hp
-   where not exists (
-           select 1
-             from assets a
-             left join asset_pricing_identity i on i.asset_id = a.id
-            where upper(hp.symbol) = upper(a.symbol)
-               or upper(hp.symbol) = upper(i.provider_symbol))
-     and upper(hp.symbol) !~ '^[A-Z]{6}=X\$'")
-if [ "$orphans" != "0" ]; then
-  echo "NOTE — $orphans price row(s) match no asset by either spelling. 0008 drops them;"
-  echo "       they are left in historical_prices, which 0009 removes. First 10:"
-  q "select format('%s %s = %s', hp.symbol, hp.date, quote_literal(hp.close_price))
-       from historical_prices hp
-      where not exists (
-              select 1
-                from assets a
-                left join asset_pricing_identity i on i.asset_id = a.id
-               where upper(hp.symbol) = upper(a.symbol)
-                  or upper(hp.symbol) = upper(i.provider_symbol))
-        and upper(hp.symbol) !~ '^[A-Z]{6}=X\$'
-      order by hp.symbol, hp.date
-      limit 10" | sed 's/^/    /'
-  echo "    0008 does NOT raise on these: a deleted asset's history is legitimately orphaned."
-else
-  echo "ok   every asset-shaped price row is claimed by an asset"
-fi
-
-# --- 3. currency pairs ---------------------------------------------------------------
-# The shape check IS the parse: `^[A-Z]{6}=X$` gives exactly two three-letter codes and
-# `substr` reads them, so every FX-shaped row parses. How many `fx_rates` rows those become
-# is a different question, and it is not the row count: `EURUSD=X` and `eurusd=x` on one
-# date are one key, so two rows become one. That is why the number below is a group count
-# rather than a claim about every row — and why it is only printed when the pair-dates agree:
-# on a database 0008 refuses, none of those rows is written at all.
-fx=$(count "FX-shaped price rows" "
-  select count(*) from historical_prices where upper(symbol) ~ '^[A-Z]{6}=X\$'")
-fx_pairs=$(count "distinct currency pairs" "
-  select count(distinct (upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3))))
-    from historical_prices
-   where upper(symbol) ~ '^[A-Z]{6}=X\$'")
-fx_rows=$(count "fx_rates rows expected" "
-  select count(*) from (
-      select 1
-        from historical_prices
-       where upper(symbol) ~ '^[A-Z]{6}=X\$'
-       group by upper(substr(symbol, 1, 3)), upper(substr(symbol, 4, 3)), date) g")
-# Counted here rather than in the section below, because what this section says depends on
-# it: on a database with a pair-date conflict the migration refuses before writing anything,
-# so a row count and an `ok` would both be false. The detail of which pair-dates disagree is
-# the next section's job.
-#
-# The rule is the migration's, copied: compare as numbers, fall back to text only when a
-# close will not parse. `count(distinct close_price)` alone is textual and prints `100`
-# beside `100.0` as a conflict 0008 will not raise, and a false alarm here costs the same
-# deploy stop as a real one. Same shape as section 1 above, and for the same reason.
-fx_conflicts=$(count "conflicted pair-date groups" "
-  with pairs as (
-      select upper(substr(symbol, 1, 3)) as cur_from,
-             upper(substr(symbol, 4, 3)) as cur_to,
-             date, close_price,
-             case when pg_input_is_valid(close_price, 'numeric')
-                  then close_price::numeric end as close_numeric
-        from historical_prices
-       where upper(symbol) ~ '^[A-Z]{6}=X\$'
-  )
-  select count(*) from (
-      select cur_from, cur_to, date
-        from pairs
-       group by cur_from, cur_to, date
-      having (count(*) filter (where close_numeric is null) > 0
-                  and count(distinct close_price) > 1)
-              or (count(*) filter (where close_numeric is null) = 0
-                      and count(distinct close_numeric) > 1)) g")
-if [ "$fx_conflicts" = "0" ]; then
-  echo "ok   $fx FX-shaped row(s) over $fx_pairs distinct pair(s) become $fx_rows fx_rates row(s)"
-  echo "     with the pair spelled in currency codes"
-else
-  echo "NOTE — $fx FX-shaped row(s) over $fx_pairs distinct pair(s), and no fx_rates row will be"
-  echo "       written: the pair-date conflicts below make 0008 refuse."
-fi
-
-near_misses=$(count "FX-like rows that do not parse" "
-  select count(*)
-    from historical_prices
-   where upper(symbol) like '%=X'
-     and upper(symbol) !~ '^[A-Z]{6}=X\$'")
-if [ "$near_misses" != "0" ]; then
-  echo "NOTE — $near_misses row(s) end in '=X' but do not parse as a currency pair, so nothing"
-  echo "       migrates them to fx_rates. If one is an asset's own symbol the asset half still"
-  echo "       claims it into asset_prices; otherwise 0009 drops it. First 10:"
-  q "select format('%s %s = %s', symbol, date, quote_literal(close_price))
-       from historical_prices
-      where upper(symbol) like '%=X'
-        and upper(symbol) !~ '^[A-Z]{6}=X\$'
-      order by symbol, date
-      limit 10" | sed 's/^/    /'
-else
-  echo "ok   no row ends in '=X' without parsing as a pair"
-fi
-
-# --- 4. pair-dates priced more than one way ------------------------------------------
-# The check the pair half raises on before it inserts anything. Two spellings of one pair
-# that carry different closes reach one `fx_rates` key, so `INSERT ... ON CONFLICT DO
-# NOTHING` would keep whichever the scan reached first. The existence guard cannot see it —
-# a counterpart always exists, it is the other spelling's row — which is why the migration
-# compares values and why this is its own section rather than a note on the one above.
-if [ "$fx_conflicts" != "0" ]; then
-  echo "FOUND — $fx_conflicts pair-date(s) whose spellings do not agree on one number:"
-  q "with pairs as (
-         select upper(substr(symbol, 1, 3)) as cur_from,
-                upper(substr(symbol, 4, 3)) as cur_to,
-                date, close_price,
-                case when pg_input_is_valid(close_price, 'numeric')
-                     then close_price::numeric end as close_numeric
-           from historical_prices
-          where upper(symbol) ~ '^[A-Z]{6}=X\$'
-     )
-     select format('%s/%s %s: %s distinct closes: %s',
-                   cur_from, cur_to, date,
-                   count(distinct close_price),
-                   string_agg(distinct quote_literal(close_price), ', '
-                              order by quote_literal(close_price)))
-       from pairs
-      group by cur_from, cur_to, date
-     having (count(*) filter (where close_numeric is null) > 0
-                 and count(distinct close_price) > 1)
-             or (count(*) filter (where close_numeric is null) = 0
-                     and count(distinct close_numeric) > 1)
-      order by 1
-      limit 10" | sed 's/^/    /'
-  if [ "$fx_conflicts" -gt 10 ]; then
-    echo "    (first 10 of $fx_conflicts)"
+  near_misses=$(tq "
+    select count(*)
+      from historical_prices
+     where upper(symbol) like '%=X'
+       and upper(symbol) !~ '^[A-Z]{6}=X\$'")
+  case "$near_misses" in ''|*[!0-9]*) fail "could not count near-misses on the copy" ;; esac
+  if [ "$near_misses" != "0" ]; then
+    echo "NOTE — $near_misses row(s) end in '=X' but do not parse as a currency pair, so nothing"
+    echo "       migrated them to fx_rates. If one is an asset's own symbol the asset half still"
+    echo "       claims it into asset_prices; otherwise 0009 drops it. First 10:"
+    tq "select format('%s %s = %s', symbol, date, quote_literal(close_price))
+          from historical_prices
+         where upper(symbol) like '%=X'
+           and upper(symbol) !~ '^[A-Z]{6}=X\$'
+         order by symbol, date
+         limit 10" | sed 's/^/    /'
+  else
+    echo "ok   no row ends in '=X' without parsing as a pair"
   fi
-  echo "    0008 will refuse to apply. Decide which close is real per pair and date and"
-  echo "    delete the other row by hand, or make them agree. Two texts of one number are"
-  echo "    already agreement and are not listed here. Do not disable the check."
-else
-  echo "ok   every pair-date has a single close across its spellings"
 fi
 
-verdict="apply"
-[ "$conflicts" != "0" ] && verdict="REFUSE to apply"
-[ "$fx_conflicts" != "0" ] && verdict="REFUSE to apply"
-echo "AUDIT COMPLETE — 0008 will $verdict on $DATABASE_URL"
+verdict="APPLY"
+[ "$mr_rc" -ne 0 ] && verdict="REFUSE"
+echo "AUDIT COMPLETE — 0008 will $verdict on $(redact "$DATABASE_URL")"
 exit 0
