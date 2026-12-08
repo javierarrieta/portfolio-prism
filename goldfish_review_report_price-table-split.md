@@ -133,6 +133,14 @@ is how the halves drifted in the commit meant to align them. A parity test needs
 PATH, which `cargo test` does not currently require — so it either skips silently (weak) or
 hard-fails without `psql` (breaks local runs). A scope decision, not a mechanical one.
 
+> **Closed after the round, by deletion rather than by a test.** The operator's answer was that the
+> duplication itself was the problem. The audit now dumps the database, restores it into
+> `prism_audit_dryrun_<pid>`, and runs `sqlx migrate run --target-version 0008` on the copy, so the
+> verdict *is* the migration's exit status and its own `RAISE` text. One implementation of the
+> agreement rule is left — the one that runs on deploy day — and a parity test between two files has
+> nothing left to check. The cost this trades away (one conflict named per run, where the old audit
+> listed ten) is recorded in the spec's §10. See §5 of the spec.
+
 ## Category C — parkable
 
 - §10's duplication concession vs D4's wording (overlaps B4).
@@ -144,5 +152,11 @@ hard-fails without `psql` (breaks local runs). A scope decision, not a mechanica
 ## Decisions requested
 
 1. **B3** — single-tenant or multi-tenant? Gates how §1, D2, §9 and §10 must read.
-2. **B1** — extend the audit, or record the splice as a named risk? (The clean fix is a migration and is out of scope.)
-3. **B6** — add an audit parity test, accepting the `psql` dependency tradeoff?
+   **Answered:** one user today, shared portfolios is the goal. §1 now separates the security
+   posture from the operational one and gates the nuke-rollback on one owner, with the falsifier
+   written down; the sharing work is issue #103.
+2. **B1** — extend the audit, or record the splice as a named risk? (The clean fix is a migration
+   and is out of scope.) **Recorded as an accepted risk** in §10.
+3. **B6** — add an audit parity test, accepting the `psql` dependency tradeoff? **Closed by
+   deletion** — the audit runs the migration on a copy, so there is no second implementation left
+   to keep in step.

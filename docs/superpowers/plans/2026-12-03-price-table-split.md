@@ -17,6 +17,12 @@
 - **Task 6 Step 3** expects its grep to come back empty. It returns 35 hits and every one is legitimate: the surviving function is still called `get_historical_prices`, and the rest is prose about the table that was dropped. What the step means — no SQL names `historical_prices` outside `migrations/0008` and `0009` — holds. The literal command does not, so do not read its output as a failure.
 - **Task 7 Step 2** expects an empty diff for `docs/backup-schema/v2.json`, which can never be empty: the file is new on this branch (`570391b`), so the diff against `origin/main` is the whole file. The real check is that no field, type, `required` entry or `enum` moved after it was introduced, and that held — `b893671` changed two `description` strings, which `docs/backup-schema/README.md`'s policy says alter no validation outcome.
 
+**Task 6's audit script no longer matches this plan.** It is described above as reporting counts
+without changing anything. After review it was rewritten to apply `0008` to a throwaway copy of the
+database and report the migration's own verdict, because those counts were a second implementation
+of the migration's agreement rule and had already drifted from it — the audit stopped a deploy over
+`100` beside `100.0` while the migration did not. The spec's §5 describes what ships.
+
 ## Global Constraints
 
 - **The rollback is a nuke.** Drop the database, deploy, reimport the last bundle — **and that is an

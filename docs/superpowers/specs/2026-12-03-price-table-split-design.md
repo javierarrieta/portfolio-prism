@@ -15,8 +15,11 @@
   `goldfish_review_report_price-table-split.md`, the five-reviewer round the siblings went
   through, run against the amended text. Round 1 is not clean: it found a code defect in the
   reviewer's own earlier fix (the audit's pair half compared text where the migration compared
-  numbers; fixed in `1ce8276`), the deployment contradiction resolved in §1 below, and four
-  design gaps recorded as B1–B6 in that report.
+  numbers; fixed in `1ce8276`), the deployment contradiction resolved in §1 below, and the design
+  gaps recorded as B1–B6 in that report. **Round 1 is applied.** B2, B3, B4 and B5 are fixed in the
+  text below; B1 is recorded as an accepted risk in §10 because the clean fix is a migration this
+  slice forbids; and **B6 — nothing pinned the audit to the migration — is closed by deleting the
+  duplication rather than testing it** (§5).
 
 Claims marked *measured* were run against the code at `951a0c7` (the tip of the identity work).
 
@@ -273,13 +276,14 @@ more than one (D3). Per `(asset, date)`:
 
 Orphans are **not** an error. A deleted asset's prices are legitimately orphaned, and raising on
 them would block every database where anything was ever deleted. They are counted and printed —
-by `scripts/audit_price_keys.sh`, not by the migration. **That is a measured constraint, not a
-style choice:** a `RAISE NOTICE` in `0009` counts them correctly under `psql -f` and prints nothing
-under `sqlx migrate run` or the app's `sqlx::migrate!`, because sqlx swallows notices — so a notice
-in the migration would be a report that nobody on the deploy path can see, which is worse than no
-notice because it looks like a guard. The audit is the channel that prints, and it runs while the
-rows still exist: after `0009` the count is unknowable, and §10 carries that as a cost rather than
-pretending the migration reports it.
+by `scripts/audit_price_keys.sh`, not by the migration — and it reads them on the copy the audit
+makes of the pre-deploy database, so the number is available before anything is dropped. **That is a
+measured constraint, not a style choice:** a `RAISE NOTICE` in `0009` counts them correctly under
+`psql -f` and prints nothing under `sqlx migrate run` or the app's `sqlx::migrate!`, because sqlx
+swallows notices — so a notice in the migration would be a report that nobody on the deploy path can
+see, which is worse than no notice because it looks like a guard. The audit is the channel that
+prints, and it runs while the rows still exist: after `0009` the count is unknowable, and §10 carries
+that as a cost rather than pretending the migration reports it.
 
 **FX.** Rows whose symbol matches `^[A-Z]{6}=X$` become `(from, to, date, close)`. That predicate
 is the shape `currency_service::pair_from_symbol` parses, reimplemented in SQL — the migration
@@ -297,17 +301,39 @@ FX-shaped is copied into `asset_prices` by the asset half **and** into `fx_rates
 guard non-redundant with the FX half, and it is why the audit's near-miss note says "not migrated
 to `fx_rates`" rather than "not migrated".
 
-**One rule, seven SQL implementations, and a drift hazard named too late.** "Compare as a number;
-fall back to text when a close will not parse" now appears in **three queries in `0008`** (the
-asset conflict check, the FX conflict check, the FX stranded guard) and **four in
-`audit_price_keys.sh`** (each half's count and each half's detail). They must agree, and only a
-test would notice if they did not. This section already says as much about the pair regex and
-names the test that pins it; the numeric rule is longer, subtler, and decides whether a deploy
-crashloops, so it gets the same sentence. `price_backfill_test.rs` pins the migration's halves.
-The audit's halves were measured by hand against a scratch database — `100`/`100.0` agreement,
-`100`/`120` refusal, two identical unparseables agreement, unparseable-versus-number refusal — and
-**a parity test that runs the audit script is owed and not yet written** (B6 in the review report;
-the pair half had already drifted to text and was fixed in `1ce8276`).
+**One rule, and now one implementation of it.** "Compare as a number; fall back to text when a close
+will not parse" used to live in **seven statements across two files** — three in `0008` (the asset
+conflict check, the FX conflict check, the FX stranded guard) and four in `audit_price_keys.sh`
+(each half's count and each half's detail). They had to agree, and they did not stay agreed: the
+migration moved to numeric comparison and the audit's pair half stayed textual, so the audit raised
+a false deploy stop over `100` beside `100.0` — found by a reviewer reading both files, not by a
+test (`1ce8276`). That is the argument for deleting the duplication instead of policing it.
+
+**So the audit runs the migration instead of predicting it.** It dumps the database, restores it
+into a scratch database named `prism_audit_dryrun_<pid>`, and applies `0008` there with
+`sqlx migrate run --target-version 0008`. The verdict is that command's exit status; a refusal is
+printed in the migration's own `RAISE` words; the row counts are read off the copy *after* the
+backfill, so they are results and not the estimates the old script had to explain. The agreement
+rule now exists once, in the file that runs on deploy day, and a guard added to `0008` later is
+covered by the audit the moment it is written — a property no parity test between two files could
+have had. **B6 in the review report is closed by deletion, not by a test.**
+
+Two failure modes that running introduces, both closed in the script:
+
+- **The copy has to be the source.** A restore that silently loaded nothing would migrate an empty
+  database cleanly and print `APPLY` over a book about to crashloop. The copy's
+  `historical_prices` and `assets` counts are therefore compared against the source's before
+  anything is concluded, and a mismatch is `AUDIT FAILED` (exit 2) rather than a verdict. Proven by
+  mutation: emptying the copy after the restore makes the script refuse to report at all.
+- **sqlx's error suffix lies about location.** It appends `at line N`, where N is an offset into
+  what it sent the server — it reported `at line 3939` against a 207-line file — so the suffix is
+  stripped. The `RAISE` text names the asset, the date and both values, which is what an operator
+  acts on.
+
+What the dry run cannot do is list every conflict at once: `0008` raises inside a `FOR … LOOP` and
+aborts on the first, so an operator fixes one and re-runs. The old audit listed ten per half — and
+that listing *was* the duplicated code, so it went with it. §10 carries the cost rather than
+hiding it.
 
 **FX refuses too, on the same numeric rule.** Two spellings of one pair — `EURUSD=X` and
 `eurusd=x` fold to one key — carrying different numbers `RAISE`s, exactly as an asset's two
@@ -331,13 +357,20 @@ in the SQL, which `price_backfill_test.rs` already exercises; a guard whose enti
 history is staying dead is worth deleting rather than inheriting, and this one may be. The check
 that faces an unseen population is the audit below — not these.
 
-**Pre-deploy audit.** `scripts/audit_price_keys.sh`, following `scripts/audit_asset_symbols.sh`:
-report, without changing anything, the rows where the two spellings disagree on either half, the
-orphans, the FX-shaped count with any that fail to parse, and — not a price check — **how many users
+**Pre-deploy audit.** `scripts/audit_price_keys.sh`, following `scripts/audit_asset_symbols.sh`. It
+**runs `0008` against a throwaway copy of the database** and reports what happened: APPLY or REFUSE
+in the migration's own words, the row counts the backfill actually wrote, the orphans it did not
+carry, the FX-shaped rows with any that fail to parse, and — not a price check — **how many users
 own portfolios**, which is D2's rollback precondition and the one number in this report that changes
 what the deploy is allowed to do. A migration that raises is a crashloop with its reason in a
-container log; an audit is the same information as a table you can read first, and it is the only
-place the orphan count is ever visible.
+container log; the audit is the same event, one command earlier, with its reason on a terminal.
+
+It is heavier than a `SELECT` and says so: `pg_dump`, `pg_restore`, `psql` and `sqlx` on PATH, a
+client at least as new as the server (checked up front, because `pg_dump` refusing a newer server
+looks like a data problem otherwise), and a role that can `CREATE DATABASE` — on a CNPG cluster
+that is usually the admin role and not the app role, so this may need an admin URL. It creates one
+database, `prism_audit_dryrun_<pid>`, drops that name and no other, on every exit path including a
+kill, and took **1s against a 200,000-row price table**.
 
 ## 6. Read and write path
 
@@ -472,6 +505,16 @@ restore writes price history". Leaving the old comment would assert a hazard thi
   `REAL_RESIDUE` asserts the number the script prints, so a residue change is a red `cargo test`,
   not a silent print. Anyone converting a runtime query to a macro meets that constant in the same
   commit.
+- **`audit_price_keys.sh` is verified by what it now does, not by a parity test.** It applies `0008`
+  to a copy, so ten scenarios were run against scratch databases at `0007`: the four agreement cases
+  (`100`/`100.0` APPLY, `100`/`120` REFUSE, two identical unparseables APPLY, unparseable-versus-number
+  REFUSE), the same two on the FX half, an orphan-plus-near-miss book, a two-owner book, a database
+  that already has `0008`, and one already past `0009`. All ten returned the expected verdict and exit
+  code; the source was untouched and neither a scratch database nor a dump file survived, including
+  under `SIGTERM` mid-restore. **The copy-mismatch guard was proven by mutation** — emptying the copy
+  after the restore makes the script refuse to report at all — because a dry run that quietly reports
+  on an empty copy is the failure mode this design introduces, and a gate is only as good as the
+  mutation that proves it can fail.
 - `check_no_symbol_pricing.sh`: **unchanged, and worth re-verifying rather than assuming.** Its
   rule is about the argument at the call; the calls now pass `asset.id` *and* the resolved symbol,
   so the label still cannot appear — but the signatures move underneath it.
@@ -486,9 +529,11 @@ opt-in on the way out *and* opt-in on the way in, and a default restore refuses 
 priceless bundle restores cleanly and returns empty charts. After `0009` the bundle is the only
 copy of anything, which makes this the step rather than an advisory.
 
-**Then:** run `scripts/audit_price_keys.sh`, read every number it prints — including the owner
-count, which is not a price check — and deploy. Two migration files, one deploy. The app
-crashloops if a guard raises, with the reason in the log.
+**Then:** run `scripts/audit_price_keys.sh` — which applies `0008` to a copy of the database and
+tells you in the migration's own words whether the deploy will boot — read every number it prints,
+including the owner count, which is not a price check, and deploy. It needs a role that can
+`CREATE DATABASE` (§5), so on a CNPG cluster run it with the admin URL. Two migration files, one
+deploy. The app crashloops if a guard raises, with the reason in the log.
 
 **After:** confirm the audit's counts against the live row counts and confirm a chart has data. A
 deploy that migrates and boots has not proved the backfill landed.
@@ -500,13 +545,20 @@ release that makes it false; issue #103 carries the obligation.
 
 ## 10. Risks
 
-- **The drop is irreversible and everything above only makes it unsurprising.** The audit shows
-  what will happen, the guard refuses a bad backfill, and the bundle is the recovery — **a recovery
-  that exists only if the export carried prices and the restore is permitted to write them** (§9).
+- **The drop is irreversible and everything above only makes it unsurprising.** The audit runs
+  `0008` on a copy and shows what will happen, the guard refuses a bad backfill, and the bundle is
+  the recovery — **a recovery that exists only if the export carried prices and the restore is
+  permitted to write them** (§9).
   None of them is a rollback. The orphan count is visible only *before* the drop — after `0009`
   there is nothing left to count, and the migration cannot report it because sqlx swallows notices
   (§5) — so the one irreversible step in this change has a number that must be read once, in
   person, at the right moment.
+- **The audit names one conflict per run.** `0008` aborts on the first disagreement, so a book with
+  forty bad dates needs forty fix-and-rerun cycles. The old audit listed ten at a time — but the
+  only reason it could was that it re-implemented the migration's rule, and that duplication is what
+  drifted. The listing was bought back as a *possibility* rather than kept as a duplicate: `0008`
+  could aggregate up to N conflicts into one `RAISE`, which would improve the crashloop message
+  too. That is an edit to a migration file, so it is a decision and not a cleanup.
 - **The backfill trusts that two spellings name one instrument.** G2 asserts it; slice 1b's
   resolver is permitted to get it wrong. The numeric disagreement rule compares only dates where
   **both** spellings have a row, so a mis-resolution whose two spellings have **disjoint** date
