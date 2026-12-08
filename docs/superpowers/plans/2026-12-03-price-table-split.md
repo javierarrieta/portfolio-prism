@@ -10,14 +10,20 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-03-price-table-split-design.md`. Read §4 (schema), §5 (backfill and guard), §6 (read/write path), §7 (export/restore), §8 (verification) alongside this plan.
 
-**Status: executed 2026-12-05.** Tasks 1–6 landed on `docs/pricing-identity-spec` in `d8c254b..dc42efc`, one commit per task plus the fixes each one surfaced. Task 7 is a gate run and a hand-over, not a commit; its evidence is CI at the branch tip — `build-and-test` runs gates 1–11 in `AGENTS.md`'s order and `release-build` the twelfth — not a local run. Two steps did not land as written, and both are recorded rather than tidied away, because the next reader will run them:
+**Status: executed 2026-12-05.** Tasks 1–6 landed on `docs/pricing-identity-spec` in `d8c254b..dc42efc`, one commit per task plus the fixes each one surfaced. Task 7 is a gate run and a hand-over, not a commit; its evidence is CI at the branch tip — `build-and-test` runs gates 1–11 in `AGENTS.md`'s order and `release-build` the twelfth — not a local run. Three steps did not land as written, and all three are recorded rather than tidied away, because the next reader will run them:
+
+- **Task 1 Step 3** writes the new column pin as `want asset_prices asset_id int8`. That can never pass: `want` compares `information_schema.columns.data_type`, which reports `bigint`. The shipped `check_migrations.sh` says `want asset_prices asset_id bigint`; the snippet above is what was attempted.
 
 - **Task 6 Step 3** expects its grep to come back empty. It returns 35 hits and every one is legitimate: the surviving function is still called `get_historical_prices`, and the rest is prose about the table that was dropped. What the step means — no SQL names `historical_prices` outside `migrations/0008` and `0009` — holds. The literal command does not, so do not read its output as a failure.
 - **Task 7 Step 2** expects an empty diff for `docs/backup-schema/v2.json`, which can never be empty: the file is new on this branch (`570391b`), so the diff against `origin/main` is the whole file. The real check is that no field, type, `required` entry or `enum` moved after it was introduced, and that held — `b893671` changed two `description` strings, which `docs/backup-schema/README.md`'s policy says alter no validation outcome.
 
 ## Global Constraints
 
-- **The rollback is a nuke.** Drop the database, deploy, reimport the last bundle. Before deploying, export a bundle and verify it opens — that is the recovery path once `0009` runs.
+- **The rollback is a nuke.** Drop the database, deploy, reimport the last bundle — **and that is an
+  exit only while one user owns portfolios**, because a bundle is per-user (spec §1, §9). Before
+  deploying, export a bundle **with `?include_prices=1`** and verify it restores **with
+  `BACKUP_ALLOW_PRICE_RESTORE` on** and shows closes; the plain "verify it opens" passes on a bundle
+  that would recover nothing.
 - **`close_price` stays `TEXT`.** Changing it to `NUMERIC` would touch every reader and every assertion; it is not this change.
 - **`symbol` stays a parameter of the price functions** alongside `asset_id`: the cache writes by asset, the provider is asked by symbol (slice 1b's separation).
 - **The bundle format does not change.** `prices[]` stays label-keyed; `v2.json` does not move.
