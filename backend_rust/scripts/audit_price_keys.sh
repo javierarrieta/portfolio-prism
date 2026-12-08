@@ -92,6 +92,31 @@ count() { # label sql
   echo "$out"
 }
 
+# --- 0. who this database belongs to -------------------------------------------------
+# Not a price check. It is the precondition of the rollback this change ships with, and it is
+# here because this script is the one thing that runs before the deploy while the deploy is
+# still abortable. The rollback is "drop the database, deploy, reimport the last bundle", and
+# a bundle is per-user: restore is scoped by `owner_id` and by nothing else
+# (`src/backup/restore.rs`), and there is no global export. One owner is therefore not a
+# style preference — at two, the documented recovery destroys data it cannot put back. The
+# assumption is written as a falsifier in the split spec's §9; the work that would break it is
+# https://github.com/javierarrieta/portfolio-prism/issues/103.
+owners=$(count "users owning portfolios" "select count(distinct owner_id) from portfolios where owner_id is not null")
+unowned=$(count "portfolios with no owner" "select count(*) from portfolios where owner_id is null")
+if [ "$owners" -gt 1 ]; then
+  echo "NOTE — $owners distinct users own portfolios. The split's rollback (drop the database,"
+  echo "       reimport the last bundle) restores ONE user's book: a bundle is per-user and"
+  echo "       restore is scoped by owner_id, with no global export above it. At two owners"
+  echo "       that sequence is not a rollback — it is a deletion with a recovery for one."
+else
+  echo "ok   $owners owner(s) across all portfolios — the nuke rollback's one-owner precondition holds"
+fi
+if [ "$unowned" != "0" ]; then
+  echo "NOTE — $unowned portfolio(s) have no owner. An unowned portfolio is nobody's, is not"
+  echo "       exported by any user's bundle, and the nuke destroys it with nothing to restore"
+  echo "       it from. Repair or confirm the deletion before deploying."
+fi
+
 # --- 1. asset-date pairs priced more than one way ------------------------------------
 # The same rule the migration raises on, evaluated the same way: group the rows every claimed
 # spelling reaches by (asset, date) and compare their closes **as numbers**. A group printed
@@ -250,8 +275,9 @@ near_misses=$(count "FX-like rows that do not parse" "
    where upper(symbol) like '%=X'
      and upper(symbol) !~ '^[A-Z]{6}=X\$'")
 if [ "$near_misses" != "0" ]; then
-  echo "NOTE — $near_misses row(s) end in '=X' but do not parse as a currency pair. They are"
-  echo "       NOT migrated to fx_rates and 0009 drops them. First 10:"
+  echo "NOTE — $near_misses row(s) end in '=X' but do not parse as a currency pair, so nothing"
+  echo "       migrates them to fx_rates. If one is an asset's own symbol the asset half still"
+  echo "       claims it into asset_prices; otherwise 0009 drops it. First 10:"
   q "select format('%s %s = %s', symbol, date, quote_literal(close_price))
        from historical_prices
       where upper(symbol) like '%=X'
