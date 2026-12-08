@@ -1,7 +1,9 @@
 # An ISIN with several listings is answered with the listings
 
-> **Updated 2026-12-08:** the import preview's listing picker shipped in `v0.1.0-M8` and sends
-> the listing's MIC; the Add Asset form still has no picker. See
+> **Superseded 2026-12-08 (in part):** the import preview's listing picker shipped in
+> `v0.1.0-M8` and sends the listing's `mic`, which `candidates[]` now carries; the Add Asset
+> form still has no picker. The *picker is slice 2* paragraph below, and the sample body (which
+> has no `mic` and no `candidates`), are therefore out of date. See
 > `docs/release-notes/2026-12-08-price-table-split-and-identity.md`.
 
 Branch `docs/pricing-identity-spec`.
