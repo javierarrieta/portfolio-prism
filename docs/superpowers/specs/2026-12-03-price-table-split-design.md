@@ -529,6 +529,14 @@ opt-in on the way out *and* opt-in on the way in, and a default restore refuses 
 priceless bundle restores cleanly and returns empty charts. After `0009` the bundle is the only
 copy of anything, which makes this the step rather than an advisory.
 
+**Correction (2026-12-08).** The sentence above is imprecise about *which* default fails. A restore
+without `apply_prices` answers `200` and writes no closes; the `422` (`PricesDisabled`) fires only
+when `apply_prices` is requested **and** the server flag is off. "A default restore refuses" is
+therefore wrong in the quiet direction, and it is the quiet direction that loses the charts. The
+check is: restore a scratch copy with **both** `apply_prices=1` and
+`BACKUP_ALLOW_PRICE_RESTORE=1`, and require `prices_inserted` to be non-zero — a `200` alone
+proves nothing.
+
 **Then:** run `scripts/audit_price_keys.sh` — which applies `0008` to a copy of the database and
 tells you in the migration's own words whether the deploy will boot — read every number it prints,
 including the owner count, which is not a price check, and deploy. It needs a role that can
