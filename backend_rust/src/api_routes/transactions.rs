@@ -32,6 +32,7 @@ pub async fn create_asset(
     pool: &State<DbPool>,
     currency_service: &State<std::sync::Arc<CurrencyService>>,
     resolver: &State<std::sync::Arc<dyn IdentityResolver>>,
+    budget: &State<std::sync::Arc<crate::rate_limit::RequestBudget>>,
     asset: Json<AssetCreate>
 ) -> Result<Json<AssetOut>, Status> {
     // This also fixes a pre-existing hole: the insert used to accept any
@@ -44,7 +45,14 @@ pub async fn create_asset(
     // above runs first so a request that is going to be refused spends no resolution.
     // The `source` is decided by where the venue came from: a request that stated one is a
     // human's choice (D3), and it outranks any later automated resolve for the life of the row.
-    let identity = resolve_for_create(resolver, &asset).await;
+    let identity = resolve_for_create(
+        pool.inner(),
+        resolver.inner().as_ref(),
+        budget.inner(),
+        user.id,
+        &asset,
+    )
+    .await;
 
     // A transaction, where this used to be `pool.acquire()` and one statement. It buys one
     // thing: the identity row is written in it too, so an asset cannot land priced by its
@@ -74,6 +82,18 @@ pub async fn create_asset(
     // it needs is the one just written. A probe inside the transaction would hold a pool
     // connection across a network call, which is the rule this handler already states above.
     let mut warnings = Vec::new();
+    // An asset with an ISIN that could not be resolved is priced by its label. That is the
+    // designed degradation (§7), but it used to be silent: a 100-row import spends the
+    // anonymous window during its creates, and every 429 became an identity-less asset with
+    // no signal. The row's response now says so, and `--reresolve-identity` repairs it.
+    if identity.is_none()
+        && let Some(isin) = res.isin.as_deref().filter(|isin| !isin.is_empty())
+    {
+        warnings.push(format!(
+            "could not resolve {isin} to a provider symbol (the provider was not asked, or              did not answer): this asset is priced by its label {} until it is re-resolved",
+            res.symbol
+        ));
+    }
     let probe_symbol = identity
         .as_ref()
         .map(|i| i.provider_symbol.clone())
@@ -103,6 +123,7 @@ pub async fn create_asset(
         sector: res.sector,
         currency: res.currency,
         isin: res.isin,
+        exchange: res.exchange,
         transactions: vec![],
         warnings,
     }))
@@ -118,7 +139,10 @@ pub async fn create_asset(
 /// Called before the transaction opens, so the network call is never holding a pooled
 /// connection or a row lock.
 async fn resolve_for_create(
-    resolver: &std::sync::Arc<dyn IdentityResolver>,
+    pool: &DbPool,
+    resolver: &dyn IdentityResolver,
+    budget: &crate::rate_limit::RequestBudget,
+    user_id: i64,
     create: &AssetCreate,
 ) -> Option<crate::services::assets::Resolution> {
     use crate::services::identity::normalise_mic;
@@ -127,7 +151,7 @@ async fn resolve_for_create(
     // helper's: the venue is not resolvable here anyway, so `None` means "no venue stated"
     // and the query says `isin-unique` rather than claiming a venue was used.
     let mic = normalise_mic(&create.exchange).ok().flatten();
-    resolve_for_pair(resolver, &isin, mic).await
+    resolve_for_pair(pool, resolver, budget, user_id, &isin, mic).await
 }
 
 /// One resolution request for an already-normalised ISIN and MIC.
@@ -136,12 +160,40 @@ async fn resolve_for_create(
 /// the caller's field layout differs. Both paths resolve before a connection is taken, so the
 /// provider call never holds a pooled connection or a row lock.
 async fn resolve_for_pair(
-    resolver: &std::sync::Arc<dyn IdentityResolver>,
+    pool: &DbPool,
+    resolver: &dyn IdentityResolver,
+    budget: &crate::rate_limit::RequestBudget,
+    user_id: i64,
     isin: &str,
     mic: Option<String>,
 ) -> Option<crate::services::assets::Resolution> {
     use crate::services::identity::{ResolveOutcome, ResolveQuery};
     if isin.is_empty() {
+        return None;
+    }
+    // The table first: a write must not pay a provider for an answer the preview (or any
+    // tenant's earlier import) already stored. This is also what keeps a re-import of a
+    // known statement free of provider calls.
+    if let Some((provider_symbol, source)) =
+        crate::services::identity_preview::known_identity_for(
+            pool,
+            resolver.provider(),
+            isin,
+            mic.as_deref(),
+        )
+        .await
+    {
+        return Some(crate::services::assets::Resolution {
+            provider: resolver.provider().to_string(),
+            provider_symbol,
+            // A stored answer keeps the rule that produced it. A venue the caller stated
+            // now is still a human choice when the row has to be written.
+            source,
+        });
+    }
+    // One request, charged against the same budget the preview spends. A refusal degrades
+    // to "no resolution" — an asset must still be creatable — but the caller is told so.
+    if budget.try_spend(user_id, 1).is_err() {
         return None;
     }
     let outcome = resolver
@@ -179,6 +231,7 @@ pub async fn update_asset(
     asset_id: i64,
     pool: &State<DbPool>,
     resolver: &State<std::sync::Arc<dyn IdentityResolver>>,
+    budget: &State<std::sync::Arc<crate::rate_limit::RequestBudget>>,
     update: Json<AssetUpdate>
 ) -> Result<Json<AssetOut>, Status> {
     require_asset_in(pool.inner(), user.id, portfolio_id, asset_id, Access::Editor).await?;
@@ -215,6 +268,11 @@ pub async fn update_asset(
         .or(stored.isin.clone())
         .unwrap_or_default();
     let effective_exchange = body_exchange.clone().or(stored.exchange.clone());
+    // The pair the reads will key on changed — as opposed to a PATCH that re-states it, or
+    // one that mentions no identity field at all. Everything below that invalidates cached
+    // state is gated on this: a currency-only edit must not throw away a price history.
+    let pair_changed = effective_isin != stored.isin.clone().unwrap_or_default()
+        || effective_exchange != stored.exchange;
 
     // Create's two ISIN rules, restated for an edit so this route cannot store what a POST
     // would refuse: a bad check digit (400) and an ISIN a *different* asset in the same
@@ -260,7 +318,15 @@ pub async fn update_asset(
     let identity = if body_isin.is_none() && body_exchange.is_none() {
         None
     } else {
-        resolve_for_pair(resolver, &effective_isin, effective_exchange.clone()).await
+        resolve_for_pair(
+            pool.inner(),
+            resolver.inner().as_ref(),
+            budget.inner(),
+            user.id,
+            &effective_isin,
+            effective_exchange.clone(),
+        )
+        .await
     };
 
     // The `AND portfolio_id = ?` predicates below stay on purpose. The guard and the writes
@@ -292,13 +358,55 @@ pub async fn update_asset(
             .bind(isin).bind(asset_id).bind(portfolio_id).execute(&mut *tx).await
             .map_err(|_| Status::InternalServerError)?;
     }
+    // What the read path was using before this edit: the stored provider symbol, or the
+    // label when the asset had no resolution. Read inside the transaction so the comparison
+    // and the write below cannot straddle another writer.
+    let previous_symbol: Option<String> = sqlx::query_scalar(
+        "SELECT provider_symbol FROM asset_pricing_identity
+          WHERE asset_id = $1 AND provider = $2",
+    )
+    .bind(asset_id)
+    .bind(resolver.provider())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| Status::InternalServerError)?;
+
     if let Some(identity) = &identity {
         crate::services::assets::upsert_identity(&mut tx, asset_id, identity).await
+            .map_err(|_| Status::InternalServerError)?;
+        // A different provider symbol means the closes already stored belong to another
+        // spelling of the instrument (or another instrument). `asset_prices` is keyed by the
+        // asset, so they would otherwise be served as the new series — permanently, for a
+        // closed historical window. The next read refetches under the new symbol.
+        if previous_symbol.as_deref() != Some(identity.provider_symbol.as_str()) {
+            crate::services::assets::clear_prices(&mut tx, asset_id).await
+                .map_err(|_| Status::InternalServerError)?;
+        }
+    } else if pair_changed {
+        // The pair changed and nothing could resolve it. Keeping the old row would describe
+        // a different instrument — and `known_identities` reads it through the *new* pair,
+        // so it would be served to every tenant's preview as a resolution. Drop both: the
+        // asset falls back to its label, which is the honest state of an unresolved pair.
+        crate::services::assets::clear_identity(&mut tx, asset_id).await
+            .map_err(|_| Status::InternalServerError)?;
+        crate::services::assets::clear_prices(&mut tx, asset_id).await
             .map_err(|_| Status::InternalServerError)?;
     }
     tx.commit()
         .await
         .map_err(|_| Status::InternalServerError)?;
+
+    // The edit went through, but an identity change the provider could not resolve is a
+    // material fact about the asset that the caller cannot see in the row: it is priced by
+    // its label now. Say so, the way create does.
+    let mut warnings = Vec::new();
+    if pair_changed && identity.is_none() {
+        warnings.push(format!(
+            "the provider could not resolve {}: the previous resolution was cleared and this \
+             asset is priced by its label {} until it is re-resolved",
+            effective_isin, stored.symbol
+        ));
+    }
 
     let asset = sqlx::query_as!(
         Asset,
@@ -320,8 +428,9 @@ pub async fn update_asset(
             sector: a.sector,
             currency: a.currency,
             isin: a.isin,
+            exchange: a.exchange,
             transactions: vec![],
-            warnings: vec![],
+            warnings,
         })),
         None => Err(Status::NotFound),
     }

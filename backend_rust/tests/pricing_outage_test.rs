@@ -348,10 +348,12 @@ async fn a_created_asset_the_provider_does_not_know_warns_but_is_created() {
 }
 
 #[tokio::test]
-async fn a_created_asset_during_a_provider_outage_creates_without_a_warning() {
-    // The write-boundary probe's `ProviderDown` arm: the provider could not be asked (503),
-    // which is a fact about the provider, not the asset — so no warning is produced and the
-    // create is never refused.
+async fn a_created_asset_during_a_price_provider_outage_warns_only_about_identity() {
+    // The write-boundary probe's `ProviderDown` arm: the price provider could not be asked
+    // (503), which is a fact about the provider, not the asset — so no price warning is
+    // produced and the create is never refused. The identity resolver in this tree is the
+    // offline one (always `provider_down`), so the one warning present is the honest
+    // "this asset is priced by its label" note, not a claim about the symbol.
     let (pool, uid) = common::db_with_user("create_outage_no_warning").await;
     let pid = common::seed_portfolio(&pool, uid, "P", "EUR").await;
     let yahoo = MockYahoo::unavailable();
@@ -375,7 +377,17 @@ async fn a_created_asset_during_a_provider_outage_creates_without_a_warning() {
 
     assert_eq!(resp.status(), rocket::http::Status::Ok);
     let body: serde_json::Value = resp.into_json().await.unwrap();
-    assert_eq!(body["warnings"], serde_json::json!([]), "{body}");
+    let warnings = body["warnings"].as_array().expect("warnings is an array");
+    assert!(
+        !warnings.iter().any(|w| w.as_str().unwrap().contains("does not know")),
+        "a provider outage is not a verdict on the symbol, got {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("could not resolve")),
+        "the unresolved identity is the one fact worth saying here, got {warnings:?}"
+    );
     assert!(
         yahoo.paths().iter().any(|p| p.contains("/v8/finance/chart/VWCE")),
         "the probe must actually consult the provider, not short-circuit to no warning"

@@ -115,6 +115,16 @@ pub async fn plan_for(
              closes this bundle carries are written back"
                 .to_string(),
         );
+        // And the resolution cache: `asset_pricing_identity` cascades from `assets` too.
+        // Nothing in the bundle carries it, so every restored asset is priced by its label
+        // until `--reresolve-identity` runs — which for a foreign listing can mean a
+        // different instrument or no price at all. The plan is the only place a user can
+        // learn that before approving the restore.
+        warnings.push(
+            "replace also deletes the resolved provider symbol for each of your assets; \
+             restored assets are priced by their label until they are re-resolved"
+                .to_string(),
+        );
     }
     if !bundle.prices.is_empty() {
         // What `apply` does with the section, in the user's terms: a `prices[]` row names
@@ -126,6 +136,32 @@ pub async fn plan_for(
              asset holding its label"
                 .into(),
         );
+        // Two rows for one `(label, date)` with different closes: `apply` inserts the
+        // first and `ON CONFLICT DO NOTHING` silently drops the rest. That is the one case
+        // where a bundle can carry a close the restore does not write, and a hand-authored
+        // or hand-edited file is where it happens.
+        let mut seen: std::collections::HashMap<(String, String), &str> =
+            std::collections::HashMap::new();
+        let mut conflicting = 0usize;
+        for price in &bundle.prices {
+            let key = (price.symbol.to_uppercase(), price.date.clone());
+            match seen.entry(key) {
+                std::collections::hash_map::Entry::Occupied(existing) => {
+                    if *existing.get() != price.close_price.as_str() {
+                        conflicting += 1;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(price.close_price.as_str());
+                }
+            }
+        }
+        if conflicting > 0 {
+            warnings.push(format!(
+                "{conflicting} price row(s) repeat a label and date with a different close; \
+                 the restore writes the first and drops the rest"
+            ));
+        }
         // A close whose label no asset in the bundle holds is dropped rather than
         // written, and the plan's `prices` counts the file's rows, so without this the
         // number would promise rows the restore will not write.
@@ -283,23 +319,25 @@ pub async fn apply(
         // arrived with the schema rewrite and the ordering stayed necessary.)
         //
         // So this whole block is children before parents, and it has to be: the schema
-        // has four foreign keys — `portfolios.owner_id` to `users`,
+        // has eight foreign keys — `portfolios.owner_id` to `users`,
         // `assets.portfolio_id` to `portfolios`, `transactions.asset_id` to `assets`,
-        // and `split_sync.asset_id` to `assets` — and none of them declares
-        // `ON DELETE CASCADE`, so deleting a parent with children still attached is an
-        // error, not a cascade.
+        // `split_sync.asset_id` to `assets`, `asset_pricing_identity.asset_id` to
+        // `assets`, `asset_prices.asset_id` to `assets`, and the two that hang off
+        // `asset_pricing_identity`'s own key — and the two on `assets` declare
+        // `ON DELETE CASCADE`, so they are taken by the `DELETE FROM assets` below
+        // rather than deleted here.
         //
-        // `asset_prices` is the one child that is not listed, and it is not an
-        // oversight: `0008_price_tables.sql` declares
-        // `asset_id BIGINT REFERENCES assets(id) ON DELETE CASCADE`, so the
-        // `DELETE FROM assets` below takes the caller's closes with it. The price
-        // inserts run after it, which is why the restored assets get their own
-        // history and the old one is gone rather than merged.
+        // `asset_prices` and `asset_pricing_identity` are the two children that are not
+        // listed, and that is not an oversight: both declare
+        // `asset_id BIGINT REFERENCES assets(id) ON DELETE CASCADE` (`0007` and `0008`),
+        // so the `DELETE FROM assets` below takes the caller's closes and their resolution
+        // cache with it. The price inserts run after it, which is why the restored assets
+        // get their own history and the old one is gone rather than merged.
         //
         // Uncounted on purpose: `Counts` counts the three tables a bundle has rows in,
-        // and `split_sync` is throttle state no bundle describes, so there is no field
-        // for its number to go in. The plan already warns that it is cleared
-        // (`plan_for`), which is where the user learns about it.
+        // and `split_sync` and `asset_pricing_identity` are state no bundle describes, so
+        // there is no field for their numbers to go in. The plan already warns that both
+        // are cleared (`plan_for`), which is where the user learns about it.
         sqlx::query!(
             "DELETE FROM split_sync WHERE asset_id IN \
              (SELECT id FROM assets WHERE portfolio_id IN \

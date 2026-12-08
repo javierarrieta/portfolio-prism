@@ -194,6 +194,7 @@ async fn fetch_assets_for_portfolio(pool: &DbPool, portfolio_id: i64) -> Result<
         sector: a.sector,
         currency: a.currency,
         isin: a.isin,
+        exchange: a.exchange,
         transactions: txs_by_asset.remove(&a.id).unwrap_or_default(),
         warnings: vec![],
     }).collect();
@@ -246,6 +247,7 @@ pub async fn list_portfolios(
             sector: a.sector,
             currency: a.currency,
             isin: a.isin,
+            exchange: a.exchange,
             transactions: vec![],
             warnings: vec![],
         })

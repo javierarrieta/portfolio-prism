@@ -86,6 +86,25 @@ describe('validateCsvRow', () => {
     expect(result.fee).toBe('0');
   });
 
+  test('a venue column holding an exchange name is a row error, not a batch failure', () => {
+    // The `exchange` header is auto-detected now, and broker exports commonly fill it with a
+    // name or OpenFIGI's code. Only a MIC is accepted by the write path, so the shape check
+    // has to happen here — where a row can be fixed — rather than as a 400 for the whole file.
+    const mapping = detectColumns(['date', 'symbol', 'type', 'qty', 'price', 'isin', 'exchange']);
+    const row = (exchange: string) =>
+      validateCsvRow(
+        { date: '2024-01-15', symbol: 'VWCE', type: 'BUY', qty: '1', price: '100', isin: 'IE00BK5BQT80', exchange },
+        mapping,
+        1,
+      );
+    expect(row('XETR').errors).toHaveLength(0);
+    expect(row('xetr').errors).toHaveLength(0);
+    expect(row('').errors).toHaveLength(0);
+    for (const bad of ['Frankfurt', 'NASDAQ', 'GY', 'XETRA']) {
+      expect(row(bad).errors.some((e) => e.field === 'exchange')).toBe(true);
+    }
+  });
+
   test('case-insensitive type accepted', () => {
     const row = { date: '2024-01-15', symbol: 'AAPL', type: 'buy', qty: '100', price: '150.00' };
     const result = validateCsvRow(row, columnMapping, 1);

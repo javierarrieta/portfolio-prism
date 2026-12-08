@@ -28,8 +28,7 @@ use crate::rate_limit::RequestBudget;
 use crate::services::assets::Resolution;
 use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery};
 use crate::services::identity_preview::{
-    BatchError, BatchResult, ItemOutcome, ItemRequest, ProviderStatus, provider_requests,
-    resolve_batch,
+    BatchError, BatchResult, ItemOutcome, ItemRequest, ProviderStatus, resolve_batch_budgeted,
 };
 
 /// Rows per staged batch. A real batch is 20-40 rows; 500 is a full history for a large
@@ -839,20 +838,10 @@ pub async fn stage_resolution(
         })
         .collect();
 
-    // Guarantee 2, with the route's arithmetic: charge only for rows that can reach a
-    // provider, and treat `provider_requests` as the upper bound it is — the identity table
-    // may answer some of them first, and a row with no ISIN never asks.
-    let charge = provider_requests(
-        items
-            .iter()
-            .filter(|i| !i.isin.trim().is_empty())
-            .count(),
-    );
-    if charge > 0 && budget.try_spend(user_id, charge).is_err() {
-        return None;
-    }
-
-    match resolve_batch(pool, resolver, &items).await {
+    // Guarantee 2: the charge is taken inside the shared resolver, after validation and
+    // dedupe, so it names what the provider is actually asked for. One budget, one rule —
+    // the endpoint and this pre-pass cannot together exceed the provider's ceiling.
+    match resolve_batch_budgeted(pool, resolver, &items, Some((budget, user_id))).await {
         Ok(batch) => Some(batch),
         // A database read failure is not a reason to refuse the batch the database is
         // otherwise about to write: fall back to no resolution, exactly as a caller that
@@ -865,7 +854,8 @@ pub async fn stage_resolution(
         // be asked is not a batch that cannot be written.
         Err(BatchError::Database)
         | Err(BatchError::TooManyItems { .. })
-        | Err(BatchError::InvalidExchange { .. }) => None,
+        | Err(BatchError::InvalidExchange { .. })
+        | Err(BatchError::Budget { .. }) => None,
     }
 }
 
@@ -1305,7 +1295,7 @@ fn dup_key(date: &str, tx_type: TxType, quantity: &str, price: &str, fee: &str) 
 /// [`apply_with_resolver`], because the whole point of the seam is a resolver obtained
 /// *before* the transaction opens.
 pub async fn apply(pool: &PgPool, user_id: i64, handle: &str) -> Result<Applied, ApplyError> {
-    apply_with_resolver(pool, user_id, handle, &NoopResolver).await
+    apply_with_resolver(pool, user_id, handle, &NoopResolver, None).await
 }
 
 /// A resolver that knows nothing, for [`apply`]'s callers.
@@ -1372,6 +1362,7 @@ pub async fn apply_with_resolver(
     user_id: i64,
     handle: &str,
     resolver: &dyn IdentityResolver,
+    budget: Option<&crate::rate_limit::RequestBudget>,
 ) -> Result<Applied, ApplyError> {
     // The caller-supplied portfolio id goes through `access.rs` like every other id in
     // this application, before the transaction opens. It is checked a second time inside
@@ -1389,9 +1380,9 @@ pub async fn apply_with_resolver(
     // transaction, purely to resolve: the in-transaction read below stays the authority for
     // status and content, and this one only decides what to ask the provider. Placed after
     // the check above so that a caller who cannot write this portfolio — or whose handle is
-    // not theirs at all — costs no provider quota; the anonymous OpenFIGI limit is five
+    // not theirs at all — costs no provider quota; the anonymous OpenFIGI window is 25
     // requests a minute for the whole process.
-    let resolutions = pre_resolve(pool, user_id, handle, resolver).await;
+    let resolutions = pre_resolve(pool, user_id, handle, resolver, budget).await;
 
     let mut tx = pool.begin().await.map_err(|e| {
         eprintln!("ERROR: staged apply: could not open a transaction: {e}");
@@ -1594,6 +1585,7 @@ async fn pre_resolve(
     user_id: i64,
     handle: &str,
     resolver: &dyn IdentityResolver,
+    budget: Option<&crate::rate_limit::RequestBudget>,
 ) -> HashMap<(String, Option<String>), Resolution> {
     let row: Option<(Value, Value)> = match sqlx::query_as(
         "SELECT payload, preview FROM agent_staged_batch WHERE handle = $1 AND user_id = $2",
@@ -1666,33 +1658,52 @@ async fn pre_resolve(
         return resolutions;
     }
 
-    let queries: Vec<ResolveQuery<'_>> = ask
+    // The same resolver the preview uses, so a row apply re-asks cannot be answered by
+    // different rules than the row the human approved: the table is consulted first (a
+    // human's single-venue answer is reused even though a proposal states no venue), the
+    // charge is taken after dedupe, and a spent budget degrades to "no identity" instead of
+    // failing the apply.
+    let items: Vec<ItemRequest> = ask
         .iter()
-        .map(|(isin, mic)| ResolveQuery {
-            isin,
-            mic: mic.as_deref(),
+        .enumerate()
+        .map(|(i, (isin, mic))| ItemRequest {
+            client_ref: i.to_string(),
+            isin: isin.clone(),
+            exchange: mic.clone().unwrap_or_default(),
         })
         .collect();
-    let outcomes = resolver.resolve_many(&queries).await;
+    let batch = match resolve_batch_budgeted(
+        pool,
+        resolver,
+        &items,
+        budget.map(|budget| (budget, user_id)),
+    )
+    .await
+    {
+        Ok(batch) => batch,
+        // A read failure or a spent budget is not a reason to refuse the write: the rows
+        // land identity-less, which is §7's import column.
+        Err(_) => return resolutions,
+    };
 
-    for (key, outcome) in ask.into_iter().zip(outcomes) {
-        let ResolveOutcome::Resolved { provider_symbol, .. } = outcome else {
+    for (key, result) in ask.into_iter().zip(batch.items) {
+        let ItemOutcome::Resolved {
+            provider_symbol,
+            rule,
+            ..
+        } = result.outcome
+        else {
             // Every other row of §7's taxonomy means "no identity to store": ambiguous,
             // unknown, no universal id, provider down, rate-limited. None of them is a
             // reason to refuse the write.
             continue;
-        };
-        let source = if key.1.is_some() {
-            "isin+venue"
-        } else {
-            "isin-unique"
         };
         resolutions.insert(
             key,
             Resolution {
                 provider: resolver.provider().to_string(),
                 provider_symbol,
-                source,
+                source: rule,
             },
         );
     }

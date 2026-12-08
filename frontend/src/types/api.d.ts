@@ -216,6 +216,13 @@ export interface components {
     AssetOut: {
       asset_type: string;
       currency: string;
+      /**
+       * @description ISO 10383 MIC, uppercase. `None` when the statement did not say. Added with the
+       * venue edit: without it the value a user chose in the importer's picker is stored but
+       * can never be read back, and `AssetUpdate`'s "absent means unchanged" is unusable by
+       * a client that cannot see the current value.
+       */
+      exchange?: string | null;
       /** Format: int64 */
       id: number;
       isin?: string | null;
@@ -899,6 +906,10 @@ export interface operations {
       };
       /** @description The caller's preview budget is spent; `Retry-After` says for how long */
       429: {
+        content: never;
+      };
+      /** @description The identity table could not be read */
+      500: {
         content: never;
       };
     };

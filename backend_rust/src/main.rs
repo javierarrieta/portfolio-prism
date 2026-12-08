@@ -72,7 +72,12 @@ fn refuse(err: anyhow::Error) -> ! {
 /// not hold one yet; without it the resolver batches ten ISINs per request instead of a
 /// hundred (§5.3) — a slower repair, not a broken one.
 fn openfigi_resolver() -> OpenFigiResolver {
-    OpenFigiResolver::new(std::env::var("OPENFIGI_API_KEY").ok())
+    // An empty value is "not set". `var(...).ok()` alone keeps `Some("")`, which sends an
+    // empty `X-OPENFIGI-APIKEY`, earns a 4xx that classifies as `ProviderDown`, and turns
+    // every resolution into an outage without saying so.
+    OpenFigiResolver::new(
+        std::env::var("OPENFIGI_API_KEY").ok().filter(|key| !key.trim().is_empty()),
+    )
 }
 
 #[rocket::main]

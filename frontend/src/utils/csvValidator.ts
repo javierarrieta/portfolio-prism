@@ -365,6 +365,36 @@ function validateFee(
   return errors;
 }
 
+/**
+ * The venue cell, checked for the one thing this browser can know: ISO 10383 MICs are
+ * four alphanumerics. A missing venue is "the statement did not say", not an error.
+ *
+ * The server's table is the authority on which MICs it can resolve, so a well-formed code
+ * outside it is still refused there — but the shape check is what catches the common case
+ * this column actually holds in a broker export: an exchange *name* (`Frankfurt`,
+ * `NASDAQ`) or OpenFIGI's own code (`GY`). Sending one of those made the resolve preview
+ * answer `400` for the whole file, and every create answer `400` for its row, on a CSV that
+ * imported fine before the column was auto-detected.
+ */
+function validateExchange(
+  exchangeStr: string,
+  row: number
+): CsvValidationRow[] {
+  const errors: CsvValidationRow[] = [];
+  const trimmed = exchangeStr.trim();
+  if (!trimmed) {
+    return errors;
+  }
+  if (!/^[A-Za-z0-9]{4}$/.test(trimmed)) {
+    errors.push({
+      row,
+      field: 'exchange',
+      message: `Invalid exchange: "${trimmed}" is not an ISO 10383 MIC (four letters). Leave the Exchange column unmapped if the file does not carry one.`,
+    });
+  }
+  return errors;
+}
+
 function validateIsin(
   isinStr: string,
   row: number
@@ -452,6 +482,7 @@ export function validateCsvRow(
   allErrors.push(...validatePrice(priceRaw, rowNum));
   allErrors.push(...validateFee(feeRaw, rowNum));
   allErrors.push(...validateIsin(isinRaw, rowNum));
+  allErrors.push(...validateExchange(exchangeRaw, rowNum));
 
   const upperType = typeRaw.trim().toUpperCase();
   const normalizedType: 'BUY' | 'SELL' | 'SPLIT' = (upperType === 'SELL' ? 'SELL' : upperType === 'SPLIT' ? 'SPLIT' : 'BUY');

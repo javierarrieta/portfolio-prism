@@ -25,10 +25,11 @@
 # has written a test for yet. This reads the arguments where the choice is made.
 #
 # Known limits, stated rather than hidden:
-#   * The label reaches a call by two spellings, and both are matched: `asset.symbol` in the
-#     argument list, and a local whose right-hand side *is* the label — `let s = &asset.symbol;`,
-#     `let upper = asset.symbol.to_uppercase();` — with no `provider_symbols` in that right-hand
-#     side. The second rule exists because hoisting is the natural refactor and the correct code
+#   * The label reaches a call by three spellings, and all are matched: a `.symbol` field
+#     access on any receiver in the argument list (not just one spelled `asset`), a local
+#     whose right-hand side *is* such an access — `let s = &row.symbol;`,
+#     `let upper = holding.symbol.to_uppercase();` — with no `provider_symbols` in that
+#     right-hand side, and a destructured field — `let Asset { symbol, .. } = asset;`. The second rule exists because hoisting is the natural refactor and the correct code
 #     already has that shape (`stats_engine.rs`: `let fetch_as = provider_symbols.get(&asset.id)
 #     …unwrap_or(&asset.symbol)`), so the only textual difference between correct and broken is
 #     whether the resolver is on the right-hand side. A longer expression that merely mentions
@@ -69,8 +70,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 # The calls that fetch market data: the `CurrencyService` methods the price and split-sync
-# paths use, plus the local helper that buffers two of them for the dated report, so a label
-# wrapped inside that helper is caught at the helper's own call site.
+# paths use, the local helper that buffers two of them for the dated report, and
+# `identity::priceability` (the create-time probe, which buffers `get_price` the same way), so
+# a label wrapped inside either helper is caught at the helper's own call site.
 #
 # `get_price` and `get_historical_prices` take the **asset** first and a symbol second. The asset
 # is the cache key; the symbol is still what the provider is asked for, so it is still a symbol
@@ -87,7 +89,7 @@ cd "$(dirname "$0")/.." || exit 1
 #   * `prices_from_db` takes an `asset_id` and no symbol at all — that is the key change of the
 #     split, not an omission. A rule about a symbol argument cannot apply to a call that has
 #     none, and listing it would fail the per-name floor below for the wrong reason.
-CALLS='get_price|get_historical_prices|resolve_close|sync_splits_for_asset'
+CALLS='get_price|get_historical_prices|resolve_close|sync_splits_for_asset|priceability'
 
 # Where the resolver lives. Its own module defines it; the rule is about its consumers.
 RESOLVER_OWNER='src/services/identity.rs'
@@ -200,14 +202,44 @@ done < <(for f in "${FILES[@]}"; do
         # No `;` inside the window: the statement was not read, so no name is guessed at.
         if (!done) continue
         rhs = substr(rhs, 1, index(rhs, ";"))
-        # The local has to *be* the label — `let s = &asset.symbol;`, `let upper =
-        # asset.symbol.to_uppercase();`. A longer expression that merely mentions the label
+        # The local has to *be* the label — `let s = &row.symbol;`, `let upper =
+        # holding.symbol.to_uppercase();`. A longer expression that merely mentions the label
         # (`let summary = TaxLotEngine::calculate_lots(&asset.symbol, …)`) is a display or a
         # replay, not a symbol a price call could be handed by mistake, and collecting it
         # would flood the set with every statement that shows the label.
-        if (rhs ~ /^[ \t&*]*asset[.]symbol/ && rhs !~ /provider_symbols/) {
+        #
+        # The receiver is any identifier, not the literal `asset`: a fold that renames it
+        # (`for holding in assets`, `let a = asset`) or destructures it must not take the
+        # label out of the sight of the gate.
+        if (rhs ~ /^[ \t&*]*[A-Za-z_][A-Za-z0-9_]*[.]symbol/ && rhs !~ /provider_symbols/) {
           hoisted[id] = i
           printf "HOISTED\t%s:%d\t%s\n", FILENAME, i, id
+        }
+      }
+
+      # Pass 1b — a destructured field: `let Asset { symbol, .. } = asset;` binds the label
+      # to a bare name that no `.symbol` access would reveal. The `let` shape is a different
+      # match from Pass 1 (the pattern is before the `=`), so it is scanned separately
+      # rather than weakening the identifier rule in Pass 1.
+      for (i = 1; i <= NR; i++) {
+        if (L[i] ~ /^[ \t]*\/\//) continue
+        if (!match(L[i], /let[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*[{][^}]*[}]/)) continue
+        pattern = substr(L[i], RSTART, RLENGTH)
+        if (pattern !~ /(^|[{,])[ \t]*symbol[ \t]*(,|[}]|:)/) continue
+        eq = index(substr(L[i], RSTART), "=")
+        if (eq == 0) continue
+        rhs = substr(L[i], RSTART + eq)
+        k = i; done = (index(rhs, ";") > 0)
+        while (!done && k < NR && k < i + 40) {
+          k++; rhs = rhs " " L[k]; done = (index(rhs, ";") > 0)
+        }
+        if (!done) continue
+        rhs = substr(rhs, 1, index(rhs, ";"))
+        # Only a destructuring of the asset itself: `let Foo { symbol, .. } = other;` binds
+        # a field of another object, which this gate has no business reading as the label.
+        if (rhs ~ /(^|[^A-Za-z0-9_])asset([^A-Za-z0-9_]|$)/ && rhs !~ /provider_symbols/) {
+          hoisted["symbol"] = i
+          printf "HOISTED\t%s:%d\t%s\n", FILENAME, i, "symbol"
         }
       }
 
@@ -257,7 +289,8 @@ done < <(for f in "${FILES[@]}"; do
           continue
         }
         leak = ""
-        if (argtext ~ /asset[.]symbol/) {
+        # Any receiver, not just `asset`: `holding.symbol`, `a.symbol`, `row.symbol`.
+        if (argtext ~ /[A-Za-z_][A-Za-z0-9_]*[.]symbol/) {
           leak = "direct"
         } else {
           # A local declared before or on this line that holds the label and never touched the

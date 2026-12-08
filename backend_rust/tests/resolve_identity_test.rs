@@ -125,3 +125,56 @@ async fn a_database_failure_is_not_an_empty_table() {
         other => panic!("expected BatchError::Database, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_venue_less_row_reuses_a_single_venue_resolution() {
+    // The MCP staging path can never state a venue (`ProposalAsset` has no MIC), and a CSV
+    // row may leave the column empty. A human's answer for the one venue the table knows is
+    // the answer such a row wants: asking the provider again costs a request and returns
+    // `Ambiguous`, which writes the asset identity-less.
+    let (pool, uid) = db_with_user("resolve-venue-less").await;
+    let pid = common::seed_portfolio(&pool, uid, "P", "USD").await;
+    let aid = common::seed_asset_identity(
+        &pool, pid, "VWCE", "Vanguard", Some("IE00BK5BZW84"), Some("XETR"),
+    )
+    .await;
+    common::seed_identity(&pool, aid, "openfigi", "VWCE.DE", "human").await;
+
+    let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
+    let out = resolve_batch(&pool, &resolver, &[item("row-1", "IE00BK5BZW84", "")])
+        .await
+        .unwrap();
+    assert_eq!(resolver.calls(), 0, "the single known venue answered");
+    match &out.items[0].outcome {
+        ItemOutcome::Resolved { provider_symbol, rule, .. } => {
+            assert_eq!(provider_symbol, "VWCE.DE");
+            assert_eq!(*rule, "human");
+        }
+        other => panic!("expected the table's answer, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn two_venues_with_different_symbols_are_not_collapsed_without_a_venue() {
+    // One ISIN at two venues is two listings; with no venue stated, choosing either would
+    // be a guess. The provider is asked instead (and here it cannot answer).
+    let (pool, uid) = db_with_user("resolve-two-venues").await;
+    let pid = common::seed_portfolio(&pool, uid, "P", "USD").await;
+    let de = common::seed_asset_identity(
+        &pool, pid, "VWCE", "Vanguard DE", Some("IE00BK5BZW84"), Some("XETR"),
+    )
+    .await;
+    common::seed_identity(&pool, de, "openfigi", "VWCE.DE", "human").await;
+    let nl = common::seed_asset_identity(
+        &pool, pid, "VWCE2", "Vanguard NL", Some("IE00BK5BZW84"), Some("XAMS"),
+    )
+    .await;
+    common::seed_identity(&pool, nl, "openfigi", "VWCE.AS", "human").await;
+
+    let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
+    let out = resolve_batch(&pool, &resolver, &[item("row-1", "IE00BK5BZW84", "")])
+        .await
+        .unwrap();
+    assert_eq!(resolver.calls(), 1, "two listings is a provider question");
+    assert!(matches!(out.items[0].outcome, ItemOutcome::ProviderDown));
+}

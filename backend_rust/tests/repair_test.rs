@@ -511,3 +511,68 @@ async fn force_also_fills_a_missing_row() {
         "the asset that had no row got one, and the asset that had one was re-resolved"
     );
 }
+
+/// A re-resolution that changes the symbol invalidates the closes fetched under the old one.
+///
+/// `asset_prices` is keyed by `asset_id`, so the rows survive an identity edit; the price
+/// readers answer from that table before they ask the provider, so without this the forced
+/// run would leave the asset served as the old listing's series — permanently, for a closed
+/// historical window, because the freshness rule sees the old rows covering it.
+#[tokio::test]
+async fn force_clears_the_closes_fetched_under_the_old_symbol() {
+    let (pool, user) = db_with_user("repair_force_clears_prices").await;
+    let (_, asset) = seed_with_isin(&pool, user, "VWCE", "IE00BK5BQT80").await;
+    seed_identity(&pool, asset, "VWCE.AS", "isin+venue").await;
+    common::seed_price(&pool, asset, chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap(), "84.20").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: None,
+            security_type: None,
+        },
+    )]);
+
+    let report = reresolve_identity(&pool, &resolver, true, true)
+        .await
+        .expect("the forced apply writes");
+    assert_eq!(report.changed, 1);
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM asset_prices WHERE asset_id = $1")
+        .bind(asset)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "the new symbol must not inherit the old listing's closes");
+}
+
+/// The same run with the same symbol keeps the closes: there is nothing to invalidate.
+#[tokio::test]
+async fn a_forced_run_that_keeps_the_symbol_keeps_the_closes() {
+    let (pool, user) = db_with_user("repair_force_keeps_prices").await;
+    let (_, asset) = seed_with_isin(&pool, user, "VWCE", "IE00BK5BQT80").await;
+    seed_identity(&pool, asset, "VWCE.DE", "isin+venue").await;
+    common::seed_price(&pool, asset, chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap(), "84.20").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: None,
+            security_type: None,
+        },
+    )]);
+
+    let report = reresolve_identity(&pool, &resolver, true, true)
+        .await
+        .expect("the forced apply writes");
+    assert_eq!(report.changed, 0);
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM asset_prices WHERE asset_id = $1")
+        .bind(asset)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "an unchanged symbol is not a reason to throw the history away");
+}

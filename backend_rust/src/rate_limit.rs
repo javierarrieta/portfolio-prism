@@ -1,10 +1,16 @@
 //! The rate budget, as arithmetic rather than as middleware.
 //!
 //! Anonymous OpenFIGI is 25 requests/minute at 10 jobs, shared by every caller in this
-//! process: the resolve endpoint, staging's pre-pass, `GET /api/assets/lookup` and the
-//! repair command. Nothing in `src/` limited anything before this — the OIDC spec promised a
-//! per-user bucket on `lookup` and it was never built — so this is the first, and it is
-//! written as a seam rather than inline in a handler so the second caller can use it.
+//! process: the resolve endpoint, staging's pre-pass and `apply`'s re-ask, the create and
+//! venue-edit resolves, and `GET /api/assets/lookup`. Nothing in `src/` limited anything
+//! before this — the OIDC spec promised a per-user bucket on `lookup` and it was never
+//! built — so this is the first, and it is written as a seam rather than inline in a handler
+//! so every caller can use it.
+//!
+//! Two callers are deliberately outside it. `--reresolve-identity` is a separate process, so
+//! an in-process bucket could not bind it; it runs one request at a time and stops at the
+//! first provider 429 (the resolver does not keep asking a throttle). A deployment with more
+//! than one replica multiplies the process bucket by the replica count.
 //!
 //! In-process and per-replica. One replica makes the numbers true; two double them. That is
 //! recorded in the spec's §10, not hidden here.

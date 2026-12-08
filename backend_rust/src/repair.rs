@@ -11,7 +11,7 @@
 //! exits before Rocket's configuration is read, exactly as `--print-openapi` does.
 
 use crate::db::DbPool;
-use crate::services::assets::{Resolution, upsert_identity};
+use crate::services::assets::{Resolution, clear_prices, upsert_derived_identity};
 use crate::services::identity::{IdentityResolver, ResolveOutcome, ResolveQuery, normalise_mic};
 
 /// What one run found, per row of §7's taxonomy, plus the population this command cannot
@@ -199,8 +199,17 @@ pub async fn reresolve_identity(
                     {
                         report.changed += 1;
                     }
+                    // What the read path was using before this run: the stored symbol, or
+                    // the label when the asset had none. The identity is the key the price
+                    // readers use, so a different value means the closes in `asset_prices`
+                    // belong to the old spelling and must not be served as the new one.
+                    let was = asset
+                        .previous_symbol
+                        .clone()
+                        .unwrap_or_else(|| asset.symbol.clone());
                     resolved.push((
                         asset.id,
+                        was != provider_symbol,
                         Resolution {
                             provider: resolver.provider().to_string(),
                             provider_symbol,
@@ -228,8 +237,16 @@ pub async fn reresolve_identity(
         if apply && !resolved.is_empty() {
             // One transaction per chunk, so a failure mid-run keeps the chunks before it.
             let mut tx = pool.begin().await?;
-            for (asset_id, identity) in &resolved {
-                upsert_identity(&mut tx, *asset_id, identity).await.map_err(|e| {
+            for (asset_id, symbol_changed, identity) in &resolved {
+                if *symbol_changed {
+                    clear_prices(&mut tx, *asset_id).await.map_err(|e| {
+                        anyhow::anyhow!("cached closes refused for asset {asset_id}: {e:?}")
+                    })?;
+                }
+                // The guarded write, not the write paths': this command read its candidates
+                // before it started asking the provider, and holds no lock in between. A
+                // human's venue chosen during the run must not be overwritten.
+                upsert_derived_identity(&mut tx, *asset_id, identity).await.map_err(|e| {
                     anyhow::anyhow!("identity row refused for asset {asset_id}: {e:?}")
                 })?;
             }
@@ -337,7 +354,7 @@ mod tests {
     use super::*;
     use crate::test_db;
 
-    /// The `ON CONFLICT … DO UPDATE` arm of [`upsert_identity`], which the write paths cannot
+    /// The `ON CONFLICT … DO UPDATE` arm of the repair write, which the write paths cannot
     /// reach: they insert an identity for an asset they are creating in the same transaction,
     /// so a second write for the same asset and provider only happens to a caller that writes
     /// an identity twice. The repair command is that caller, so the arm is pinned here.
@@ -369,7 +386,7 @@ mod tests {
         .unwrap();
 
         let mut conn = pool.acquire().await.unwrap();
-        upsert_identity(
+        upsert_derived_identity(
             &mut conn,
             asset,
             &Resolution {
@@ -388,7 +405,7 @@ mod tests {
             .await
             .unwrap();
 
-        upsert_identity(
+        upsert_derived_identity(
             &mut conn,
             asset,
             &Resolution {
@@ -423,6 +440,79 @@ mod tests {
                 today,
             )],
             "one row, replaced, with a refreshed resolved_at"
+        );
+    }
+
+    /// The human veto is enforced by the write, not only by the candidate read.
+    ///
+    /// The command reads its candidates once, then spends provider requests per chunk before
+    /// writing. A user who chooses a venue inside that window is not in the read, and the
+    /// unconditional `DO UPDATE` used to replace their row anyway. `upsert_derived_identity`
+    /// refuses; the write paths (`upsert_identity`) still replace, because a PATCH that
+    /// re-states a pair is the human speaking again.
+    #[tokio::test]
+    async fn a_derived_write_never_replaces_a_human_row() {
+        use crate::services::assets::upsert_identity;
+
+        let pool = test_db::test_pool(&test_db::next_caller("repair_human_guard")).await;
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users (issuer, subj, created_at)
+             VALUES ('https://auth.test', 'repair-guard', now()) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let portfolio: i64 = sqlx::query_scalar(
+            "INSERT INTO portfolios (name, currency, base_currency, owner_id)
+             VALUES ('p', 'EUR', 'EUR', $1) RETURNING id",
+        )
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let asset: i64 = sqlx::query_scalar(
+            "INSERT INTO assets (portfolio_id, symbol, name, asset_type, currency, isin)
+             VALUES ($1, 'VWCE', 'Vanguard', 'ETF', 'EUR', 'IE00BK5BQT80') RETURNING id",
+        )
+        .bind(portfolio)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        upsert_identity(
+            &mut conn,
+            asset,
+            &Resolution {
+                provider: "openfigi".into(),
+                provider_symbol: "VWCE.AS".into(),
+                source: "human",
+            },
+        )
+        .await
+        .expect("the human's row lands");
+
+        upsert_derived_identity(
+            &mut conn,
+            asset,
+            &Resolution {
+                provider: "openfigi".into(),
+                provider_symbol: "VWCE.DE".into(),
+                source: "isin+venue",
+            },
+        )
+        .await
+        .expect("the guarded write is not an error");
+
+        let (symbol, source): (String, String) =
+            sqlx::query_as("SELECT provider_symbol, source FROM asset_pricing_identity")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(
+            (symbol.as_str(), source.as_str()),
+            ("VWCE.AS", "human"),
+            "a derived answer must never overwrite a human's choice"
         );
     }
 

@@ -75,6 +75,12 @@ pub struct AssetOut {
     pub sector: Option<String>,
     pub currency: String,
     pub isin: Option<String>,
+    /// ISO 10383 MIC, uppercase. `None` when the statement did not say. Added with the
+    /// venue edit: without it the value a user chose in the importer's picker is stored but
+    /// can never be read back, and `AssetUpdate`'s "absent means unchanged" is unusable by
+    /// a client that cannot see the current value.
+    #[serde(default)]
+    pub exchange: Option<String>,
     pub transactions: Vec<TransactionOut>,
     /// Advisory notes the write path collected (for example, "the provider does not
     /// know this symbol"). Never an error: an import proceeds when a third party is
@@ -851,6 +857,7 @@ mod tests {
             sector: Some("Technology".to_string()),
             currency: "USD".to_string(),
             isin: Some("US0378331005".to_string()),
+            exchange: Some("XNAS".to_string()),
             transactions: vec![],
             warnings: vec![],
         };

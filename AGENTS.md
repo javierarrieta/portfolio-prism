@@ -205,6 +205,19 @@ From root:
     raw violation mid-transaction. Consequence worth knowing: `backup/detail.rs`'s
     `duplicate_symbol` flag now has **one** producer, `detail_from_bundle`. The `owned_detail`
     half was deleted because `0006` makes it unreachable, not because it was in the way.
+- **An identity change invalidates the price cache; a pair that cannot be resolved clears
+  both.** `asset_prices` is keyed by `asset_id`, so closes fetched under the old
+  `provider_symbol` survive an ISIN/venue edit and are served as the new listing's history —
+  permanently for a closed historical window, because the freshness rule sees the old rows.
+  `update_asset` and `--reresolve-identity` delete the asset's `asset_prices` in the same
+  transaction when the symbol changes; a changed pair that resolves to nothing also deletes
+  `asset_pricing_identity` (otherwise `known_identities` would hand the stale symbol to every
+  tenant for the new pair). Do not add an identity write without the matching invalidation.
+  Two readers exist for the same reason: `get_historical_prices` answers a **single-date**
+  reader (a fresh tail is enough) while `get_historical_prices_covering` requires the window's
+  head too; `stats_engine` is the only covering caller, because a one-row cache (the
+  create-time `priceability` probe writes exactly that) must not be reported as a year of
+  zeros.
 - **Postgres cutover, the deferred half**: the application side is merged (engine, tests,
   gates, runbook). The cluster side is
   `docs/superpowers/specs/2026-11-14-postgres-gitops-followup.md` — a CNPG `Database`,

@@ -97,6 +97,38 @@ pub(crate) fn stored_window_is_fresh(newest: Option<NaiveDate>, end_date: NaiveD
     matches!(newest, Some(d) if (end_date - d).num_days() <= PRICE_WINDOW_FRESH_DAYS)
 }
 
+/// Does a stored window answer the **whole** range a range reader was asked for?
+///
+/// Both ends, not just the newest one. `stored_window_is_fresh` decides whether the tail
+/// is current; on its own it also accepts a window that starts after `start_date`, which
+/// is not a shorter answer but a different one — the dates before its first row would be
+/// read as "no close" and priced at zero. Two writers produce exactly that state:
+/// `cache_price` stores a single row for today (the create-time `priceability` probe does
+/// this for every new asset), and the dated report's `resolve_close` asks for 31 days.
+///
+/// A stale window is still only about the tail; callers that answer one dated point
+/// (`get_rate`, `rate_from_db`) keep using [`stored_window_is_fresh`], because one close
+/// inside the lookback is the whole answer they need.
+///
+/// The head gets the same tolerance the tail does. A provider answers with trading days, so
+/// a window that starts on a Saturday has its first row on the Monday — that is a covered
+/// window, not a short one. Without the tolerance every FX prefetch (whose start is
+/// `earliest_tx - 30 days`, a date nobody chose for being a trading day) would refetch on
+/// every report.
+///
+/// Consequence worth stating: an instrument that listed after `start_date` never has a
+/// row within the tolerance, so its window is fetched on every read. That is the honest
+/// direction — the alternative is reporting the pre-listing days as zeros.
+pub(crate) fn stored_window_covers(
+    first: Option<NaiveDate>,
+    newest: Option<NaiveDate>,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> bool {
+    let head = start_date + chrono::Duration::days(PRICE_WINDOW_FRESH_DAYS);
+    stored_window_is_fresh(newest, end_date) && matches!(first, Some(d) if d <= head)
+}
+
 /// Combine what the provider returned for the tail of a window with the rows
 /// already stored for its head. Provider rows win on a shared date; the result is
 /// ascending by date.
@@ -877,6 +909,14 @@ impl CurrencyService {
     /// here.
     ///
     /// Either way the returned series is in ascending date order.
+    ///
+    /// **A single-date reader gets whatever the store holds.** `resolve_close` asks for the
+    /// last close on or before `to`, and a store with one row at `to` is a complete answer to
+    /// that question — so this reader keeps the tail-only freshness rule and does not require
+    /// the window's head. A caller that needs the whole span (a chart, a TWR series) calls
+    /// [`get_historical_prices_covering`](Self::get_historical_prices_covering), which is the
+    /// bug this distinction exists for: the create-time probe stores one row for today, and
+    /// the series reader used to take that row as a year of history.
     pub async fn get_historical_prices(
         &self,
         asset_id: i64,
@@ -885,14 +925,53 @@ impl CurrencyService {
         end_date: NaiveDate,
         pool: &DbPool,
     ) -> Result<Vec<(NaiveDate, Decimal)>, PricingError> {
+        self.historical_prices(asset_id, symbol, start_date, end_date, pool, false)
+            .await
+    }
+
+    /// Daily closes for one asset, and only when the store **covers** `[start_date, end_date]`.
+    ///
+    /// The reader a series must use. A store whose newest row is fresh but whose first row is
+    /// after the window answers only the days it holds; the caller fills the rest with
+    /// `unwrap_or(ZERO)`, which is how a one-row cache became a year of zeros. `stats_engine`
+    /// is the one caller, and the tolerance for a non-trading head is in
+    /// [`stored_window_covers`].
+    pub async fn get_historical_prices_covering(
+        &self,
+        asset_id: i64,
+        symbol: &str,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        pool: &DbPool,
+    ) -> Result<Vec<(NaiveDate, Decimal)>, PricingError> {
+        self.historical_prices(asset_id, symbol, start_date, end_date, pool, true)
+            .await
+    }
+
+    async fn historical_prices(
+        &self,
+        asset_id: i64,
+        symbol: &str,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        pool: &DbPool,
+        require_coverage: bool,
+    ) -> Result<Vec<(NaiveDate, Decimal)>, PricingError> {
         let mut db_prices = prices_from_db(asset_id, start_date, end_date, pool)
             .await
             .map_err(|e| PricingError::ProviderUnavailable(e.to_string()))?;
 
-        // The freshness rule. It lives in `stored_window_is_fresh` so the predicate under
-        // test is the predicate that runs; no stored row at all falls through too.
+        // No stored row at all falls through in both modes. The coverage rule is only the
+        // series reader's: the predicate lives in `stored_window_covers` so the rule under
+        // test is the rule that runs.
         let newest = db_prices.iter().map(|(date, _)| *date).max();
-        if stored_window_is_fresh(newest, end_date) {
+        let first = db_prices.iter().map(|(date, _)| *date).min();
+        let answered = if require_coverage {
+            stored_window_covers(first, newest, start_date, end_date)
+        } else {
+            stored_window_is_fresh(newest, end_date)
+        };
+        if answered {
             db_prices.sort_by_key(|(date, _)| *date);
             return Ok(db_prices);
         }
@@ -1565,31 +1644,33 @@ mod tests {
 
         let start = day("2024-02-26");
         let end = day("2024-03-01");
-        svc.cache_price(asset_a, "AAA", day("2024-02-27"), dec("99"), &pool)
-            .await;
+        // Both assets have a row at each end of the window, so the store covers the request
+        // and `stored_window_covers` answers from the database — the provider, which the
+        // offline service can only fail, is never reached.
+        svc.cache_price(asset_a, "AAA", start, dec("99"), &pool).await;
         svc.cache_price(asset_a, "AAA", end, dec("100"), &pool).await;
+        svc.cache_price(asset_b, "AAA", start, dec("199"), &pool).await;
         svc.cache_price(asset_b, "AAA", end, dec("200"), &pool).await;
 
-        // The newest row sits on the window's end date, so `stored_window_is_fresh` answers
-        // from the database. Ascending, both of A's closes, none of B's.
+        // Ascending, both of A's closes and none of B's: the window is the asset's.
         assert_eq!(
             svc.get_historical_prices(asset_a, "AAA", start, end, &pool)
                 .await
                 .unwrap(),
-            vec![(day("2024-02-27"), dec("99")), (end, dec("100"))]
+            vec![(start, dec("99")), (end, dec("100"))]
         );
         assert_eq!(
             svc.get_historical_prices(asset_b, "AAA", start, end, &pool)
                 .await
                 .unwrap(),
-            vec![(end, dec("200"))],
+            vec![(start, dec("199")), (end, dec("200"))],
             "the window is the asset's, not the label's"
         );
 
         // The raw reader agrees, and it is the one the dated report will call directly.
         assert_eq!(
             prices_from_db(asset_b, start, end, &pool).await.unwrap(),
-            vec![(end, dec("200"))]
+            vec![(start, dec("199")), (end, dec("200"))]
         );
     }
 
@@ -1606,13 +1687,18 @@ mod tests {
         seed_rate(&pool, "EUR", "USD", day("2024-03-01"), dec("1.08")).await;
         let svc = crate::offline_pricing_service();
 
-        // A seeded window that reaches its end date answers without asking the provider, so
-        // this is hermetic.
+        // A seeded window that spans the request answers without asking the provider, so
+        // this is hermetic. Both ends are seeded: the coverage rule requires the head as
+        // well as the tail, or the days before the first row would be priced at zero.
+        seed_rate(&pool, "EUR", "USD", day("2024-02-20"), dec("1.07")).await;
         let series = svc
             .get_historical_rates("EUR", "USD", day("2024-02-20"), day("2024-03-01"), &pool)
             .await
             .unwrap();
-        assert_eq!(series, vec![(day("2024-03-01"), dec("1.08"))]);
+        assert_eq!(
+            series,
+            vec![(day("2024-02-20"), dec("1.07")), (day("2024-03-01"), dec("1.08"))]
+        );
 
         // The provider's spelling becomes a pair here and nowhere else: it is what the URL is
         // built from, never what the table is keyed by.
@@ -1626,10 +1712,9 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(
-            spellings,
-            vec!["EURUSD".to_string()],
-            "the pair, not the provider's ticker"
+        assert!(
+            !spellings.is_empty() && spellings.iter().all(|pair| pair == "EURUSD"),
+            "the key is the pair, not the provider's ticker: {spellings:?}"
         );
     }
 
@@ -1662,13 +1747,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fresh_stored_window_answers_without_the_provider() {
+    async fn a_single_date_reader_accepts_a_fresh_short_store() {
+        // `resolve_close` asks for the last close on or before `to`; one stored row at the
+        // window's end is a complete answer to that question. Requiring coverage of the whole
+        // 30-day range here made a dated report fetch for a close it already held, and fail
+        // when the provider was down.
+        let pool = priced_pool().await;
+        let asset = seed_asset(&pool, "short reader portfolio", "SHORTREAD").await;
+        let end = date_of("2024-06-14");
+        let window_start = end - chrono::Duration::days(30);
+        let svc = crate::offline_pricing_service();
+
+        svc.cache_price(asset, "SHORTREAD", end, dec("1.0500"), &pool)
+            .await;
+        assert_eq!(
+            svc.get_historical_prices(asset, "SHORTREAD", window_start, end, &pool)
+                .await
+                .unwrap(),
+            vec![(end, dec("1.0500"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_window_that_spans_the_request_answers_without_the_provider() {
         // The hermetic half of the read order, at the level it is decided. The symbol
         // cannot resolve, so the provider could not have produced this answer: the
-        // newest row sits exactly on the freshness bound, which means the database
-        // returned and no outbound call was made. The stale side of the rule is a
-        // pure predicate now (`stored_window_is_fresh_up_to_the_bound_and_stale_past_it`)
-        // rather than a test that has to reach the network to fail.
+        // window starts on its first row and ends on a row exactly on the freshness
+        // bound, which means the database returned and no outbound call was made.
         let pool = priced_pool().await;
         let asset = seed_asset(&pool, "fresh window portfolio", "FRESHWINDOW").await;
         let end = date_of("2024-06-14");
@@ -1676,13 +1781,46 @@ mod tests {
         let svc = crate::offline_pricing_service();
 
         let fresh_newest = end - chrono::Duration::days(PRICE_WINDOW_FRESH_DAYS);
+        svc.cache_price(asset, "FRESHWINDOW", window_start, dec("0.9800"), &pool)
+            .await;
         svc.cache_price(asset, "FRESHWINDOW", fresh_newest, dec("1.0500"), &pool)
             .await;
         let fresh = svc
             .get_historical_prices(asset, "FRESHWINDOW", window_start, end, &pool)
             .await
-            .expect("a window whose newest row is PRICE_WINDOW_FRESH_DAYS old answers from the database");
-        assert_eq!(fresh, vec![(fresh_newest, dec("1.0500"))]);
+            .expect("a window that spans the request answers from the database");
+        assert_eq!(
+            fresh,
+            vec![(window_start, dec("0.9800")), (fresh_newest, dec("1.0500"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_but_short_window_is_not_an_answer() {
+        // The create-time `priceability` probe stores exactly one row, for today. A
+        // 365-day read used to take that row as a complete series (the freshness rule
+        // compares only the newest date), so every earlier day was priced at zero and
+        // `stats_engine` skipped the backfill because it saw a price. A window whose
+        // head is missing is a miss, and the provider is asked for the full range.
+        //
+        // `offline_pricing_service` answers 404 for every symbol, so the assertion is
+        // that the short store was not returned as the answer: the read fails rather
+        // than reporting ten months of zeros as a year of history.
+        let pool = priced_pool().await;
+        let asset = seed_asset(&pool, "short window portfolio", "SHORTWINDOW").await;
+        let end = date_of("2024-06-14");
+        let start = end - chrono::Duration::days(365);
+        let svc = crate::offline_pricing_service();
+
+        svc.cache_price(asset, "SHORTWINDOW", end, dec("1.0500"), &pool)
+            .await;
+        let result = svc
+            .get_historical_prices_covering(asset, "SHORTWINDOW", start, end, &pool)
+            .await;
+        assert!(
+            result.is_err(),
+            "a one-row store must not be returned as a year of history: {result:?}"
+        );
     }
 
     #[tokio::test]

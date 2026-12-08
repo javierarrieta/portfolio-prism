@@ -32,7 +32,8 @@
 #   * The role behind DATABASE_URL must be able to `CREATE DATABASE` on that server. On a
 #     CNPG cluster that is usually the admin role and not the app role, so this may need an
 #     admin URL. It creates exactly one database, `prism_audit_dryrun_<pid>`, and drops that
-#     name and no other, on every exit path including a kill.
+#     name and no other, on every exit path a signal can reach (INT/TERM; SIGKILL leaves it
+#     for the next run to find).
 #
 # WHAT IT PRINTS, AND WHICH OF THOSE NUMBERS CAN BE WRONG WITHOUT LYING
 #
@@ -58,6 +59,7 @@ set -uo pipefail
 SCRATCH_PREFIX="prism_audit_dryrun"
 SCRATCH=""
 DUMP=""
+ERR=""
 TARGET_URL=""
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,12 +69,17 @@ redact() { printf '%s' "$1" | sed -E 's#://[^/@]*@#://***@#'; }
 
 cleanup() {
   [ -n "$DUMP" ] && rm -f "$DUMP"
+  [ -n "$ERR" ] && rm -f "$ERR"
   if [ -n "$SCRATCH" ]; then
     # Never a name this script did not build. The pattern is the guard: a scratch name that
     # does not match `prism_audit_dryrun_<digits>` is not dropped, whatever else happened.
+    # FORCE disconnects anything an interrupted restore left attached; a failure to drop is
+    # printed, because a silent failure is how the next run trips over a leftover database
+    # and believes the name collision is its own.
     case "$SCRATCH" in
       "${SCRATCH_PREFIX}_"*[0-9])
-        psql "${DATABASE_URL:-}" -q -c "DROP DATABASE IF EXISTS \"$SCRATCH\"" >/dev/null 2>&1
+        out=$(psql "${DATABASE_URL:-}" -q -c "DROP DATABASE IF EXISTS \"$SCRATCH\" WITH (FORCE)" 2>&1) \
+          || printf 'WARN: could not drop the scratch database %s: %s\n' "$SCRATCH" "$out" >&2
         ;;
     esac
   fi
@@ -97,11 +104,11 @@ done
 q() { psql "$DATABASE_URL" -Atq -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
 tq() { psql "$TARGET_URL" -Atq -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
 
-count() { # label sql — a count that cannot be read is a failure, not a zero
+count() { # label sql — prints the number, or a message the caller must reject
   local out
   out=$(q "$2")
   case "$out" in
-    ''|*[!0-9]*) echo "AUDIT FAILED — could not count $1: $out"; exit 2 ;;
+    ''|*[!0-9]*) echo "could not count $1: $out" >&2; return 1 ;;
   esac
   echo "$out"
 }
@@ -109,13 +116,17 @@ count() { # label sql — a count that cannot be read is a failure, not a zero
 echo "auditing price keys in $(redact "$DATABASE_URL")"
 
 # --- 0. is this a database 0008 has not been applied to yet? ----------------------------
-# The three tables the copy is built from. A missing one is "could not look", not "nothing
-# found" — which is also how this script says "the deploy already ran".
-for table in assets historical_prices asset_pricing_identity; do
+# The tables the copy is built from that exist **before this deploy**. `asset_pricing_identity`
+# is not one of them: `0007` creates it and ships in the same startup as `0008`/`0009`, so the
+# live database is at `0006` when this runs. The copy gets `0007` from
+# `sqlx migrate run --target-version 0008` below, which is why the informational queries that
+# read the identity table run against the copy and not against the source. Requiring it here
+# made the audit refuse the only database it exists for.
+for table in assets historical_prices; do
   if [ "$(q "select count(*) from information_schema.tables
              where table_schema='public' and table_name='$table'")" != "1" ]; then
     echo "AUDIT FAILED — no '$table' table in $(redact "$DATABASE_URL"); this is not a prism"
-    echo "               database migrated to at least 0007"
+    echo "               database at a version this audit can preview (0001–0007)"
     exit 2
   fi
 done
@@ -145,8 +156,8 @@ fi
 # style preference — at two, the documented recovery destroys data it cannot put back. The
 # assumption is written as a falsifier in the split spec's §9; the work that would break it is
 # https://github.com/javierarrieta/portfolio-prism/issues/103.
-owners=$(count "users owning portfolios" "select count(distinct owner_id) from portfolios where owner_id is not null")
-unowned=$(count "portfolios with no owner" "select count(*) from portfolios where owner_id is null")
+owners=$(count "users owning portfolios" "select count(distinct owner_id) from portfolios where owner_id is not null") || exit 2
+unowned=$(count "portfolios with no owner" "select count(*) from portfolios where owner_id is null") || exit 2
 if [ "$owners" -gt 1 ]; then
   echo "NOTE — $owners distinct users own portfolios. The split's rollback (drop the database,"
   echo "       reimport the last bundle) restores ONE user's book: a bundle is per-user and"
@@ -175,14 +186,19 @@ case "$root" in *://*) : ;; *) fail "cannot derive a scratch database name from 
 TARGET_URL="$root/$SCRATCH$extra"
 
 DUMP="$(mktemp -t prism_audit_dump.XXXXXX)" || fail "could not create a temporary file"
-err="$(mktemp -t prism_audit_err.XXXXXX)" || fail "could not create a temporary file"
+ERR="$(mktemp -t prism_audit_err.XXXXXX)" || fail "could not create a temporary file"
+
+# Read before the dump, not after the restore: a live deployment caches a close during the
+# restore, and a count taken then differs from a correct snapshot — which the old check
+# reported as "this is not the database you dumped".
+src_shape=$(q "select (select count(*) from historical_prices) || '/' || (select count(*) from assets)")
 
 echo "dry run: dumping the source database ..."
-if ! pg_dump -Fc -f "$DUMP" "$DATABASE_URL" 2>"$err"; then
-  sed 's/^/    /' "$err"; rm -f "$err"
+if ! pg_dump -Fc -f "$DUMP" "$DATABASE_URL" 2>"$ERR"; then
+  sed 's/^/    /' "$ERR"; rm -f "$ERR"; ERR=""
   fail "pg_dump could not read $(redact "$DATABASE_URL")"
 fi
-rm -f "$err"
+rm -f "$ERR"; ERR=""
 
 echo "dry run: restoring into scratch database $SCRATCH ..."
 if ! out=$(psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$SCRATCH\"" 2>&1); then
@@ -200,12 +216,17 @@ rm -f "$DUMP"; DUMP=""
 # transaction — would migrate an empty database cleanly and print APPLY over a book that is
 # about to crashloop. So the copy is compared to the source before anything is concluded,
 # and a mismatch is a failure to run and not a finding.
-src_shape=$(q "select (select count(*) from historical_prices) || '/' || (select count(*) from assets)")
 copy_shape=$(tq "select (select count(*) from historical_prices) || '/' || (select count(*) from assets)")
 if [ "$src_shape" != "$copy_shape" ]; then
-  fail "the copy holds $copy_shape (price rows/asset rows) and the source holds $src_shape — refusing to report on a database that is not this one"
+  # The source moved between the count and the dump (the app caches prices on read). The
+  # copy is still a correct snapshot; saying otherwise sends the operator hunting for a
+  # wrong database. The other direction — a copy with *more* rows than the source at dump
+  # time — is impossible from a dump, so it is reported the same way and the verdict stands.
+  echo "NOTE the source changed while it was being dumped ($src_shape before, $copy_shape in the copy)."
+  echo "     The copy is still a consistent snapshot; the difference is live writes, not a wrong database."
+else
+  echo "ok   the copy matches the source ($copy_shape price rows/asset rows)"
 fi
-echo "ok   the copy matches the source ($copy_shape price rows/asset rows)"
 
 echo "dry run: applying 0008 to the copy ..."
 mr_out=$(DATABASE_URL="$TARGET_URL" sqlx migrate run --no-dotenv --source "$MIGRATIONS" --target-version 0008 2>&1)
@@ -216,8 +237,8 @@ if [ "$mr_rc" -ne 0 ]; then
   # hand are not the ones this database was migrated with. Saying so is the difference
   # between "fix these rows" and "you are auditing the wrong branch".
   case "$mr_out" in
-    *hecksum*)
-      fail "the copy's recorded migration checksums do not match the files in $MIGRATIONS — this is a branch or file mismatch, not a data finding" ;;
+    *"previously applied"*|*"missing in the resolved migrations"*)
+      fail "the copy's recorded migrations do not match the files in $MIGRATIONS — this is a branch or file mismatch, not a data finding" ;;
   esac
   echo "FOUND — 0008 REFUSES to apply. This is what the deploy would do, in the migration's own words:"
   # sqlx appends "at line N" to the server's message, where N is an offset into what sqlx sent

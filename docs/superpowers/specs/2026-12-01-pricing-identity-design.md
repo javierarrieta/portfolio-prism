@@ -478,9 +478,18 @@ its signature to `symbol: &str`; callers are `analytics.rs:270`, `currency_servi
 **Export/restore, stated precisely.** `export.rs:199` builds the symbol set from `a.symbol`; if
 1b switches it to the provider symbol, the bundle's `prices[].symbol` becomes `SWDA.DE` while
 `assets[].symbol` stays `SWDA` — a change to the meaning of a bundle field. **1b keeps the
-bundle keyed by the label**: export resolves label→provider to read, then emits under the label,
-and restore re-resolves. Leaving the bundle's meaning alone is what keeps D10's `v2` a one-field
+bundle keyed by the label**: export resolves label→provider to read, then emits under the label.
+Leaving the bundle's meaning alone is what keeps D10's `v2` a one-field
 bump instead of a format rewrite.
+
+**Correction (2026-12-08).** The sentence above said "and restore re-resolves"; the shipped
+restore does not, and does not need to — `prices[]` is label-keyed and lands directly in
+`asset_prices`, whose key is the asset the restore has just created. What is true instead:
+the bundle carries `assets[].exchange` and `isin`, not `asset_pricing_identity`, so a
+restored asset has **no** resolution row and the price path falls back to its label until
+`--reresolve-identity` runs. That is D6's "derived and disposable" cache behaving as
+designed, but it is a step an operator has to know about; `docs/postgres-cutover.md` §6
+names it, and the `replace` plan warns that it deletes the cache.
 
 ## 6. Import path and the review UI (slice 2)
 

@@ -134,7 +134,7 @@ boot, discovered after the rollout. Three scripts exist to catch that before the
 | --- | --- | --- |
 | `backend_rust/scripts/audit_transaction_types.sh` | `0002`'s `CHECK` on `transactions.type` | `0` clean, `1` rows would be refused, `2` cannot tell |
 | `backend_rust/scripts/audit_asset_symbols.sh` | `0006`'s `uq_assets_portfolio_symbol` | `0` clean, `1` duplicates found, `2` cannot tell |
-| `backend_rust/scripts/audit_price_keys.sh` | `0008`'s price backfill, which raises when two spellings of one asset or pair disagree on a close. It ships in the same startup as `0009`, which drops `historical_prices` — so it must be run against a database that still has that table, i.e. before this deploy, and afterwards it exits `2` on purpose | `0` report complete (a disagreement is listed, not failed), `2` cannot tell |
+| `backend_rust/scripts/audit_price_keys.sh` | `0008`'s price backfill, which raises when two spellings of one asset or pair disagree on a close. It ships in the same startup as `0009`, which drops `historical_prices` — so it must be run against a database that still has that table, i.e. before this deploy, and afterwards it exits `2` on purpose. **It needs `sqlx` on `PATH` and a role that can `CREATE DATABASE`** (it applies `0008` to a throwaway copy); on CNPG that is the admin role, not the app role. **Save its full output**: the orphan and near-miss counts it prints are the last record of rows `0009` destroys | `0` report complete (a disagreement is listed, not failed), `2` cannot tell |
 
 **None of them can run inside the backend pod.** The runtime image is `debian:bookworm-slim` with
 `ca-certificates` and nothing else — there is no `psql` in it. Run them from a host that can
@@ -142,13 +142,18 @@ reach the database, with the DSN taken from the Secret the deployment already us
 
 ```sh
 # The URL the application itself is using, not one you assemble by hand.
-kubectl -n <ns> get secret backend-secrets -o jsonpath='{.data.DATABASE_URL}' | base64 -d
+kubectl -n apps get secret portfolio-prism-secrets -o jsonpath='{.data.DATABASE_URL}' | base64 -d
 export DATABASE_URL="<that>"
 
 # psql is not installed here either; nix-shell provides it transiently.
 nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_asset_symbols.sh'
 nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_transaction_types.sh'
-nix-shell -p postgresql_18 --run 'bash backend_rust/scripts/audit_price_keys.sh'
+
+# The price audit is not one of those two: it copies the database and runs 0008 on the copy,
+# so it needs `sqlx` and a role that can CREATE DATABASE. Use an admin URL, not the app's,
+# and keep the whole output — it is the last record of what 0009 drops.
+export DATABASE_URL="<the CNPG admin URL for this cluster>"
+nix-shell -p postgresql_18 sqlx-cli --run 'bash backend_rust/scripts/audit_price_keys.sh' | tee audit_price_keys.txt
 ```
 
 If the database is only reachable from inside the cluster, port-forward first
@@ -614,6 +619,12 @@ transports:
 - `fx_rates` is never written by a restore. A bundle has no section for a pair rate — the
   rate cache is repopulated by the app as reports ask for conversions — so the whole-table
   count above is a record of what the new instance has fetched, not of what came across.
+- **`asset_pricing_identity` is not in a bundle either, and a restore does not rebuild it.**
+  It is derived and disposable by design, but the price path falls back to `assets.symbol`
+  when a row is missing, so a restored foreign listing is priced by its label — a different
+  instrument or no price at all — until a resolve runs. After restoring, run
+  `--reresolve-identity --apply` (see the section above) and check the resolved symbols
+  before relying on the charts. A `replace` preview names this deletion in its warnings.
 - Then compare a report, not just a count: `GET /api/portfolios/<id>/tax-summary` for one
   portfolio must reproduce the pre-cutover realized-P&L figure. `docs/walkthrough.md` §6
   covers the performance endpoint, and says plainly which of its four figures are

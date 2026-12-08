@@ -353,6 +353,7 @@ impl AgentServer {
             self.user.id,
             &args.handle,
             self.identity.as_ref(),
+            Some(self.budget.as_ref()),
         )
         .await
         {

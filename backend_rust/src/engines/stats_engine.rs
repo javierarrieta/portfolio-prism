@@ -147,7 +147,7 @@ impl StatsEngine {
                 .get(&asset.id)
                 .map(String::as_str)
                 .unwrap_or(&asset.symbol);
-            match currency_service.get_historical_prices(asset.id, fetch_as, start_date, end_date, pool).await {
+            match currency_service.get_historical_prices_covering(asset.id, fetch_as, start_date, end_date, pool).await {
                 Ok(daily_prices) => {
                     for (date, price) in daily_prices {
                         price_map.insert((date, asset.symbol.clone()), price);

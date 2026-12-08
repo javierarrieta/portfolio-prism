@@ -227,20 +227,82 @@ pub(crate) async fn upsert_identity(
     asset_id: i64,
     identity: &Resolution,
 ) -> Result<(), WriteError> {
+    upsert_identity_sql(conn, asset_id, identity, false).await
+}
+
+/// The repair command's write: the same statement, but a `source='human'` row is never
+/// replaced. The command excludes human rows when it *reads* its candidates, and that
+/// check is only true at read time — this run holds no lock across the provider calls, so
+/// a user can choose a venue for one of its rows while it is running. The veto has to be a
+/// property of the write for that window not to exist.
+pub(crate) async fn upsert_derived_identity(
+    conn: &mut PgConnection,
+    asset_id: i64,
+    identity: &Resolution,
+) -> Result<(), WriteError> {
+    upsert_identity_sql(conn, asset_id, identity, true).await
+}
+
+async fn upsert_identity_sql(
+    conn: &mut PgConnection,
+    asset_id: i64,
+    identity: &Resolution,
+    respect_human: bool,
+) -> Result<(), WriteError> {
     sqlx::query(
         "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (asset_id, provider) DO UPDATE
            SET provider_symbol = EXCLUDED.provider_symbol,
                source = EXCLUDED.source,
-               resolved_at = now()::date",
+               resolved_at = now()::date
+         WHERE NOT $5
+            OR asset_pricing_identity.source <> 'human'
+            OR EXCLUDED.source = 'human'",
     )
     .bind(asset_id)
     .bind(&identity.provider)
     .bind(&identity.provider_symbol)
     .bind(identity.source)
+    .bind(respect_human)
     .execute(&mut *conn)
     .await
     .map_err(|_| WriteError::Database)?;
+    Ok(())
+}
+
+/// Delete the closes stored for an asset.
+///
+/// Called whenever the symbol the reads will use changes — a new `provider_symbol`, or a
+/// pair that could not be resolved at all. `asset_prices` is keyed by `asset_id`, so the
+/// rows fetched under the old spelling survive an identity edit and would be served as the
+/// new instrument's history; for a closed historical window that is permanent, because the
+/// freshness rule sees the old rows covering the requested `to`. Deleting is the only
+/// invalidation the schema has, and a refetch is cheaper than a wrong tax statement.
+pub(crate) async fn clear_prices(
+    conn: &mut PgConnection,
+    asset_id: i64,
+) -> Result<(), WriteError> {
+    sqlx::query("DELETE FROM asset_prices WHERE asset_id = $1")
+        .bind(asset_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| WriteError::Database)?;
+    Ok(())
+}
+
+/// Delete an asset's resolutions. Used when the asset's `(isin, exchange)` pair changed and
+/// the provider could not resolve the new one: keeping the old row would describe a
+/// different instrument, and `known_identities` would then serve it to every tenant for the
+/// new pair.
+pub(crate) async fn clear_identity(
+    conn: &mut PgConnection,
+    asset_id: i64,
+) -> Result<(), WriteError> {
+    sqlx::query("DELETE FROM asset_pricing_identity WHERE asset_id = $1")
+        .bind(asset_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| WriteError::Database)?;
     Ok(())
 }

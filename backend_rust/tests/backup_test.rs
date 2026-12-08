@@ -775,6 +775,39 @@ async fn preview_counts_what_replace_would_delete_and_insert() {
 }
 
 #[tokio::test]
+async fn a_preview_names_price_rows_whose_label_and_date_repeat_with_different_closes() {
+    // `apply` inserts the first row and `ON CONFLICT (asset_id, date) DO NOTHING` drops the
+    // second, so a hand-edited bundle would restore one close and keep quiet about the other.
+    // The preview is the only place the user can learn that before approving it.
+    let (pool, user) = db_with_user("preview_names_conflicting_price_rows").await;
+    let c = client(pool, user).await;
+    let mut bundle = bundle_value("Restored");
+    bundle["prices"] = json!([
+        { "symbol": "AAPL", "date": "2024-01-01", "close_price": "150.00" },
+        { "symbol": "aapl", "date": "2024-01-01", "close_price": "151.00" },
+        { "symbol": "AAPL", "date": "2024-01-02", "close_price": "152.00" },
+    ]);
+
+    let res = c
+        .post("/api/backup/preview?mode=copy")
+        .header(session())
+        .header(rocket::http::ContentType::JSON)
+        .body(bundle.to_string())
+        .dispatch()
+        .await;
+    assert_eq!(res.status(), Status::Ok);
+    let body: Value = res.into_json().await.unwrap();
+    let warnings = body["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap()
+            .contains("repeat a label and date with a different close")),
+        "the plan must name the conflicting rows it will drop: {warnings:?}"
+    );
+}
+
+#[tokio::test]
 async fn preview_in_copy_mode_deletes_nothing() {
     let (pool, user) = db_with_user("preview_in_copy_mode_deletes_nothing").await;
     seed_two_portfolios(&pool, user).await;
@@ -1216,6 +1249,15 @@ async fn a_replace_plan_names_the_price_history_it_cascades_away() {
     assert!(
         warnings.iter().any(|w| w.as_str().unwrap().contains("cached close")),
         "the plan must say the cached closes go too: {warnings:?}"
+    );
+    // The second cascading child, and the one that changes what a future price read fetches:
+    // `asset_pricing_identity` goes with the assets, and no bundle carries it, so every
+    // restored asset is priced by its label until it is re-resolved.
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("resolved provider symbol")),
+        "the plan must say the resolution cache goes too: {warnings:?}"
     );
 
     // `mode=copy` deletes nothing, so it says nothing: the same bundle through the other

@@ -20,7 +20,7 @@ use crate::auth::guard::AuthedUser;
 use crate::rate_limit::RequestBudget;
 use crate::services::identity::{Candidate, IdentityResolver};
 use crate::services::identity_preview::{
-    BatchError, ItemOutcome, ItemRequest, ProviderStatus, MAX_ITEMS, provider_requests, resolve_batch,
+    BatchError, ItemOutcome, ItemRequest, ProviderStatus, MAX_ITEMS, resolve_batch_budgeted,
 };
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -224,7 +224,8 @@ fn rate_limited(wait: Duration, charge: u32) -> ResolveError {
         (status = 200, description = "One outcome per row, in the order sent. A provider failure is per item: `provider_status` says whether any row is unverified and why", body = ResolveResponse),
         (status = 400, description = "A row's `exchange` is not a MIC; the body names the row"),
         (status = 422, description = "More than 100 items; the body names the cap"),
-        (status = 429, description = "The caller's preview budget is spent; `Retry-After` says for how long")
+        (status = 429, description = "The caller's preview budget is spent; `Retry-After` says for how long"),
+        (status = 500, description = "The identity table could not be read")
     )
 )]
 // No access-gate marker here, and it cannot have one: the marker's cross-check fails closed
@@ -262,17 +263,18 @@ pub async fn resolve_identity(
         ));
     }
 
-    // Charged before the work, and only for rows that will actually reach a provider: a file
-    // of rows with no ISIN costs nothing and must not spend a budget another caller needs.
-    // `provider_requests` is the upper bound - the table may answer some of them first.
-    let charge = provider_requests(items.iter().filter(|i| !i.isin.trim().is_empty()).count());
-    if charge > 0
-        && let Err(wait) = budget.inner().try_spend(user.id, charge)
+    // The charge is taken inside `resolve_batch_budgeted`, after the venues are validated
+    // and the distinct pairs are collected — so a `400` for a junk MIC, a row with no
+    // usable ISIN, and a pair the table can answer all cost nothing. `provider_requests`
+    // over the row count used to spend a user's whole minute for one provider request.
+    match resolve_batch_budgeted(
+        pool.inner(),
+        resolver.inner().as_ref(),
+        &items,
+        Some((budget.inner(), user.id)),
+    )
+    .await
     {
-        return Err(rate_limited(wait, charge));
-    }
-
-    match resolve_batch(pool.inner(), resolver.inner().as_ref(), &items).await {
         Ok(batch) => Ok(Json(ResolveResponse {
             items: batch
                 .items
@@ -296,7 +298,7 @@ pub async fn resolve_identity(
             serde_json::json!({
                 "error": "invalid_exchange",
                 "client_ref": client_ref,
-                "detail": "exchange must be an ISO 10383 MIC, or empty"
+                "detail": "exchange must be a venue this deployment can resolve, or empty"
             }),
         )),
         Err(BatchError::Database) => Err(fail(
@@ -306,5 +308,6 @@ pub async fn resolve_identity(
                 "detail": "the identity table could not be read"
             }),
         )),
+        Err(BatchError::Budget { wait, charge }) => Err(rate_limited(wait, charge)),
     }
 }

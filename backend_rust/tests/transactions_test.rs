@@ -715,3 +715,235 @@ async fn test_cross_portfolio_transaction_rejected() {
 
     assert_eq!(resp.status(), Status::NotFound);
 }
+
+/// A venue edit that resolves to a different provider symbol must drop the closes cached
+/// under the old one. `asset_prices` is keyed by `asset_id`, so they would otherwise be
+/// served as the new listing's history — and for a closed historical window, forever.
+#[rocket::async_test]
+async fn a_venue_edit_that_changes_the_symbol_drops_the_stale_closes() {
+    let (pool, uid) = db_with_user("venue-edit-clears-prices").await;
+    let pid = common::seed_portfolio(&pool, uid, "P", "EUR").await;
+    let aid = common::seed_asset_identity(
+        &pool,
+        pid,
+        "VWCE",
+        "Vanguard FTSE All-World",
+        Some("IE00BK5BZW84"),
+        Some("XETR"),
+    )
+    .await;
+    common::seed_identity(&pool, aid, "openfigi", "VWCE.DE", "human").await;
+    common::seed_price(
+        &pool,
+        aid,
+        chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap(),
+        "84.20",
+    )
+    .await;
+    let resolver = FakeResolver::new_per_venue(vec![(
+        "IE00BK5BZW84",
+        Some("XAMS"),
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.AS".into(),
+            ticker: Some("VWCE".into()),
+            name: Some("Vanguard".into()),
+            security_type: Some("ETF".into()),
+        },
+    )]);
+    let client = rocket::local::asynchronous::Client::tracked(build_rocket_with_identity(
+        pool.clone(),
+        uid,
+        resolver,
+    ))
+    .await
+    .unwrap();
+
+    let resp = client
+        .patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "exchange": "XAMS"}))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    assert_eq!(body["exchange"], "XAMS", "the venue is readable on the wire");
+
+    let (source, symbol): (String, String) = sqlx::query_as(
+        "SELECT source, provider_symbol FROM asset_pricing_identity WHERE asset_id = $1",
+    )
+    .bind(aid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((source.as_str(), symbol.as_str()), ("human", "VWCE.AS"));
+
+    let prices: i64 = sqlx::query_scalar("SELECT count(*) FROM asset_prices WHERE asset_id = $1")
+        .bind(aid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        prices, 0,
+        "closes fetched under the old symbol must not be served as the new symbol's"
+    );
+}
+
+/// The other half: a pair edit the provider cannot resolve must not keep the old row — it
+/// describes a different instrument, and `known_identities` would then serve it to every
+/// tenant through the new pair.
+#[rocket::async_test]
+async fn a_pair_edit_the_provider_cannot_resolve_clears_the_stale_identity() {
+    let (pool, uid) = db_with_user("pair-edit-clears-identity").await;
+    let pid = common::seed_portfolio(&pool, uid, "P", "EUR").await;
+    let aid = common::seed_asset_identity(
+        &pool,
+        pid,
+        "VWCE",
+        "Vanguard FTSE All-World",
+        Some("IE00BK5BZW84"),
+        Some("XETR"),
+    )
+    .await;
+    common::seed_identity(&pool, aid, "openfigi", "VWCE.DE", "human").await;
+    common::seed_price(
+        &pool,
+        aid,
+        chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap(),
+        "84.20",
+    )
+    .await;
+    let client = rocket::local::asynchronous::Client::tracked(build_rocket_with_identity(
+        pool.clone(),
+        uid,
+        FakeResolver::always(ResolveOutcome::ProviderDown),
+    ))
+    .await
+    .unwrap();
+
+    let resp = client
+        .patch(format!("/api/portfolios/{pid}/assets/{aid}"))
+        .header(common::session_header())
+        .json(&serde_json::json!({"currency": "EUR", "isin": "IE00B3LQBW43"}))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    assert_eq!(body["isin"], "IE00B3LQBW43");
+    let warnings = body["warnings"].as_array().expect("warnings is an array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or_default().contains("could not resolve")),
+        "the caller must be told the asset is priced by its label now: {warnings:?}"
+    );
+
+    let identities: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM asset_pricing_identity WHERE asset_id = $1")
+            .bind(aid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        identities, 0,
+        "an unresolved pair must not keep the previous instrument's symbol"
+    );
+    let prices: i64 = sqlx::query_scalar("SELECT count(*) FROM asset_prices WHERE asset_id = $1")
+        .bind(aid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(prices, 0, "and its closes belong to the old instrument too");
+}
+
+/// A create reuses an identity the table already holds, for any tenant, instead of paying a
+/// provider request for it again.
+#[rocket::async_test]
+async fn a_create_reuses_an_identity_from_another_portfolio() {
+    let (pool, uid) = db_with_user("create-table-first").await;
+    let known_portfolio = common::seed_portfolio(&pool, uid, "Known", "EUR").await;
+    let known_asset = common::seed_asset_identity(
+        &pool,
+        known_portfolio,
+        "VWCE",
+        "Vanguard",
+        Some("IE00BK5BZW84"),
+        Some("XETR"),
+    )
+    .await;
+    common::seed_identity(&pool, known_asset, "openfigi", "VWCE.DE", "human").await;
+
+    let target = common::seed_portfolio(&pool, uid, "Target", "EUR").await;
+    let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
+    let client = rocket::local::asynchronous::Client::tracked(build_rocket_with_identity(
+        pool.clone(),
+        uid,
+        resolver,
+    ))
+    .await
+    .unwrap();
+
+    let resp = client
+        .post(format!("/api/portfolios/{target}/assets"))
+        .header(common::session_header())
+        .json(&serde_json::json!({
+            "symbol": "VWCE",
+            "name": "Vanguard",
+            "asset_type": "ETF",
+            "currency": "EUR",
+            "isin": "IE00BK5BZW84",
+            "exchange": "XETR",
+        }))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+
+    let (symbol, source): (String, String) = sqlx::query_as(
+        "SELECT i.provider_symbol, i.source
+           FROM asset_pricing_identity i
+           JOIN assets a ON a.id = i.asset_id
+          WHERE a.portfolio_id = $1",
+    )
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((symbol.as_str(), source.as_str()), ("VWCE.DE", "human"));
+}
+
+/// A create that could not resolve says so, so a 429 during a large import is visible on the
+/// row instead of silently producing a label-priced asset.
+#[rocket::async_test]
+async fn a_create_that_could_not_resolve_warns_that_it_is_priced_by_its_label() {
+    let (pool, uid) = db_with_user("create-unresolved-warns").await;
+    let pid = common::seed_portfolio(&pool, uid, "P", "EUR").await;
+    let client = rocket::local::asynchronous::Client::tracked(build_rocket_with_identity(
+        pool,
+        uid,
+        FakeResolver::always(ResolveOutcome::ProviderDown),
+    ))
+    .await
+    .unwrap();
+
+    let resp = client
+        .post(format!("/api/portfolios/{pid}/assets"))
+        .header(common::session_header())
+        .json(&serde_json::json!({
+            "symbol": "VWCE",
+            "name": "Vanguard",
+            "asset_type": "ETF",
+            "currency": "EUR",
+            "isin": "IE00BK5BZW84",
+        }))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    let warnings = body["warnings"].as_array().expect("warnings is an array");
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap_or_default()
+            .contains("could not resolve")),
+        "the row must say it will be priced by its label: {warnings:?}"
+    );
+}

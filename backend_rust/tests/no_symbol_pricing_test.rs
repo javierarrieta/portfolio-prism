@@ -70,6 +70,30 @@ const SAME_LINE_HOISTED_LABEL_CALL: &str =
 }
 "#;
 
+/// The same defect with the receiver named something other than `asset`. The rule is about
+/// the label, not about a variable name a refactor can change, so a gate keyed on the literal
+/// `asset` would pass this tree.
+const RENAMED_RECEIVER_LABEL_CALL: &str =
+    r#"pub async fn price_holding(holding: &Asset, svc: &CurrencyService, pool: &PgPool) {
+    let _ = svc.get_price(holding.id, &holding.symbol, None, pool).await;
+}
+"#;
+
+/// The renamed receiver hoisted into a local — the second spelling of the same defect.
+const RENAMED_RECEIVER_HOISTED_CALL: &str =
+    r#"pub async fn price_a(a: &Asset, svc: &CurrencyService, pool: &PgPool) {
+    let sym = &a.symbol;
+    let _ = svc.get_price(a.id, sym, None, pool).await;
+}
+"#;
+
+/// The label bound by destructuring, which leaves no `.symbol` access for either rule to read.
+const DESTRUCTURED_LABEL_CALL: &str = r#"pub async fn price_asset(asset: &Asset, svc: &CurrencyService, pool: &PgPool) {
+    let Asset { symbol, .. } = asset;
+    let _ = svc.get_price(asset.id, &symbol, None, pool).await;
+}
+"#;
+
 /// A tree with a price call and no resolution behind it: rule 1 holds vacuously, which is
 /// exactly what rule 3 exists to refuse.
 const UNRESOLVED_CALL: &str = r#"pub async fn price_asset(svc: &CurrencyService, pool: &PgPool) {
@@ -373,5 +397,67 @@ fn a_tree_that_resolves_nothing_fails_the_vacuous_pass_guard() {
     assert!(
         text.contains("fewer than two call sites resolve through provider_symbols_for"),
         "the vacuous-pass guard did not fire:\n{text}"
+    );
+}
+
+#[test]
+fn a_label_behind_a_renamed_receiver_fails_the_gate() {
+    // The rule is "a price call is not handed the label", not "a call is not handed a field
+    // of a binding named `asset`". A refactor that renames the binding must not take the call
+    // out of the gate's sight.
+    let (code, text) = run_with_files(
+        "renamed-receiver",
+        &[(
+            "src/api_routes/renamed_receiver_violation.rs",
+            RENAMED_RECEIVER_LABEL_CALL,
+        )],
+    );
+    assert_eq!(
+        code, 1,
+        "a call handed another binding's symbol must fail the gate:\n{text}"
+    );
+    assert!(
+        text.contains("renamed_receiver_violation.rs:2"),
+        "the report must name the call:\n{text}"
+    );
+}
+
+#[test]
+fn a_hoist_from_a_renamed_receiver_fails_the_gate() {
+    let (code, text) = run_with_files(
+        "renamed-hoist",
+        &[(
+            "src/api_routes/renamed_hoist_violation.rs",
+            RENAMED_RECEIVER_HOISTED_CALL,
+        )],
+    );
+    assert_eq!(
+        code, 1,
+        "a local holding another binding's symbol must fail the gate:\n{text}"
+    );
+    assert!(
+        text.contains("handed `sym`, which holds the label"),
+        "the report did not say the argument was a local holding the label:\n{text}"
+    );
+}
+
+#[test]
+fn a_destructured_label_fails_the_gate() {
+    // `let Asset { symbol, .. } = asset;` binds the label to a bare name: no `.symbol`
+    // access appears at the call site, so only the destructuring rule can see it.
+    let (code, text) = run_with_files(
+        "destructured",
+        &[(
+            "src/api_routes/destructured_violation.rs",
+            DESTRUCTURED_LABEL_CALL,
+        )],
+    );
+    assert_eq!(
+        code, 1,
+        "a destructured label must fail the gate:\n{text}"
+    );
+    assert!(
+        text.contains("handed `symbol`, which holds the label"),
+        "the report did not say the argument was the destructured label:\n{text}"
     );
 }

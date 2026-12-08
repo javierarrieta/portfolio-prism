@@ -257,6 +257,51 @@ async fn one_symbol_under_two_assets_fans_out_to_one_row_per_asset() {
 }
 
 #[tokio::test]
+async fn the_drop_takes_only_the_old_table_and_keeps_what_the_backfill_wrote() {
+    // `0009` is the irreversible statement in this body of work, and until this test it was
+    // only ever exercised against empty databases by `test_db`. A drop that also took the new
+    // rows would be a total loss of price history reported as a clean migration.
+    let (name, mut conn) = db_at_0007("drop").await;
+    let user = seed_user(&mut conn).await;
+    let portfolio = seed_portfolio(&mut conn, user, "book").await;
+    let _asset = seed_asset(&mut conn, portfolio, "SWDA").await;
+    seed_price(&mut conn, "SWDA", "2024-01-02", "100").await;
+    seed_price(&mut conn, "SWDA", "2024-01-03", "101").await;
+    seed_price(&mut conn, "EURUSD=X", "2024-01-02", "1.0950").await;
+
+    apply_0008(&mut conn).await.expect("this book has no disagreement");
+    let before = asset_prices(&mut conn).await;
+    let (fx_before,): (i64,) = sqlx::query_as("SELECT count(*) FROM fx_rates")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!((before.len(), fx_before), (2, 1));
+
+    sqlx::raw_sql(include_str!("../migrations/0009_drop_historical_prices.sql"))
+        .execute(&mut conn)
+        .await
+        .expect("0009 applies to a database 0008 completed");
+
+    assert!(
+        !table_exists(&mut conn, "historical_prices").await,
+        "0009 is the file that drops it"
+    );
+    assert_eq!(
+        asset_prices(&mut conn).await,
+        before,
+        "the backfilled closes are the point of the migration and must survive it"
+    );
+    let (fx_after,): (i64,) = sqlx::query_as("SELECT count(*) FROM fx_rates")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(fx_after, 1, "and so are the pair rates");
+
+    drop(conn);
+    cleanup(&name).await;
+}
+
+#[tokio::test]
 async fn a_label_and_a_provider_spelling_that_disagree_refuse_the_migration() {
     // The whole reason this migration raises instead of choosing. `SWDA` and `SWDA.DE` are
     // the same instrument to a human and two different closes to the database, and picking

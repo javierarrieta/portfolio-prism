@@ -135,9 +135,13 @@ bytes by SHA-256.
   would mean rewriting stored data. The artifact's `prices[].date` description also names
   `models::HistoricalPrice`, a struct deleted with the price-table split; `v1.json` is frozen
   and hash-pinned, so the dangling reference stays and this sentence is where it is explained.
-- `prices[]` is optional and, when present, is global market data rather than
-  authored data. Restoring it is disabled unless the server sets
-  `BACKUP_ALLOW_PRICE_RESTORE=true`.
+- `prices[]` is optional. A row's `symbol` is the asset's **label** (not a database id and
+  not necessarily the provider spelling), and restore writes it to every restored asset
+  holding that label — the closes are the caller's own `asset_prices` rows, not shared
+  market data. Restoring it is disabled unless the server sets
+  `BACKUP_ALLOW_PRICE_RESTORE=true`. (This sentence is deliberately here rather than in the
+  frozen `v1.json`: the field's *meaning* changed in the price-table split, and the artifact
+  is a released document that no longer describes it.)
 - Unknown fields are rejected, not ignored.
 - `assets[].asset_type` and `transactions[].type` are enumerated, and the sets are
   the application's own vocabulary — `STOCK`, `CRYPTO`, `ETF`, `MUTUAL_FUND` and
@@ -159,6 +163,13 @@ Everything else about `v2` is `v1`: same nesting, same `ref` labels, same decima
 and date spellings, same optional `prices[]`, same `deny_unknown_fields`, same two
 enumerations. A `v1` bundle restores unchanged and gets `exchange: null` on every
 asset; that is the whole of what the version bump means.
+
+The bundle does not carry `asset_pricing_identity`. That cache is derived and disposable
+(`2026-12-01-pricing-identity-design.md` D6), and the price path falls back to the label when
+a row is absent, so a restored asset is priced by its label until `--reresolve-identity`
+writes one. A `replace` preview says that its delete takes the cache with it; a `copy`
+restore creates assets without one and says nothing, which is why the runbook names the
+re-resolve step.
 
 One deliberate loosening rides with the new field: a file tagged `schema_version: 1`
 that nevertheless carries `assets[].exchange` now restores **with** that venue. Under the

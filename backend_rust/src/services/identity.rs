@@ -236,6 +236,13 @@ pub trait IdentityResolver: Send + Sync {
     async fn resolve_many(&self, batch: &[ResolveQuery<'_>]) -> Vec<ResolveOutcome>;
     /// Which dialect `provider_symbol` is written in, so the write path can key the table.
     fn provider(&self) -> &'static str;
+
+    /// Jobs one provider request carries, so the budget can be charged in requests and
+    /// not in rows. Anonymous OpenFIGI carries 10 and a keyed one carries 100, so a
+    /// constant here would over-charge a keyed deployment tenfold.
+    fn batch_size(&self) -> usize {
+        10
+    }
 }
 
 /// A resolver whose answers are supplied by the test. The analogue of
@@ -446,10 +453,30 @@ impl OpenFigiResolver {
 
 #[async_trait::async_trait]
 impl IdentityResolver for OpenFigiResolver {
+    fn batch_size(&self) -> usize {
+        self.batch_size()
+    }
+
     async fn resolve_many(&self, batch: &[ResolveQuery<'_>]) -> Vec<ResolveOutcome> {
         let mut outcomes = Vec::with_capacity(batch.len());
         for range in batches(batch.len(), self.batch_size()) {
-            outcomes.extend(self.resolve_chunk(&batch[range]).await);
+            let chunk = self.resolve_chunk(&batch[range.clone()]).await;
+            // A chunk the provider refused (429 or unaskable) tells us what the next one
+            // will say. Asking anyway adds requests to a throttle every other caller in
+            // this process shares, and the answers would be discarded the same way.
+            let stop = chunk.iter().find_map(|outcome| match outcome {
+                ResolveOutcome::RateLimited { retry_after } => Some(ResolveOutcome::RateLimited {
+                    retry_after: *retry_after,
+                }),
+                ResolveOutcome::ProviderDown => Some(ResolveOutcome::ProviderDown),
+                _ => None,
+            });
+            outcomes.extend(chunk);
+            if let Some(stop) = stop {
+                let remaining = batch.len() - range.end;
+                outcomes.extend(std::iter::repeat_n(stop, remaining));
+                break;
+            }
         }
         outcomes
     }

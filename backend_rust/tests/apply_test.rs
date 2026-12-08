@@ -897,7 +897,7 @@ async fn a_staged_apply_records_the_identity_it_resolved() {
         },
     )]);
 
-    let out = staging::apply_with_resolver(&pool, user, &handle, &resolver)
+    let out = staging::apply_with_resolver(&pool, user, &handle, &resolver, None)
         .await
         .expect("the batch applies");
     assert_eq!(out.transaction_count, 1);
@@ -943,6 +943,7 @@ async fn a_staged_apply_stores_the_asset_when_nothing_resolves() {
         user,
         &handle,
         &FakeResolver::always(ResolveOutcome::ProviderDown),
+        None,
     )
     .await
     .expect("a resolution failure is not a write failure");
@@ -1035,7 +1036,7 @@ async fn approve_re_resolves_only_the_rows_that_were_unverified() {
         ),
     ]);
 
-    let out = staging::apply_with_resolver(&pool, user, &staged.handle, &apply_resolver)
+    let out = staging::apply_with_resolver(&pool, user, &staged.handle, &apply_resolver, None)
         .await
         .unwrap();
     assert_eq!(out.transaction_count, 2);
