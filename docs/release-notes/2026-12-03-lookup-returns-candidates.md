@@ -1,5 +1,9 @@
 # An ISIN with several listings is answered with the listings
 
+> **Updated 2026-12-08:** the import preview's listing picker shipped in `v0.1.0-M8` and sends
+> the listing's MIC; the Add Asset form still has no picker. See
+> `docs/release-notes/2026-12-08-price-table-split-and-identity.md`.
+
 Branch `docs/pricing-identity-spec`.
 
 ## What a user will notice
