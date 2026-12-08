@@ -101,7 +101,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Asset metadata resolved from ISIN",
+            "description": "Asset metadata resolved from the ISIN. When the ISIN maps to several listings, `symbol`, `name` and `asset_type` are null and `candidates` lists them for the caller to choose from",
             "content": {
               "application/json": {
                 "schema": {
@@ -117,7 +117,52 @@
             "description": "Not authenticated"
           },
           "404": {
-            "description": "ISIN not found"
+            "description": "ISIN not found at either provider"
+          }
+        }
+      }
+    },
+    "/api/assets/resolve-identity": {
+      "post": {
+        "tags": [
+          "crate::api_routes::resolve_identity"
+        ],
+        "operationId": "resolve_identity",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One outcome per row, in the order sent. A provider failure is per item: `provider_status` says whether any row is unverified and why",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A row's `exchange` is not a MIC; the body names the row"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "422": {
+            "description": "More than 100 items; the body names the cap"
+          },
+          "429": {
+            "description": "The caller's preview budget is spent; `Retry-After` says for how long"
+          },
+          "500": {
+            "description": "The identity table could not be read"
           }
         }
       }
@@ -183,7 +228,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The bundle; see docs/backup-schema/v1.json for its shape",
+            "description": "The bundle; see docs/backup-schema/v2.json for its shape",
             "content": {
               "application/json": {
                 "schema": {}
@@ -939,11 +984,17 @@
               }
             }
           },
+          "400": {
+            "description": "The ISIN is malformed, or the venue is not a MIC this deployment knows. Nothing was written."
+          },
           "401": {
             "description": "Not authenticated"
           },
           "404": {
             "description": "Asset not found"
+          },
+          "409": {
+            "description": "Another asset in this portfolio already carries this ISIN. Nothing was written."
           }
         }
       }
@@ -1397,6 +1448,10 @@
           "currency": {
             "type": "string"
           },
+          "exchange": {
+            "type": "string",
+            "nullable": true
+          },
           "id": {
             "type": "integer",
             "format": "int64"
@@ -1436,6 +1491,10 @@
           "currency": {
             "type": "string"
           },
+          "exchange": {
+            "type": "string",
+            "description": "ISO 10383 MIC, stored uppercase. Empty means \"the statement did not say\"."
+          },
           "isin": {
             "type": "string"
           },
@@ -1470,19 +1529,28 @@
       "AssetLookupResult": {
         "type": "object",
         "required": [
-          "symbol",
-          "name",
-          "asset_type"
+          "candidates"
         ],
         "properties": {
           "asset_type": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LookupCandidate"
+            },
+            "description": "Empty when there is exactly one listing."
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "symbol": {
-            "type": "string"
+            "type": "string",
+            "description": "Null when the ISIN maps to more than one listing: the caller picks from `candidates`.",
+            "nullable": true
           }
         }
       },
@@ -1503,6 +1571,11 @@
           },
           "currency": {
             "type": "string"
+          },
+          "exchange": {
+            "type": "string",
+            "description": "ISO 10383 MIC, uppercase. `None` when the statement did not say. Added with the\nvenue edit: without it the value a user chose in the importer's picker is stored but\ncan never be read back, and `AssetUpdate`'s \"absent means unchanged\" is unusable by\na client that cannot see the current value.",
+            "nullable": true
           },
           "id": {
             "type": "integer",
@@ -1531,6 +1604,13 @@
             "items": {
               "$ref": "#/components/schemas/TransactionOut"
             }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Advisory notes the write path collected (for example, \"the provider does not\nknow this symbol\"). Never an error: an import proceeds when a third party is\nhaving a bad minute, so the warning is the whole output."
           }
         }
       },
@@ -1670,6 +1750,15 @@
         "properties": {
           "currency": {
             "type": "string"
+          },
+          "exchange": {
+            "type": "string",
+            "nullable": true
+          },
+          "isin": {
+            "type": "string",
+            "description": "Optional: an absent field means \"unchanged\", which is why these are `Option` and\n`currency` is not. `symbol` is deliberately absent — the bundle is label-keyed, so a\nrename changes how a future restore matches price rows (§7).",
+            "nullable": true
           }
         }
       },
@@ -1724,6 +1813,30 @@
           }
         }
       },
+      "CandidateDto": {
+        "type": "object",
+        "required": [
+          "provider_symbol",
+          "exch_code",
+          "name"
+        ],
+        "properties": {
+          "exch_code": {
+            "type": "string"
+          },
+          "mic": {
+            "type": "string",
+            "description": "The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or\nmore than one venue. The create path sends `mic`, never `exch_code`.",
+            "nullable": true
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_symbol": {
+            "type": "string"
+          }
+        }
+      },
       "ErrorBody": {
         "type": "object",
         "description": "The one body every failure returns. Validation failures carry an empty pair of lists\nand name the offending parameter in `error`; a pricing failure populates them.",
@@ -1762,6 +1875,98 @@
           },
           "retryable": {
             "type": "boolean"
+          }
+        }
+      },
+      "ItemRequestDto": {
+        "type": "object",
+        "required": [
+          "client_ref"
+        ],
+        "properties": {
+          "client_ref": {
+            "type": "string",
+            "description": "The caller's own row label, echoed back verbatim. Opaque to the server."
+          },
+          "exchange": {
+            "type": "string",
+            "description": "ISO 10383 MIC. Empty means the statement did not say."
+          },
+          "isin": {
+            "type": "string"
+          }
+        }
+      },
+      "ItemResultDto": {
+        "type": "object",
+        "required": [
+          "client_ref",
+          "kind",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CandidateDto"
+            }
+          },
+          "client_ref": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "nullable": true
+          },
+          "provider_symbol": {
+            "type": "string",
+            "nullable": true
+          },
+          "retry_after_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "rule": {
+            "type": "string",
+            "nullable": true
+          },
+          "security_type": {
+            "type": "string",
+            "nullable": true
+          },
+          "ticker": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "LookupCandidate": {
+        "type": "object",
+        "description": "One listing an ISIN maps to, in the provider's own spelling.\n\nThis is what the resolver found, carried to the caller rather than reduced to one row.\n`provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's\nexchange code, so a caller that shows the list shows two listings apart even when their\nnames are identical — which for a fund quoted in six venues they are.\n\n`mic` is the field a caller acts on. `exch_code` is OpenFIGI's own spelling and\n`AssetCreate.exchange` refuses it with a 400 (`normalise_mic` wants an ISO 10383 MIC), so\nwithout `mic` this route would hand out a listing the caller cannot create. The two\ncandidate surfaces — here and `POST /api/assets/resolve-identity` — carry the same three\nvenue fields for that reason; a picker pointed at either can send the same payload.",
+        "required": [
+          "provider_symbol",
+          "exch_code",
+          "name"
+        ],
+        "properties": {
+          "exch_code": {
+            "type": "string"
+          },
+          "mic": {
+            "type": "string",
+            "description": "The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or\nmore than one venue. The create path sends `mic`, never `exch_code`.",
+            "nullable": true
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_symbol": {
+            "type": "string"
           }
         }
       },
@@ -2204,6 +2409,48 @@
           },
           "unrealized_at_end": {
             "type": "string"
+          }
+        }
+      },
+      "ResolveRequest": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ItemRequestDto"
+            }
+          }
+        }
+      },
+      "ResolveResponse": {
+        "type": "object",
+        "required": [
+          "items",
+          "provider_status",
+          "resolved",
+          "unverified"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ItemResultDto"
+            }
+          },
+          "provider_status": {
+            "type": "string"
+          },
+          "resolved": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unverified": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

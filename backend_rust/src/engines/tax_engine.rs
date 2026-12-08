@@ -35,18 +35,23 @@ mod tests {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
     }
 
-    /// A pool the FX fixtures can seed `historical_prices` into. `empty_pool()` above
+    /// A pool the FX fixtures can seed `fx_rates` into. `empty_pool()` above
     /// is never queried at all, which is enough for the USD/USD fixtures and not for
     /// these; both are real migrated databases now, so the two differ only in intent.
     async fn priced_pool() -> DbPool {
         crate::test_db::test_pool(&crate::test_db::next_caller("tax_engine_priced")).await
     }
 
-    async fn seed_fx(pool: &DbPool, symbol: &str, rows: &[(&str, &str)]) {
+    /// Pair rates, keyed the way `fx_rates` holds them. `get_rate` takes currency codes and
+    /// reads this table before the provider, so the pair — not its provider ticker — is what
+    /// a fixture has to seed.
+    async fn seed_fx(pool: &DbPool, from: &str, to: &str, rows: &[(&str, &str)]) {
         for (date, price) in rows {
             sqlx::query!(
-                "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)",
-                symbol,
+                "INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
+                 VALUES ($1, $2, $3, $4)",
+                from,
+                to,
                 day(date),
                 *price
             )
@@ -506,7 +511,7 @@ mod tests {
         // would let an implementation that echoes `valuation_date` and ignores
         // `at.date_used` pass every assertion here — which is the whole point of this
         // field: it is provenance, and provenance that restates the question is worthless.
-        seed_fx(&pool, "EURUSD=X", &[
+        seed_fx(&pool, "EUR", "USD", &[
             ("2024-01-01", "1.0000"),
             ("2024-03-29", "1.2500"),
             ("2024-03-30", "1.2500"),
@@ -612,7 +617,7 @@ mod tests {
         // valuation date is 2024-03-31, which is outside `PRICE_WINDOW_FRESH_DAYS`, so an
         // implementation that still asks hits the offline mock's 404 and errors here.
         let pool = priced_pool().await;
-        seed_fx(&pool, "EURUSD=X", &[
+        seed_fx(&pool, "EUR", "USD", &[
             ("2024-01-01", "1.0000"),
             ("2024-03-01", "1.1000"),
         ]).await;

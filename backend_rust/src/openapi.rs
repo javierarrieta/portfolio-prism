@@ -1,4 +1,4 @@
-use crate::api_routes::lookup::AssetLookupResult;
+use crate::api_routes::lookup::{AssetLookupResult, LookupCandidate};
 use crate::models;
 use crate::schemas;
 use utoipa::OpenApi;
@@ -26,6 +26,7 @@ use utoipa::openapi::{Components, RefOr, Response};
         crate::api_routes::analytics::get_portfolio_performance,
         crate::api_routes::analytics::get_transaction_sell_pnl,
         crate::api_routes::lookup::lookup_isin,
+        crate::api_routes::resolve_identity::resolve_identity,
         crate::api_routes::backup::capabilities,
         crate::api_routes::backup::export,
         crate::api_routes::backup::preview,
@@ -74,6 +75,15 @@ use utoipa::openapi::{Components, RefOr, Response};
         schemas::ErrorBody,
         schemas::MissingRate,
         AssetLookupResult,
+        // `AssetLookupResult.candidates` is a `$ref` to this, so without the registration the
+        // document points at a schema that does not exist — the failure `tests/openapi_test.rs`
+        // was written for, caught by it on the first run.
+        LookupCandidate,
+        crate::api_routes::resolve_identity::ResolveRequest,
+        crate::api_routes::resolve_identity::ItemRequestDto,
+        crate::api_routes::resolve_identity::ResolveResponse,
+        crate::api_routes::resolve_identity::ItemResultDto,
+        crate::api_routes::resolve_identity::CandidateDto,
         // Only the list route's row needs a schema. The detail route answers the stored
         // preview, whose shape is the agent's choosing, and `serde_json::Value` resolves to
         // a free-form object on its own — naming it would imply a shape that does not exist.

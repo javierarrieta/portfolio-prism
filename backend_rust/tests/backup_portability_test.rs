@@ -219,8 +219,8 @@ fn a_banned_construct_is_caught_whatever_its_spelling() {
         "spellings",
         r#"pub const LOWER: &str = "pragma foreign_keys = ON";
 pub const MIXED: &str = "Pragma foreign_keys = ON";
-pub const UPPER: &str = "SELECT STRFTIME('%Y-%m', date) FROM historical_prices";
-pub const MIXED2: &str = "SELECT IfNull(close_price, 0) FROM historical_prices";
+pub const UPPER: &str = "SELECT STRFTIME('%Y-%m', date) FROM asset_prices";
+pub const MIXED2: &str = "SELECT IfNull(close_price, 0) FROM asset_prices";
 pub const UPPER2: &str = "SELECT LAST_INSERT_ROWID(), JULIANDAY(date), DATETIME(date)";
 "#,
     );
@@ -314,8 +314,8 @@ fn an_insert_without_a_column_list_fails() {
 fn a_column_list_that_wraps_to_the_next_line_is_a_column_list() {
     let (code, text) = run_tree(
         "wrapped-column-list",
-        r#"pub const Q: &str = "INSERT INTO historical_prices \
-     (symbol, date, close_price) VALUES (?, ?, ?) ON CONFLICT (symbol, date) DO NOTHING";
+        r#"pub const Q: &str = "INSERT INTO asset_prices \
+     (asset_id, date, close_price) VALUES (?, ?, ?) ON CONFLICT (asset_id, date) DO NOTHING";
 "#,
     );
     assert_eq!(
@@ -331,7 +331,7 @@ fn a_wrapped_statement_still_needs_a_column_list() {
     // because a paren from somewhere else looked close enough.
     let (code, text) = run_tree(
         "wrapped-bare-values",
-        r#"pub const Q: &str = "INSERT INTO historical_prices \
+        r#"pub const Q: &str = "INSERT INTO asset_prices \
      VALUES (?, ?, ?)";
 "#,
     );

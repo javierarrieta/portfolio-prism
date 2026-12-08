@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO asset_prices (asset_id, date, close_price) SELECT a.id, $2, $3 FROM assets a WHERE upper(a.symbol) = upper($1) AND a.portfolio_id = ANY($4) ON CONFLICT (asset_id, date) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Date",
+        "Text",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3ea28c014fca320ea54cfcc57dea2c95be153e97f645f9cf9dbafbdc08b689f7"
+}

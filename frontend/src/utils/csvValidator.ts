@@ -1,4 +1,5 @@
 import type { ColumnMapping, CsvValidationRow } from '../types/csv';
+import { isinProblem } from './isinValidator';
 
 interface DateFormat {
   regex: RegExp;
@@ -364,6 +365,56 @@ function validateFee(
   return errors;
 }
 
+/**
+ * The venue cell, checked for the one thing this browser can know: ISO 10383 MICs are
+ * four alphanumerics. A missing venue is "the statement did not say", not an error.
+ *
+ * The server's table is the authority on which MICs it can resolve, so a well-formed code
+ * outside it is still refused there — but the shape check is what catches the common case
+ * this column actually holds in a broker export: an exchange *name* (`Frankfurt`,
+ * `NASDAQ`) or OpenFIGI's own code (`GY`). Sending one of those made the resolve preview
+ * answer `400` for the whole file, and every create answer `400` for its row, on a CSV that
+ * imported fine before the column was auto-detected.
+ */
+function validateExchange(
+  exchangeStr: string,
+  row: number
+): CsvValidationRow[] {
+  const errors: CsvValidationRow[] = [];
+  const trimmed = exchangeStr.trim();
+  if (!trimmed) {
+    return errors;
+  }
+  if (!/^[A-Za-z0-9]{4}$/.test(trimmed)) {
+    errors.push({
+      row,
+      field: 'exchange',
+      message: `Invalid exchange: "${trimmed}" is not an ISO 10383 MIC (four letters). Leave the Exchange column unmapped if the file does not carry one.`,
+    });
+  }
+  return errors;
+}
+
+function validateIsin(
+  isinStr: string,
+  row: number
+): CsvValidationRow[] {
+  const errors: CsvValidationRow[] = [];
+
+  const trimmed = isinStr.trim();
+  // A missing ISIN is "the statement did not say", not a refusal. A present-but-invalid
+  // ISIN would be refused by the write path with a 400, so it is flagged here instead.
+  if (!trimmed) {
+    return errors;
+  }
+
+  if (isinProblem(trimmed) !== null) {
+    errors.push({ row, field: 'isin', message: `Invalid ISIN: "${trimmed}"` });
+  }
+
+  return errors;
+}
+
 export interface ValidatedRow {
   row: number;
   date: string;
@@ -377,6 +428,13 @@ export interface ValidatedRow {
   quantity: string;
   price: string;
   fee: string;
+  /**
+   * The identifiers the resolution preview and the create path send. Both may be
+   * empty: a statement that never printed an ISIN or a venue is ordinary, and an
+   * empty value means "the statement did not say" rather than a validation error.
+   */
+  isin: string;
+  exchange: string;
   errors: CsvValidationRow[];
 }
 
@@ -412,6 +470,8 @@ export function validateCsvRow(
   const qtyRaw = getMapped('quantity') ?? '';
   const priceRaw = getMapped('price') ?? '';
   const feeRaw = getMapped('fee');
+  const isinRaw = getMapped('isin') ?? '';
+  const exchangeRaw = getMapped('exchange') ?? '';
 
   const allErrors: CsvValidationRow[] = [];
 
@@ -421,6 +481,8 @@ export function validateCsvRow(
   allErrors.push(...validateQuantity(qtyRaw, rowNum));
   allErrors.push(...validatePrice(priceRaw, rowNum));
   allErrors.push(...validateFee(feeRaw, rowNum));
+  allErrors.push(...validateIsin(isinRaw, rowNum));
+  allErrors.push(...validateExchange(exchangeRaw, rowNum));
 
   const upperType = typeRaw.trim().toUpperCase();
   const normalizedType: 'BUY' | 'SELL' | 'SPLIT' = (upperType === 'SELL' ? 'SELL' : upperType === 'SPLIT' ? 'SPLIT' : 'BUY');
@@ -440,6 +502,8 @@ export function validateCsvRow(
     quantity,
     price,
     fee: normalizedType === 'SPLIT' ? '0' : (parseDecimal(feeRaw ?? '0') ?? '0'),
+    isin: isinRaw.trim(),
+    exchange: exchangeRaw.trim(),
     errors: allErrors,
   };
 }

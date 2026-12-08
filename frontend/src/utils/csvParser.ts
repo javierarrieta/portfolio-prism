@@ -20,6 +20,8 @@ const FIELD_ALIASES: Record<string, CsvTransactionField> = {
   fee: 'fee',
   commission: 'fee',
   cost_base: 'fee',
+  isin: 'isin',
+  exchange: 'exchange',
 };
 
 export function detectColumns(headers: string[]): ColumnMapping {

@@ -72,7 +72,7 @@ fn a_type_outside_the_set_is_refused_and_named() {
 
 #[test]
 fn the_enum_and_the_bundle_constant_are_the_same_set() {
-    // The drift this pins: `KNOWN_TRANSACTION_TYPES` feeds `docs/backup-schema/v1.json`,
+    // The drift this pins: `KNOWN_TRANSACTION_TYPES` feeds `docs/backup-schema/v2.json`,
     // so a variant added here and not there yields a bundle the writer emits and the
     // reader rejects — a failure that only appears on restore, which is the worst possible
     // moment to discover a schema disagreement.

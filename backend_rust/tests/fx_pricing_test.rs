@@ -2,38 +2,36 @@
 //! missing rate is an error rather than a silent zero.
 //!
 //! These tests are hermetic — no network, ever. The seeded FX rows are what make
-//! that possible (`EURUSD=X` for the rate tests, `USDEUR=X` for the engine test):
-//! the new `get_rate` consults the database before the provider, so a seeded window
-//! answers with no outbound call at all.
+//! that possible (`EUR`→`USD` for the rate tests, `USD`→`EUR` for the engine test),
+//! in `fx_rates` and keyed by currency codes: `get_rate` consults the database before
+//! the provider, so a seeded window answers with no outbound call at all. The provider's
+//! ticker (`EURUSD=X`) is what the URL is built from; it is not a key anywhere.
 
 mod common;
 
 use common::{
     db_with_user,
     offline_pricing_service,
+    seed_asset,
     seed_asset_currency,
     seed_portfolio,
+    seed_price,
+    seed_rate,
     seed_transaction_at,
+    MockYahoo,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use backend_rust::db::DbPool;
 use std::str::FromStr;
 
-use backend_rust::services::currency_service::{no_rate_error, PricingError};
+use backend_rust::services::currency_service::{no_rate_error, CurrencyService, PricingError};
 
-async fn seed_pair(pool: &DbPool, symbol: &str, rows: &[(&str, &str)]) {
-    for (date, price) in rows {
-        sqlx::query(
-            "INSERT INTO historical_prices (symbol, date, close_price) VALUES ($1, $2, $3)
-                 ON CONFLICT(symbol, date) DO UPDATE SET close_price = excluded.close_price",
-        )
-        .bind(symbol)
-        .bind(NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap())
-        .bind(*price)
-        .execute(pool)
-        .await
-        .unwrap();
+/// A pair's closes, seeded the way `fx_rates` holds them: currency codes on the key,
+/// never the provider's ticker.
+async fn seed_pair(pool: &DbPool, from: &str, to: &str, rows: &[(&str, &str)]) {
+    for (date, rate) in rows {
+        seed_rate(pool, from, to, day(date), rate).await;
     }
 }
 
@@ -45,6 +43,10 @@ fn ts(date: &str) -> DateTime<Utc> {
         .and_utc()
 }
 
+fn day(date: &str) -> NaiveDate {
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap()
+}
+
 fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
 }
@@ -53,7 +55,7 @@ fn dec(s: &str) -> Decimal {
 async fn get_rate_returns_the_seeded_past_dated_rate() {
     let (pool, _) = db_with_user("get_rate_returns_the_seeded_past_dated_rate").await;
     // A Friday close and nothing after it: the Saturday request must resolve to it.
-    seed_pair(&pool, "EURUSD=X", &[("2024-03-07", "0.9100"), ("2024-03-08", "0.9125")]).await;
+    seed_pair(&pool, "EUR", "USD", &[("2024-03-07", "0.9100"), ("2024-03-08", "0.9125")]).await;
 
     let svc = offline_pricing_service();
     let got = svc.get_rate("EUR", "USD", ts("2024-03-09"), &pool).await.unwrap();
@@ -77,7 +79,8 @@ async fn get_rate_does_not_return_todays_rate_for_a_past_date() {
     let (pool, _) = db_with_user("get_rate_does_not_return_todays_rate_for_a_past_date").await;
     seed_pair(
         &pool,
-        "EURUSD=X",
+        "EUR",
+        "USD",
         &[("2024-03-28", "0.9125"), ("2026-11-09", "1.1000")],
     )
     .await;
@@ -87,6 +90,109 @@ async fn get_rate_does_not_return_todays_rate_for_a_past_date() {
 
     assert_eq!(got.rate, dec("0.9125"), "a past date must not pick up the latest close");
     assert_eq!(got.date_used, NaiveDate::parse_from_str("2024-03-28", "%Y-%m-%d").unwrap());
+}
+
+#[tokio::test]
+async fn a_pair_rate_is_read_from_fx_rates_and_asset_prices_is_not_a_fallback() {
+    // The two halves of the FX read path move together or not at all. With `rate_from_db` on
+    // `fx_rates` and `get_rate`'s provider tail still writing the symbol-keyed table, a date
+    // within `PRICE_WINDOW_FRESH_DAYS` of the snapshot's newest row was answered with the
+    // OLDER close, and a restated close never reached the reader — wrong numbers, not misses.
+    //
+    // The provider here is the offline 404, so it could not have produced the first answer:
+    // what answers it is the row in `fx_rates`, keyed by the pair and not by the ticker.
+    let (pool, _) = db_with_user("a_pair_rate_is_read_from_fx_rates").await;
+    sqlx::query(
+        "INSERT INTO fx_rates (currency_from, currency_to, date, close_price)
+         VALUES ('EUR', 'USD', $1, $2)",
+    )
+    .bind(day("2024-03-29"))
+    .bind("1.0842")
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let svc = offline_pricing_service();
+    let got = svc.get_rate("EUR", "USD", ts("2024-03-31"), &pool).await.unwrap();
+    assert_eq!(got.rate, dec("1.0842"), "the pair close, read by currency codes");
+    assert_eq!(got.date_used, day("2024-03-29"), "a Sunday resolves to Friday's close");
+
+    // The neighbouring price table, holding the same number under an asset labelled like
+    // the pair. It must NOT answer: `fx_rates` is the pair's store, and a fallback to
+    // `asset_prices` (or to the symbol-keyed table `0009` dropped) would put the reader and
+    // the provider tail back on different tables. A fresh service, because the call above
+    // cached the pair and the cache would answer this date without touching any table.
+    let (asset_pool, user) = db_with_user("a_pair_rate_ignores_a_close_in_asset_prices").await;
+    let portfolio = seed_portfolio(&asset_pool, user, "pair", "USD").await;
+    let asset = seed_asset(&asset_pool, portfolio, "EURUSD=X", "a pair-shaped label").await;
+    seed_price(&asset_pool, asset, day("2024-03-29"), "1.0842").await;
+
+    let svc = offline_pricing_service();
+    let err = svc
+        .get_rate("EUR", "USD", ts("2024-03-31"), &asset_pool)
+        .await
+        .expect_err("a close in asset_prices is not a rate");
+    assert_eq!(
+        err.downcast_ref::<PricingError>(),
+        Some(&PricingError::NoData),
+        "the pair's store is fx_rates: no price table stands in for it, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn the_window_get_rate_fetches_is_written_to_fx_rates_and_nowhere_else() {
+    // The reader half is the test above; this is the writer half. Without it, putting
+    // the symbol-keyed tail back into `get_rate` leaves the suite green —
+    // the two halves of one read path pointing at different tables is exactly the defect this
+    // commit exists to prevent, and a doc comment is not a guard.
+    //
+    // The provider is the only possible source here: there is no `fx_rates` row, so
+    // `rate_from_db` cannot answer and the tail runs. What the tail fetches must land in
+    // `fx_rates` and nowhere else.
+    //
+    // An asset is seeded first so the second count can fail: `asset_prices.asset_id` is a
+    // foreign key, so a row written for a pair would have to name an asset that exists, and
+    // a count on an asset-less database is zero however the tail behaves.
+    let (pool, user) = db_with_user("the_window_get_rate_fetches_is_written_to_fx_rates").await;
+    let portfolio = seed_portfolio(&pool, user, "pair tail", "USD").await;
+    seed_asset(&pool, portfolio, "EURUSD=X", "a pair-shaped label").await;
+    let date = day("2024-03-29");
+    let stamp = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    // One timestamp and one close: a chart window with a single row, which the tail parses
+    // and upserts exactly as it would a year of them.
+    let chart = serde_json::json!({
+        "chart": {
+            "result": [{
+                "timestamp": [stamp],
+                "indicators": { "quote": [{ "close": [0.9125] }] }
+            }],
+            "error": serde_json::Value::Null
+        }
+    })
+    .to_string();
+    let yahoo = MockYahoo::serving([("EURUSD=X", chart.as_str())]);
+
+    let svc = CurrencyService::with_base_url(yahoo.base_url());
+    let got = svc.get_rate("EUR", "USD", ts("2024-03-29"), &pool).await.unwrap();
+    assert_eq!(got.rate, dec("0.9125"), "the fetched close answers");
+    assert_eq!(got.date_used, date, "dated by the close's own day");
+
+    let written: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fx_rates WHERE currency_from = 'EUR' AND currency_to = 'USD'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(written, 1, "the fetched pair window lands in fx_rates, keyed by the codes");
+
+    let asset_closes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM asset_prices")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        asset_closes, 0,
+        "the provider's ticker is a URL, not an asset: the tail must not invent a close for a pair"
+    );
 }
 
 #[tokio::test]
@@ -130,14 +236,15 @@ async fn engine_converts_a_past_dated_sell_at_the_dated_rate() {
     // live provider for `USDEUR=X` and stop being hermetic.
     seed_pair(
         &pool,
-        "USDEUR=X",
+        "USD",
+        "EUR",
         &[("2024-01-02", "0.8700"), ("2024-03-08", "0.9125"), (&today_str, "1.0000")],
     )
     .await;
     // The asset's own close, as the route-level caller would read it before calling
     // the engine. `calculate_lots` takes the current price as an argument, so this
     // row completes the fixture rather than being read by the assertion below.
-    seed_pair(&pool, "AAPL", &[(today_str.as_str(), "130.00")]).await;
+    seed_price(&pool, asset_id, today, "130.00").await;
 
     let txs = sqlx::query_as::<_, backend_rust::models::Transaction>(
         "SELECT * FROM transactions WHERE asset_id = $1",
@@ -192,7 +299,8 @@ async fn market_value_is_converted_at_the_valuation_date_not_the_last_transactio
     let today_str = today.format("%Y-%m-%d").to_string();
     seed_pair(
         &pool,
-        "USDEUR=X",
+        "USD",
+        "EUR",
         &[
             ("2024-01-02", "0.8700"),
             // The rate at the latest transaction date: 20 shares at 130 would mark at
@@ -269,17 +377,23 @@ async fn get_rate_short_circuits_a_case_difference() {
 async fn get_price_answers_from_the_database_without_the_provider() {
     // What is pinned here is existing behaviour now carried by the new `Result`:
     // `get_price` already read today's row before this change, so the point is that a
-    // seeded row answers with no outbound call and without an error. The endpoint
-    // whose order really changed was `get_historical_prices` — provider-first with a
-    // database fallback — and that half is pinned by
-    // performance_resolves_a_weekend_from_the_prior_weekday_close in
+    // seeded row answers with no outbound call and without an error. The row is the
+    // asset's own — `get_price` takes the asset first and asks the provider second, so a
+    // seeded close for today is what stops the request. The endpoint whose order really
+    // changed was `get_historical_prices` — provider-first with a database fallback — and
+    // that half is pinned by performance_resolves_a_weekend_from_the_prior_weekday_close in
     // tests/analytics_test.rs and by the freshness tests in the service's own unit
     // tests.
-    let (pool, _) = db_with_user("get_price_answers_from_the_database_without_the_provider").await;
+    let (pool, user) = db_with_user("get_price_answers_from_the_database_without_the_provider").await;
+    let port_id = seed_portfolio(&pool, user, "Seeded close", "USD").await;
+    let asset_id = seed_asset(&pool, port_id, "SEEDED", "Seeded").await;
     let today = chrono::Utc::now().date_naive();
-    seed_pair(&pool, "SEEDED", &[(today.format("%Y-%m-%d").to_string().as_str(), "42.0")]).await;
+    seed_price(&pool, asset_id, today, "42.0").await;
     let svc = offline_pricing_service();
-    assert_eq!(svc.get_price("SEEDED", None, &pool).await.unwrap(), dec("42.0"));
+    assert_eq!(
+        svc.get_price(asset_id, "SEEDED", None, &pool).await.unwrap(),
+        dec("42.0")
+    );
 }
 
 #[test]

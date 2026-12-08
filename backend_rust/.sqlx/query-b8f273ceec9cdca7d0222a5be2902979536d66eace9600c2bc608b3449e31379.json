@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source) VALUES ($1, 'yahoo', $2, 'isin+venue')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b8f273ceec9cdca7d0222a5be2902979536d66eace9600c2bc608b3449e31379"
+}

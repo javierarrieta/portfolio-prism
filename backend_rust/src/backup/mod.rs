@@ -23,7 +23,7 @@ pub const FORMAT_TAG: &str = "portfolio-prism-backup";
 /// literal, and `export::tests::the_written_schema_version_is_the_newest_accepted`
 /// fails if it is ever bumped on its own: a bundle this build writes must be a bundle
 /// this build can read back.
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// The schema versions this build accepts, oldest first.
 ///
@@ -31,13 +31,13 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 1;
 /// format change adds `v2.json`, adds the `v1 -> v2` upgrader, and *appends* `2` here.
 /// Replacing `1` with `2` would make every backup a user already downloaded
 /// unrestorable, and the newest-accepted check would still pass because it only looks
-/// at the newest — `accepted_versions_are_exactly_v1` is what fails if an old version
-/// disappears.
+/// at the newest — `accepted_versions_are_exactly_v1_and_v2` is what fails if an old
+/// version disappears.
 ///
-/// Written out rather than derived from `CURRENT_SCHEMA_VERSION`: `&[1,
-/// CURRENT_SCHEMA_VERSION]` is `[1, 1]` today, and a derived list is precisely how a
-/// bump would silently drop its predecessor.
-pub const ACCEPTED_VERSIONS: &[i64] = &[1];
+/// Written out rather than derived from `CURRENT_SCHEMA_VERSION`: a derived list has
+/// exactly one member, and a bump would silently drop its predecessor — which is the
+/// failure this list exists to prevent.
+pub const ACCEPTED_VERSIONS: &[i64] = &[1, 2];
 
 /// Application-level ceiling on an uploaded bundle, enforced **per route**: a
 /// handler opens its own stream with `data.open(MAX_BUNDLE_BYTES.bytes())` rather
@@ -70,17 +70,25 @@ pub const MAX_BUNDLE_ROWS: usize = 50_000;
 /// this rather than mutate the process environment.
 #[derive(Debug, Clone, Default)]
 pub struct BackupConfig {
-    /// Whether a restore may write the `prices` section. Off by default:
-    /// `historical_prices` has no `owner_id`, so writing it is a tenant writing
-    /// market data every other tenant's dated reports read.
+    /// Whether a restore may write the bundle's `prices` section. Off by default, and
+    /// the flag now means only what it says: a restore writes price history.
+    ///
+    /// It used to mean considerably more. `historical_prices` had no `owner_id`, so a
+    /// restore that wrote it was one tenant writing market data every other tenant's
+    /// dated reports read. Closes live in `asset_prices` now, keyed by `asset_id`, and
+    /// an asset is reached through `portfolio_id` and `portfolios.owner_id` — so the
+    /// rows a restore writes are transitively the caller's own. The flag stays because
+    /// turning a restore into a writer of history is still a choice an operator makes,
+    /// not a default: a bundle can fill a restored portfolio's chart with whatever
+    /// closes its author typed.
     pub allow_price_restore: bool,
 }
 
 impl BackupConfig {
     /// The only spellings that mean on, after trimming and lowercasing. One rule, so
     /// `from_env_with` and `main`'s warning cannot disagree about what the operator
-    /// wrote. Anything outside both accepted sets means off: this flag gates writes
-    /// to shared `historical_prices`, so it fails closed.
+    /// wrote. Anything outside both accepted sets means off: this flag decides whether
+    /// a restore writes price history, so it fails closed.
     pub fn is_on(raw: &str) -> bool {
         matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
     }
@@ -120,8 +128,9 @@ pub struct Bundle {
     /// RFC 3339 UTC, informational. Excluded from the round-trip equality test.
     pub created_at: String,
     pub portfolios: Vec<BundlePortfolio>,
-    /// Absent unless requested at export time. Flat, because price rows are
-    /// global and belong to no portfolio.
+    /// Absent unless requested at export time. Flat, because a close is keyed by the
+    /// asset's label rather than by a portfolio: one row per `(label, date)` is written to
+    /// every restored asset holding that label.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prices: Vec<BundlePrice>,
 }
@@ -160,6 +169,9 @@ pub struct BundleAsset {
     pub sector: Option<String>,
     pub currency: String,
     pub isin: Option<String>,
+    /// ISO 10383 MIC, uppercase. `v2` added it: a venue that does not survive a bundle is
+    /// not an identity, and a bundle is this app's documented recovery path.
+    pub exchange: Option<String>,
     pub transactions: Vec<BundleTransaction>,
 }
 
@@ -181,8 +193,14 @@ pub struct BundleTransaction {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundlePrice {
+    // The asset's label, not a database id and not necessarily the spelling the provider
+    // was asked for: export writes the label of the asset the close belongs to, and
+    // restore looks that label up among the assets it is creating. A plain comment and
+    // not a doc comment, because schemars writes `///` into the published schema and this
+    // field's wording is not worth moving `docs/backup-schema/v2.json` for.
     pub symbol: String,
-    /// `YYYY-MM-DD`, matching `models::HistoricalPrice::date`.
+    /// `YYYY-MM-DD`, matching the `DATE` column the close is stored in
+    /// (`asset_prices.date`).
     pub date: String,
     pub close_price: String,
 }
@@ -245,20 +263,54 @@ fn transaction_type_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Sc
     enumerated_string(KNOWN_TRANSACTION_TYPES)
 }
 
+/// Every label the bundle holds, with the number of assets holding it: a `prices[]`
+/// row is written once per asset whose label matches, so this map is the multiplier
+/// that turns the file's price rows into the rows a restore writes.
+///
+/// Labels are folded with `to_uppercase`, which is the fold [`validate`] uses for the
+/// per-portfolio duplicate rule and the fold `restore` applies in SQL
+/// (`upper(a.symbol) = upper($1)`). It is at least as aggressive as Postgres's `upper()`
+/// in the `C` locale, so a non-ASCII label can only make this count *higher* than the
+/// rows `apply` writes — the safe direction for a ceiling.
+pub fn label_fan_out(bundle: &Bundle) -> std::collections::HashMap<String, usize> {
+    let mut held: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for asset in bundle.portfolios.iter().flat_map(|p| &p.assets) {
+        *held.entry(asset.symbol.to_uppercase()).or_insert(0) += 1;
+    }
+    held
+}
+
 /// Total rows a restore has to write for this bundle, against `MAX_BUNDLE_ROWS`.
 ///
 /// Price rows are included because a restore inserts them too, in the same
-/// transaction as everything else. A cap that counted only the caller's own rows
-/// would let a bundle under it carry ~120k single-row `INSERT`s into
-/// `historical_prices` — enough to hold one pool connection, and the row locks those
-/// inserts take, for the whole of one long transaction while every other request waits
-/// for a connection. The ceiling is a promise about how much work one restore may do,
-/// so it counts every row the restore writes.
+/// transaction as everything else — and because one price row is **not** one row.
+/// `restore::apply` inserts it once for every asset in the bundle whose label matches
+/// (`WHERE upper(a.symbol) = upper($1) AND a.portfolio_id = ANY($4)`), so the price term
+/// here is that fan-out and not `bundle.prices.len()`.
+///
+/// Counting the file's rows instead bounds nothing that matters: 5,000 portfolios each
+/// holding one asset labelled `AAA`, plus 45,000 distinct `(AAA, date)` closes, is a
+/// bundle of 50,000 rows — exactly at the cap — that writes 225,000,000 `asset_prices`
+/// rows inside one `SERIALIZABLE` transaction, holding the connection and the row locks
+/// for the whole of it. That is the exhaustion the ceiling exists to prevent, reached by
+/// arithmetic the flat count did not do. A price row no asset in the bundle holds counts
+/// zero here, which is exactly what `apply` writes for it.
 pub fn row_count(bundle: &Bundle) -> usize {
     let owned: usize = bundle.portfolios.iter().fold(0usize, |acc, p| {
         acc + 1 + p.assets.iter().fold(0usize, |a, ast| a + 1 + ast.transactions.len())
     });
-    owned + bundle.prices.len()
+    if bundle.prices.is_empty() {
+        return owned;
+    }
+    // One map for the whole bundle: comparing every price row against every asset would
+    // make the *check* quadratic on the bundles it exists to refuse.
+    let fan_out = label_fan_out(bundle);
+    let prices: usize = bundle
+        .prices
+        .iter()
+        .map(|p| fan_out.get(&p.symbol.to_uppercase()).copied().unwrap_or(0))
+        .sum();
+    owned + prices
 }
 
 /// One reason a bundle is not usable, addressed by bundle path rather than by
@@ -334,15 +386,27 @@ pub fn parse_and_validate(raw: &[u8]) -> Result<Bundle, BundleError> {
         ));
     }
 
-    let bundle: Bundle = serde_json::from_slice(raw)
+    // Read as a `Value` first, because the version has to be known before the current
+    // structs claim the input: a `v1` bundle is a `v1` bundle, and upgrading it is a
+    // step `upgrade_to_current` performs, not a side effect of an `Option` field
+    // deserialising to `None`.
+    let value: serde_json::Value = serde_json::from_slice(raw)
         .map_err(|e| BundleError::Unparseable(e.to_string()))?;
 
-    if bundle.format != FORMAT_TAG {
+    if value.get("format").and_then(|f| f.as_str()) != Some(FORMAT_TAG) {
         return Err(BundleError::NotABundle);
     }
-    if !ACCEPTED_VERSIONS.contains(&bundle.schema_version) {
-        return Err(BundleError::UnsupportedVersion { found: bundle.schema_version });
+    let Some(version) = value.get("schema_version").and_then(|v| v.as_i64()) else {
+        return Err(BundleError::Unparseable(
+            "`schema_version` is missing or is not an integer".to_string(),
+        ));
+    };
+    if !ACCEPTED_VERSIONS.contains(&version) {
+        return Err(BundleError::UnsupportedVersion { found: version });
     }
+
+    let bundle: Bundle = serde_json::from_value(upgrade_to_current(value, version))
+        .map_err(|e| BundleError::Unparseable(e.to_string()))?;
 
     let (errors, more) = collect(&bundle);
     if errors.is_empty() {
@@ -350,6 +414,19 @@ pub fn parse_and_validate(raw: &[u8]) -> Result<Bundle, BundleError> {
     } else {
         Err(BundleError::Invalid(errors, more))
     }
+}
+
+/// The upgrade seam. A `v1` bundle deserialises into the current structs unchanged,
+/// because `exchange` is nullable — but the dispatch must exist and be called, or the
+/// first real upgrade has nowhere to go (`restore.rs`'s `apply` says exactly this).
+/// It also rewrites `schema_version`, so what the restore reports and logs is the
+/// shape it is applying rather than the one the file arrived in.
+fn upgrade_to_current(mut value: serde_json::Value, from: i64) -> serde_json::Value {
+    if from < 2 {
+        // v1 -> v2: nothing to move. The venue did not exist, so it stays null.
+        value["schema_version"] = serde_json::json!(2);
+    }
+    value
 }
 
 /// Append one error, unless the report is already at its cap — in which case set
@@ -457,6 +534,21 @@ fn collect(bundle: &Bundle) -> (Vec<ValidationError>, bool) {
             }
             if a.currency.len() != 3 {
                 push(format!("{ap}.currency"), format!("{:?} is not a 3-letter currency code", a.currency));
+            }
+            // The venue is an ISO 10383 MIC, and `assets.exchange`'s CHECK stores only
+            // the uppercase spelling (`exchange IS NULL OR exchange = upper(exchange)`).
+            // Refusing a lowercase or unknown value here is what keeps a hand-edited
+            // bundle from reaching that CHECK as a `500`: a bad upload is a `422` with a
+            // path. The column is `TEXT` with no membership check, so the MIC table
+            // (`services::identity`) is the only venue vocabulary there is.
+            if let Some(mic) = &a.exchange
+                && (mic != &mic.to_ascii_uppercase()
+                    || !crate::services::identity::validate_mic(mic))
+            {
+                push(
+                    format!("{ap}.exchange"),
+                    format!("{mic:?} is not an uppercase ISO 10383 MIC"),
+                );
             }
             // A let-chain rather than two nested `if`s: clippy's
             // `collapsible_if` rejects the nested form on this toolchain.
@@ -598,8 +690,8 @@ mod tests {
         }
     }
 
-    /// The flag gates writes to shared `historical_prices`, so the accepted set
-    /// matters: an operator who writes `on` or `enabled` is told off by `main`, and
+    /// The flag gates writes to a restored portfolio's price history, so the accepted
+    /// set matters: an operator who writes `on` or `enabled` is told off by `main`, and
     /// the parse itself must stay the single source of that rule.
     #[test]
     fn price_restore_is_on_only_for_the_accepted_spellings() {
@@ -673,8 +765,8 @@ mod tests {
     }
 
     #[test]
-    fn accepted_versions_are_exactly_v1() {
-        assert_eq!(ACCEPTED_VERSIONS, &[1]);
+    fn accepted_versions_are_exactly_v1_and_v2() {
+        assert_eq!(ACCEPTED_VERSIONS, &[1, 2]);
         assert_eq!(FORMAT_TAG, "portfolio-prism-backup");
     }
 
@@ -695,6 +787,7 @@ mod tests {
                     sector: None,
                     currency: "USD".into(),
                     isin: None,
+                    exchange: None,
                     transactions: vec![BundleTransaction {
                         r#type: "BUY".into(),
                         quantity: "1".into(),
@@ -711,6 +804,7 @@ mod tests {
                     sector: None,
                     currency: "USD".into(),
                     isin: None,
+                    exchange: None,
                     transactions: vec![],
                 },
             ],
@@ -719,11 +813,10 @@ mod tests {
         assert_eq!(row_count(&b), 4);
     }
 
-    /// The rows a restore writes into `historical_prices` count toward the same
-    /// ceiling as the caller's own rows. Excluding them is what let a bundle under the
-    /// cap drive ~120k single-row `INSERT`s inside one transaction — long enough to
-    /// hold that connection and the locks those rows take while every concurrent
-    /// request waited for a connection.
+    /// The rows a restore writes into `asset_prices` count toward the same ceiling as
+    /// the caller's own rows. Excluding them is what let a bundle under the cap drive
+    /// ~120k `INSERT`s inside one transaction — long enough to hold that connection and
+    /// the locks those rows take while every concurrent request waited for a connection.
     #[test]
     fn price_rows_count_toward_the_row_ceiling() {
         let mut b = bundle(vec![port("p1", vec![asset("a1", vec![])])]);
@@ -774,6 +867,49 @@ mod tests {
         assert!(
             errs.iter().any(|e| e.reason.contains("row limit")),
             "one row over the ceiling must name it: {errs:?}"
+        );
+    }
+
+    /// The ceiling counts what a **fan-out** writes, not what the file holds. This is
+    /// the bundle the flat count let through: 5,000 portfolios each holding one asset
+    /// labelled `AAA`, and 40,000 `(AAA, date)` closes — 50,000 bundle rows,
+    /// exactly at the cap, and 200,000,000 `asset_prices` rows to write inside one
+    /// `SERIALIZABLE` transaction. `validate` must refuse it on the way in.
+    #[test]
+    fn a_price_section_that_fans_out_over_the_cap_is_refused() {
+        let portfolios: Vec<BundlePortfolio> = (0..5_000)
+            .map(|i| port(&format!("p{i}"), vec![asset_sym(&format!("a{i}"), "AAA")]))
+            .collect();
+        let mut b = bundle(portfolios);
+        let owned = row_count(&b);
+        assert_eq!(owned, 10_000, "5,000 portfolios + 5,000 assets");
+
+        b.prices = (0..MAX_BUNDLE_ROWS - owned)
+            .map(|i| BundlePrice {
+                symbol: "AAA".into(),
+                date: format!("2024-{:02}-{:02}", (i % 12) + 1, (i % 28) + 1),
+                close_price: "1".into(),
+            })
+            .collect();
+
+        // The arithmetic the old price term did, stated out loud: it lands exactly on
+        // the ceiling, so this bundle passed validation and then wrote 5,000 rows per
+        // price row.
+        assert_eq!(
+            owned + b.prices.len(),
+            MAX_BUNDLE_ROWS,
+            "the flat count is exactly at the cap, so it would have been accepted"
+        );
+        assert_eq!(
+            row_count(&b),
+            owned + b.prices.len() * 5_000,
+            "every price row is written once per asset holding `AAA`"
+        );
+
+        let errs = validate(&b);
+        assert!(
+            errs.iter().any(|e| e.reason.contains("row limit")),
+            "a fan-out over the ceiling must be refused by validation: {errs:?}"
         );
     }
 
@@ -833,6 +969,7 @@ mod tests {
             sector: None,
             currency: "USD".into(),
             isin: None,
+            exchange: None,
             transactions: txs,
         }
     }
@@ -955,6 +1092,30 @@ mod tests {
         // bug this constant now fixes.
         assert_eq!(KNOWN_ASSET_TYPES, ["STOCK", "CRYPTO", "ETF", "MUTUAL_FUND"]);
         assert_eq!(KNOWN_TRANSACTION_TYPES, ["BUY", "SELL", "SPLIT"]);
+    }
+
+    /// The venue has a vocabulary and a spelling, and `assets.exchange` enforces the
+    /// spelling with a `CHECK`. `collect` refuses both mistakes by path so an upload is
+    /// a `422` rather than a `500` from the constraint, and names the value it refused.
+    #[test]
+    fn a_venue_must_be_an_uppercase_known_mic() {
+        let with_mic = |mic: Option<&str>| {
+            let mut a = asset("a1", vec![]);
+            a.exchange = mic.map(str::to_string);
+            validate(&bundle(vec![port("p1", vec![a])]))
+        };
+
+        assert_eq!(with_mic(None), Vec::<ValidationError>::new(), "no venue is legal");
+        assert_eq!(with_mic(Some("XETR")), Vec::<ValidationError>::new());
+        for bad in ["xetr", "Xetr", "ZZZZ", ""] {
+            let errs = with_mic(Some(bad));
+            assert_eq!(errs.len(), 1, "{bad:?} -> {errs:?}");
+            assert_eq!(errs[0].path, "portfolios[0].assets[0].exchange");
+            assert!(
+                errs[0].reason.contains(&format!("{bad:?}")),
+                "the refused value is named: {errs:?}"
+            );
+        }
     }
 
     /// A SPLIT is a ratio, and the ordinary write path refuses one whose quantity or
@@ -1101,10 +1262,10 @@ mod tests {
     fn a_newer_schema_version_is_refused_naming_the_accepted_set() {
         // Review Focus #2.
         let mut b = bundle(vec![port("p1", vec![])]);
-        b.schema_version = 2;
+        b.schema_version = 3;
         let raw = serde_json::to_vec(&b).unwrap();
         match parse_and_validate(&raw) {
-            Err(BundleError::UnsupportedVersion { found: 2 }) => {}
+            Err(BundleError::UnsupportedVersion { found: 3 }) => {}
             other => panic!("expected UnsupportedVersion, got {other:?}"),
         }
     }

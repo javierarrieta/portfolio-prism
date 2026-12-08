@@ -11,6 +11,9 @@ export interface paths {
   "/api/assets/lookup": {
     get: operations["lookup_isin"];
   };
+  "/api/assets/resolve-identity": {
+    post: operations["resolve_identity"];
+  };
   "/api/backup/capabilities": {
     get: operations["capabilities"];
   };
@@ -170,6 +173,7 @@ export interface components {
     Asset: {
       asset_type: string;
       currency: string;
+      exchange?: string | null;
       /** Format: int64 */
       id: number;
       isin?: string | null;
@@ -182,6 +186,8 @@ export interface components {
     AssetCreate: {
       asset_type: string;
       currency: string;
+      /** @description ISO 10383 MIC, stored uppercase. Empty means "the statement did not say". */
+      exchange?: string;
       isin?: string;
       name: string;
       sector?: string | null;
@@ -200,13 +206,23 @@ export interface components {
       transaction_ids: number[];
     };
     AssetLookupResult: {
-      asset_type: string;
-      name: string;
-      symbol: string;
+      asset_type?: string | null;
+      /** @description Empty when there is exactly one listing. */
+      candidates: components["schemas"]["LookupCandidate"][];
+      name?: string | null;
+      /** @description Null when the ISIN maps to more than one listing: the caller picks from `candidates`. */
+      symbol?: string | null;
     };
     AssetOut: {
       asset_type: string;
       currency: string;
+      /**
+       * @description ISO 10383 MIC, uppercase. `None` when the statement did not say. Added with the
+       * venue edit: without it the value a user chose in the importer's picker is stored but
+       * can never be read back, and `AssetUpdate`'s "absent means unchanged" is unusable by
+       * a client that cannot see the current value.
+       */
+      exchange?: string | null;
       /** Format: int64 */
       id: number;
       isin?: string | null;
@@ -216,6 +232,12 @@ export interface components {
       sector?: string | null;
       symbol: string;
       transactions: components["schemas"]["TransactionOut"][];
+      /**
+       * @description Advisory notes the write path collected (for example, "the provider does not
+       * know this symbol"). Never an error: an import proceeds when a third party is
+       * having a bad minute, so the warning is the whole output.
+       */
+      warnings?: string[];
     };
     AssetTaxSummary: {
       asset_type: string;
@@ -267,6 +289,13 @@ export interface components {
     };
     AssetUpdate: {
       currency: string;
+      exchange?: string | null;
+      /**
+       * @description Optional: an absent field means "unchanged", which is why these are `Option` and
+       * `currency` is not. `symbol` is deliberately absent — the bundle is label-keyed, so a
+       * rename changes how a future restore matches price rows (§7).
+       */
+      isin?: string | null;
     };
     /**
      * @description One row of the list. No payload and no preview: the list is a menu, and the detail route
@@ -295,6 +324,16 @@ export interface components {
       /** Format: int64 */
       transaction_count: number;
     };
+    CandidateDto: {
+      exch_code: string;
+      /**
+       * @description The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or
+       * more than one venue. The create path sends `mic`, never `exch_code`.
+       */
+      mic?: string | null;
+      name: string;
+      provider_symbol: string;
+    };
     /**
      * @description The one body every failure returns. Validation failures carry an empty pair of lists
      * and name the offending parameter in `error`; a pricing failure populates them.
@@ -307,6 +346,49 @@ export interface components {
       missing_rates: components["schemas"]["MissingRate"][];
       missing_rates_total: number;
       retryable: boolean;
+    };
+    ItemRequestDto: {
+      /** @description The caller's own row label, echoed back verbatim. Opaque to the server. */
+      client_ref: string;
+      /** @description ISO 10383 MIC. Empty means the statement did not say. */
+      exchange?: string;
+      isin?: string;
+    };
+    ItemResultDto: {
+      candidates: components["schemas"]["CandidateDto"][];
+      client_ref: string;
+      kind: string;
+      name?: string | null;
+      provider_symbol?: string | null;
+      /** Format: int64 */
+      retry_after_seconds?: number | null;
+      rule?: string | null;
+      security_type?: string | null;
+      ticker?: string | null;
+    };
+    /**
+     * @description One listing an ISIN maps to, in the provider's own spelling.
+     *
+     * This is what the resolver found, carried to the caller rather than reduced to one row.
+     * `provider_symbol` is the venue-dialect ticker (`VWCE.DE`) and `exch_code` the provider's
+     * exchange code, so a caller that shows the list shows two listings apart even when their
+     * names are identical — which for a fund quoted in six venues they are.
+     *
+     * `mic` is the field a caller acts on. `exch_code` is OpenFIGI's own spelling and
+     * `AssetCreate.exchange` refuses it with a 400 (`normalise_mic` wants an ISO 10383 MIC), so
+     * without `mic` this route would hand out a listing the caller cannot create. The two
+     * candidate surfaces — here and `POST /api/assets/resolve-identity` — carry the same three
+     * venue fields for that reason; a picker pointed at either can send the same payload.
+     */
+    LookupCandidate: {
+      exch_code: string;
+      /**
+       * @description The ISO 10383 MIC for `exch_code`, or `null` when the provider's code names zero or
+       * more than one venue. The create path sends `mic`, never `exch_code`.
+       */
+      mic?: string | null;
+      name: string;
+      provider_symbol: string;
     };
     /**
      * @description One row per buy lot consumed by one sell. `buy_price` and `unit_cost` are
@@ -502,6 +584,15 @@ export interface components {
       realized_cumulative: string;
       realized_in_window: string;
       unrealized_at_end: string;
+    };
+    ResolveRequest: {
+      items: components["schemas"]["ItemRequestDto"][];
+    };
+    ResolveResponse: {
+      items: components["schemas"]["ItemResultDto"][];
+      provider_status: string;
+      resolved: number;
+      unverified: number;
     };
     RevokedCount: {
       /**
@@ -768,7 +859,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Asset metadata resolved from ISIN */
+      /** @description Asset metadata resolved from the ISIN. When the ISIN maps to several listings, `symbol`, `name` and `asset_type` are null and `candidates` lists them for the caller to choose from */
       200: {
         content: {
           "application/json": components["schemas"]["AssetLookupResult"];
@@ -782,8 +873,43 @@ export interface operations {
       401: {
         content: never;
       };
-      /** @description ISIN not found */
+      /** @description ISIN not found at either provider */
       404: {
+        content: never;
+      };
+    };
+  };
+  resolve_identity: {
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ResolveRequest"];
+      };
+    };
+    responses: {
+      /** @description One outcome per row, in the order sent. A provider failure is per item: `provider_status` says whether any row is unverified and why */
+      200: {
+        content: {
+          "application/json": components["schemas"]["ResolveResponse"];
+        };
+      };
+      /** @description A row's `exchange` is not a MIC; the body names the row */
+      400: {
+        content: never;
+      };
+      /** @description Not authenticated */
+      401: {
+        content: never;
+      };
+      /** @description More than 100 items; the body names the cap */
+      422: {
+        content: never;
+      };
+      /** @description The caller's preview budget is spent; `Retry-After` says for how long */
+      429: {
+        content: never;
+      };
+      /** @description The identity table could not be read */
+      500: {
         content: never;
       };
     };
@@ -812,7 +938,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The bundle; see docs/backup-schema/v1.json for its shape */
+      /** @description The bundle; see docs/backup-schema/v2.json for its shape */
       200: {
         content: {
           "application/json": unknown;
@@ -1285,12 +1411,20 @@ export interface operations {
           "application/json": components["schemas"]["AssetOut"];
         };
       };
+      /** @description The ISIN is malformed, or the venue is not a MIC this deployment knows. Nothing was written. */
+      400: {
+        content: never;
+      };
       /** @description Not authenticated */
       401: {
         content: never;
       };
       /** @description Asset not found */
       404: {
+        content: never;
+      };
+      /** @description Another asset in this portfolio already carries this ISIN. Nothing was written. */
+      409: {
         content: never;
       };
     };

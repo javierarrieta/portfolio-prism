@@ -1,11 +1,12 @@
 //! The dated tax report: the payload's typing, the three reconciliation equalities and
 //! the failure contract.
 //!
-//! Hermetic by construction, like `fx_pricing_test.rs`: every price and rate a test here
-//! needs is seeded into `historical_prices`, and the pricing layer reads the database
-//! before the provider. The two payload tests below need no price and no rate at all —
-//! they never open a database; `mod common` arrived with the first test that seeds one
-//! (Task 4), which is also what retires the dead-code warnings on its helpers.
+//! Hermetic by construction, like `fx_pricing_test.rs`: every close a test here needs is
+//! seeded into `asset_prices` for the asset that holds it, and every rate into `fx_rates` by
+//! currency pair, and the pricing layer reads the database before the provider. The two
+//! payload tests below need no price and no rate at all — they never open a database;
+//! `mod common` arrived with the first test that seeds one (Task 4), which is also what retires
+//! the dead-code warnings on its helpers.
 
 mod common;
 
@@ -49,6 +50,7 @@ fn fixture_asset() -> Asset {
         sector: None,
         currency: "USD".to_string(),
         isin: None,
+        exchange: None,
     }
 }
 
@@ -270,8 +272,8 @@ async fn fixture(pool: &DbPool, user: i64, through: &str) -> (i64, i64, i64) {
     common::seed_transaction_at(pool, sold, "SELL", 10.0, 140.0, 0.0, "2024-06-25T00:00:00Z").await;
     common::seed_transaction_at(pool, held, "BUY", 50.0, 200.0, 0.0, "2024-02-01T00:00:00Z").await;
 
-    common::seed_daily_prices(pool, "SOLDIT", "2024-01-01", through, "110.0").await;
-    common::seed_daily_prices(pool, "HELDIT", "2024-02-01", through, "220.0").await;
+    common::seed_daily_prices(pool, sold, "2024-01-01", through, "110.0").await;
+    common::seed_daily_prices(pool, held, "2024-02-01", through, "220.0").await;
     // No split is seeded, so this only has to keep `sync_splits_for_asset` on its cache
     // path for the undated call.
     seed_split_sync(pool, sold).await;
@@ -553,7 +555,7 @@ async fn the_window_selects_the_sells_but_not_the_lots_behind_them() {
 /// so every rate lookup the dated route makes answers from the database.
 ///
 /// The rate rows are the load-bearing detail. `get_rate` answers from
-/// `historical_prices` only when the newest stored row is within `PRICE_WINDOW_FRESH_DAYS`
+/// `fx_rates` only when the newest stored row is within `PRICE_WINDOW_FRESH_DAYS`
 /// of the date asked for (`stored_window_is_fresh`), so every date that needs a
 /// rate — the buy's, the sell's and the valuation date — must have a row within four
 /// days of it, or the call reaches Yahoo and the test stops being hermetic. The newest
@@ -571,16 +573,17 @@ async fn fx_fixture(pool: &DbPool, user: i64) -> (i64, i64) {
 
     // USD -> EUR closes: 0.8700 on the buy date, 0.9125 on the sell date, 0.9000 on the
     // last row before `to`. All three are inside `FX_LOOKBACK_DAYS` of the end date, so
-    // the route's pair prefetch (`get_historical_prices` over the whole span) answers
-    // from the database too.
-    common::seed_price(pool, "USDEUR=X", day("2024-01-02"), "0.8700").await;
-    common::seed_price(pool, "USDEUR=X", day("2024-03-08"), "0.9125").await;
-    common::seed_price(pool, "USDEUR=X", day("2024-03-28"), "0.9000").await;
+    // the route's pair prefetch (`get_historical_rates` over the whole span) answers
+    // from the database too. Seeded by currency codes, the way `fx_rates` holds a pair:
+    // `USDEUR=X` is a URL, not a key, and nothing reads it as one any more.
+    common::seed_rate(pool, "USD", "EUR", day("2024-01-02"), "0.8700").await;
+    common::seed_rate(pool, "USD", "EUR", day("2024-03-08"), "0.9125").await;
+    common::seed_rate(pool, "USD", "EUR", day("2024-03-28"), "0.9000").await;
 
     // The asset's own close, dated 2024-03-29 rather than 2024-03-28 on purpose: the
     // price date and the rate date deliberately differ, so a cell wired from the other
     // one fails. `resolve_close` only needs the newest row within 4 days of `to`.
-    common::seed_price(pool, "AAPL", day("2024-03-29"), "130.0").await;
+    common::seed_price(pool, asset, day("2024-03-29"), "130.0").await;
 
     (port_id, asset)
 }
@@ -920,12 +923,13 @@ async fn an_unpriceable_symbol_is_a_422_that_names_the_symbol() {
 async fn a_missing_fx_pair_is_a_422_that_names_the_pair_not_a_symbol() {
     // The pair is prefetched before the asset's own close, so a missing rate has to be
     // reported as a rate and must not arrive dressed as a missing price. The asset's
-    // close is seeded to prove the ordering: the price is there, the rate is not.
+    // The asset's close is seeded to prove the ordering: the price is there, the rate is
+    // not.
     let (pool, user) = db_with_user("a_missing_fx_pair_is_a_422_that_names_the_pair_not_a_symbol").await;
     let port_id = common::seed_portfolio(&pool, user, "FX Missing", "EUR").await;
     let asset = common::seed_asset_currency(&pool, port_id, "AAPL", "Apple", "USD").await;
     common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
-    common::seed_price(&pool, "AAPL", day("2024-03-29"), "130.0").await;
+    common::seed_price(&pool, asset, day("2024-03-29"), "130.0").await;
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
 
     let resp = client
@@ -1121,7 +1125,7 @@ async fn an_unreachable_rate_does_not_turn_a_missing_price_into_a_missing_rate()
     let port_id = common::seed_portfolio(&pool, user, "Probe", "EUR").await;
     let asset = common::seed_asset_currency(&pool, port_id, "PROBE", "Probe Corp", "USD").await;
     common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
-    common::seed_price(&pool, "USDEUR=X", day("2024-06-28"), "0.9000").await;
+    common::seed_rate(&pool, "USD", "EUR", day("2024-06-28"), "0.9000").await;
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
 
     let resp = client
@@ -1233,7 +1237,7 @@ async fn a_probe_that_meets_an_outage_is_still_a_503() {
     // The pair is fresh at the window end, so the prefetch answers from the database and
     // no request happens before the probe. Nothing is stored near the transaction date, so
     // the probe's per-transaction `get_rate` goes outbound -- into the outage.
-    common::seed_price(&pool, "USDEUR=X", day("2024-06-28"), "0.9000").await;
+    common::seed_rate(&pool, "USD", "EUR", day("2024-06-28"), "0.9000").await;
     let yahoo = MockYahoo::serving_with_miss_overrides([], [
         (
             "USDEUR=X",
@@ -1258,4 +1262,176 @@ async fn a_probe_that_meets_an_outage_is_still_a_503() {
         body["missing_prices"].as_array().unwrap().is_empty(),
         "an outage names no symbol; nothing was answered about any symbol"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The price call site asks for the resolved symbol (slice 1b, §5.4)
+// ---------------------------------------------------------------------------
+//
+// The *stored* close belongs to the asset: `asset_prices` is keyed by `asset_id`, so an
+// instrument has one history however many spellings name it, and the report reads it without
+// looking at a symbol at all. The *provider* is still asked for a spelling — the resolved one
+// when the asset has an identity row, the label when it does not — and that is the only place
+// a symbol still decides anything. So the three tests here keep the pair apart rather than a
+// key: the resolved one pins that a resolution does not change what the response names (and
+// that the asset's own close is the one read), the unresolved one is the fallback, and the
+// undated one is the same rule on the other endpoint. Until slice 2 gives an asset an ISIN, an
+// asset with no identity row is every CSV-imported asset, so the fallback is the ordinary
+// path, not an edge case.
+//
+// Which spelling is handed *to the provider* is asserted elsewhere, because no fixture can
+// show it any more: `scripts/check_no_symbol_pricing.sh` reads the argument at every call site
+// in `src/`, and `analytics_test::the_current_price_backfill_asks_the_provider_for_the_resolved_symbol`
+// fails if the label is asked for.
+
+#[tokio::test]
+async fn a_resolved_asset_prices_from_its_provider_symbol_and_echoes_the_label() {
+    // The whole point of 1b: the close comes from the provider's spelling of the instrument,
+    // and the label the user typed is what the response still names.
+    let (pool, user) = db_with_user("resolved_prices_by_provider_symbol").await;
+    let port_id = common::seed_portfolio(&pool, user, "Resolved", "EUR").await;
+    // EUR *and* the portfolio is EUR: a cross-currency asset would need a rate pair, and
+    // this test is about which symbol the close is looked up under, nothing else.
+    let asset = common::seed_asset_currency(&pool, port_id, "VWCE", "Vanguard", "EUR").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    // The asset's own close. Keyed by the asset, so there is no second spelling to seed and
+    // no way for the report to read another instrument's row: the discrimination the two
+    // rows used to make (`VWCE` at 100 against `VWCE.DE` at 120) is now structural. What
+    // this pins is the pair that is still two things — the *provider's* spelling is asked
+    // for, and the *user's* label is what the response names.
+    //
+    // The spelling itself is asserted by `check_no_symbol_pricing.sh` and by
+    // `analytics_test::the_current_price_backfill_asks_the_provider_for_the_resolved_symbol`;
+    // the name promises it because it is the invariant, but a fixture cannot show it when
+    // there is only one row per asset-date.
+    common::seed_price(&pool, asset, day("2024-03-29"), "120.0").await;
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
+         VALUES ($1,'openfigi','VWCE.DE','isin+venue')",
+    )
+    .bind(asset)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let report: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    // `dec_at`, not a string compare: the serialised scale is a rendering detail (1200.00),
+    // and this assertion is about which close produced the figure. 1200, not 1000: the
+    // `VWCE` row is what a label-keyed lookup would have read.
+    assert_eq!(
+        dec_at(&report["asset_totals"][0], "/market_value"),
+        dec("1200"),
+        "10 x 120, from VWCE.DE — not 10 x 100, which is what the VWCE row says"
+    );
+    assert_eq!(report["asset_totals"][0]["symbol"], "VWCE", "the label is still the label");
+}
+
+#[tokio::test]
+async fn an_asset_with_no_resolution_still_prices_by_its_label() {
+    // The guard the first test cannot be: absence of a resolution is a cache miss, and the
+    // fallback is the label. Every CSV-imported asset is in this state until slice 2 gives
+    // it an ISIN, so a change that required a resolution would break the whole import path
+    // while the test above stayed green.
+    let (pool, user) = db_with_user("unresolved_prices_by_label").await;
+    let port_id = common::seed_portfolio(&pool, user, "Unresolved", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "AAA", "A", "EUR").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    common::seed_price(&pool, asset, day("2024-03-29"), "110.0").await;
+    // No identity row: the ordinary state for a CSV-imported asset.
+    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let report: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    assert_eq!(dec_at(&report["asset_totals"][0], "/market_value"), dec("1100"), "10 x 110, from the label");
+}
+
+#[tokio::test]
+async fn a_close_cached_under_the_label_is_read_for_the_asset_that_fetched_it() {
+    // Before the split, a close cached under one spelling was invisible to a report that
+    // asked for another: `historical_prices` was keyed by the string, 1b wrote some closes
+    // under the label and some under the resolved symbol, and one instrument carried two
+    // histories. Keyed by the asset, the spelling stops mattering — the report asks the
+    // provider for `AAA.DE` and reads the close the asset itself cached.
+    let (pool, user) = db_with_user("a_close_cached_under_the_label_is_read_for_the_asset_that_fetched_it").await;
+    let port_id = common::seed_portfolio(&pool, user, "Split key", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "AAA", "A", "EUR").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    common::seed_price(&pool, asset, day("2024-03-29"), "120.0").await;
+    // A resolution to `AAA.DE`, so the provider is asked for a spelling the cached row never
+    // mentions. The close above is keyed by the asset, which is why the two can still meet.
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
+         VALUES ($1,'openfigi','AAA.DE','isin+venue')",
+    )
+    .bind(asset)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    let status = resp.status();
+    let body = resp.into_string().await.unwrap();
+    assert_eq!(status, Status::Ok, "{body}");
+    let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        dec_at(&report["asset_totals"][0], "/market_value"),
+        dec("1200"),
+        "10 x 120, from the asset's own row, with the provider asked for AAA.DE"
+    );
+}
+
+#[tokio::test]
+async fn an_undated_summary_prices_a_resolved_asset_from_its_provider_symbol() {
+    // The same wiring on the undated path, which is a different function with its own read
+    // (`undated_summary`, `analytics.rs`). It cannot be left to the dated tests: this path
+    // returns a zero and a 200 for a price it cannot get, so a regression here shows up as a
+    // plausible-looking -100% position rather than as an error.
+    //
+    // The name promises the provider's spelling; the spelling is asserted by
+    // `check_no_symbol_pricing.sh` and by
+    // `analytics_test::the_current_price_backfill_asks_the_provider_for_the_resolved_symbol`.
+    // What this pins is that the undated read finds the asset's own row at all.
+    let (pool, user) = db_with_user("undated_prices_by_provider_symbol").await;
+    let port_id = common::seed_portfolio(&pool, user, "Undated resolved", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "VWCE", "Vanguard", "EUR").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    // `get_price` answers from the asset's row for today only.
+    common::seed_price(&pool, asset, Utc::now().date_naive(), "120.0").await;
+    sqlx::query(
+        "INSERT INTO asset_pricing_identity (asset_id, provider, provider_symbol, source)
+         VALUES ($1,'openfigi','VWCE.DE','isin+venue')",
+    )
+    .bind(asset)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
+    let resp = client
+        .get(format!("/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30"))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    assert_eq!(dec_at(&body, "/total_portfolio_value"), dec("1200"), "10 x 120, from VWCE.DE");
+    assert_eq!(body["assets"][0]["symbol"], "VWCE", "the label is still the label");
 }

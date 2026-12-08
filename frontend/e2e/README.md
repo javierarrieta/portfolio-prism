@@ -125,10 +125,10 @@ binary is already compiled.
 *   **The target defaults through `${1:-sell-pnl.smoke.mjs}`, not `$1`.** `run.sh`
     runs under `set -uo pipefail`, so a bare `$1` aborts the script when called with no
     argument and breaks `npm run e2e:sell-pnl`, which calls it with none.
-*   **Do not pin prices by writing to `historical_prices`.** No API route writes
-    that table — the only writers are internal cache writes after a successful
-    provider fetch (`currency_service.rs:397`, `:490`) — so pinning would mean
+*   **Do not pin prices by writing to `asset_prices`.** No API route writes
+    that table — its only writer is the cache write after a successful
+    provider fetch (`currency_service.rs:1084`, `cache_price`) — so pinning would mean
     writing to the Postgres database out-of-band, against this harness's own REST-seeding rule.
-    It also couples the smoke to a schema the pricing-layer work is actively
-    revising. A smoke that asserts no figure cannot fail on a zero price, so
+    It also couples the smoke to the price cache's schema, which belongs to the pricing layer.
+    A smoke that asserts no figure cannot fail on a zero price, so
     there is nothing for it to buy.

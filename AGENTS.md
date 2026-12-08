@@ -118,13 +118,14 @@ From root:
   the last; `cargo build --release` is the `release-build` job:
   `sqlx migrate run --no-dotenv`, `cargo sqlx prepare --check -- --all-targets`,
   `cargo test`, `bash scripts/check_access_gate.sh`, `bash scripts/check_pricing_seam.sh`,
+  `bash scripts/check_no_symbol_pricing.sh`,
   `bash scripts/check_backup_portability.sh`, `bash scripts/check_upload_path.sh`,
   `bash scripts/check_migrations.sh`,
   `bash scripts/check_sqlx_cache.sh`, `cargo clippy --all-targets`,
   `cargo build --release` — all from `backend_rust/`.
-  **Five of the eleven need `DATABASE_URL`** — migrate, prepare, `cargo test` (which creates
+  **Five of the twelve need `DATABASE_URL`** — migrate, prepare, `cargo test` (which creates
   one real database per test, `src/test_db.rs`), `check_migrations.sh` and
-  `check_sqlx_cache.sh`. `scripts/dev-db.sh` prints the URL to export. The four static
+  `check_sqlx_cache.sh`. `scripts/dev-db.sh` prints the URL to export. The five static
   gates do not read it, and neither do the two compiles: with no `DATABASE_URL` a
   `sqlx::query!` macro resolves from the committed `.sqlx/` prepare cache, which is also
   how `backend_rust/Dockerfile` builds with no database in reach.
@@ -135,9 +136,13 @@ From root:
   `check_sqlx_cache.sh` ran in no job at all: they existed, they had proved they can
   fail, and nobody was watching. Both now fail rather than skip when their tool is
   missing (`check_sqlx_cache.sh` refuses if `sqlx` or `cargo-sqlx` is not on PATH).
-  Each gate script has its own test (`tests/access_gate_test.rs`,
-  `tests/backup_portability_test.rs`) that runs the real script against a throwaway
-  tree; a gate is only as good as the mutation that proves it can fail.
+  Five gate scripts have their own test — `check_access_gate.sh`
+  (`tests/access_gate_test.rs`), `check_backup_portability.sh`
+  (`tests/backup_portability_test.rs`), `check_upload_path.sh` (`tests/upload_path_test.rs`),
+  `check_no_symbol_pricing.sh` (`tests/no_symbol_pricing_test.rs`) and
+  `check_sqlx_cache.sh` (`tests/sqlx_cache_test.rs`) — each running the real script against a
+  throwaway tree; a gate is only as good as the mutation that proves it can fail.
+  `check_pricing_seam.sh` and `check_migrations.sh` have no test of their own.
   **Scope of the compile-time checking**: `src/` is checked against the schema at compile
   time; **`tests/` is not** — roughly 124 runtime `sqlx::query`/`query_as` call sites
   across 23 files still go to the server unprepared, so a wrong column in a test query
@@ -184,18 +189,35 @@ From root:
     (`upper(symbol) = $2`, not `symbol = $2`). An index on the bare column would enforce a
     different rule than the code applies and would still admit `aapl` beside `AAPL`.
     `check_migrations.sh` pins the exact expression for that reason.
-  - **Do not normalize `assets.symbol` in a migration.** `historical_prices` is keyed by the
-    symbol string, not by `asset_id` (`PRIMARY KEY (symbol, date)`, read back via the asset's
-    symbol in `stats_engine.rs:154`), so rewriting an asset's symbol silently detaches its
-    price history — no error, just an empty chart. `0006` step (2) explains this at length and
-    deliberately does nothing. The same reasoning applies to any future `isin` index, which is
-    still unconstrained and whose existing collisions the audit script reports without fixing.
+  - **Do not normalize `assets.symbol` in a migration.** The symbol is the user's label, and
+    `uq_assets_portfolio_symbol` is on `upper(symbol)` — so a rewrite changes what the user
+    reads and can collide with another asset under that index, which is a boot-time failure
+    rather than a tidy-up. The detach-on-rename hazard that first motivated the rule is
+    history: `historical_prices` was keyed by the symbol string (`PRIMARY KEY (symbol, date)`,
+    read back via the asset's symbol in `stats_engine.rs`), so a rewrite silently emptied a
+    chart. Closes are keyed by `asset_id` now and `stats_engine.rs:150` passes it. `0006` step
+    (2) explains the original reasoning at length and deliberately does nothing. The same
+    reasoning applies to any future `isin` index, which is still unconstrained and whose
+    existing collisions the audit script reports without fixing.
   - **Restore now refuses a bundle that puts one symbol in one portfolio twice**, naming the
     asset path (`backup::validate`, "duplicate symbol"). Before the index such a bundle
     restored and left a split cost basis; after the index alone it would have been a 500 from a
     raw violation mid-transaction. Consequence worth knowing: `backup/detail.rs`'s
     `duplicate_symbol` flag now has **one** producer, `detail_from_bundle`. The `owned_detail`
     half was deleted because `0006` makes it unreachable, not because it was in the way.
+- **An identity change invalidates the price cache; a pair that cannot be resolved clears
+  both.** `asset_prices` is keyed by `asset_id`, so closes fetched under the old
+  `provider_symbol` survive an ISIN/venue edit and are served as the new listing's history —
+  permanently for a closed historical window, because the freshness rule sees the old rows.
+  `update_asset` and `--reresolve-identity` delete the asset's `asset_prices` in the same
+  transaction when the symbol changes; a changed pair that resolves to nothing also deletes
+  `asset_pricing_identity` (otherwise `known_identities` would hand the stale symbol to every
+  tenant for the new pair). Do not add an identity write without the matching invalidation.
+  Two readers exist for the same reason: `get_historical_prices` answers a **single-date**
+  reader (a fresh tail is enough) while `get_historical_prices_covering` requires the window's
+  head too; `stats_engine` is the only covering caller, because a one-row cache (the
+  create-time `priceability` probe writes exactly that) must not be reported as a year of
+  zeros.
 - **Postgres cutover, the deferred half**: the application side is merged (engine, tests,
   gates, runbook). The cluster side is
   `docs/superpowers/specs/2026-11-14-postgres-gitops-followup.md` — a CNPG `Database`,

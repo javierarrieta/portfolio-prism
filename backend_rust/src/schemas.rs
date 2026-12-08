@@ -60,6 +60,9 @@ pub struct AssetCreate {
     pub currency: String,
     #[serde(default)]
     pub isin: String,
+    /// ISO 10383 MIC, stored uppercase. Empty means "the statement did not say".
+    #[serde(default)]
+    pub exchange: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -72,7 +75,18 @@ pub struct AssetOut {
     pub sector: Option<String>,
     pub currency: String,
     pub isin: Option<String>,
+    /// ISO 10383 MIC, uppercase. `None` when the statement did not say. Added with the
+    /// venue edit: without it the value a user chose in the importer's picker is stored but
+    /// can never be read back, and `AssetUpdate`'s "absent means unchanged" is unusable by
+    /// a client that cannot see the current value.
+    #[serde(default)]
+    pub exchange: Option<String>,
     pub transactions: Vec<TransactionOut>,
+    /// Advisory notes the write path collected (for example, "the provider does not
+    /// know this symbol"). Never an error: an import proceeds when a third party is
+    /// having a bad minute, so the warning is the whole output.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 // --- Portfolio ---
@@ -128,6 +142,13 @@ pub struct PortfolioUpdate {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct AssetUpdate {
     pub currency: String,
+    /// Optional: an absent field means "unchanged", which is why these are `Option` and
+    /// `currency` is not. `symbol` is deliberately absent — the bundle is label-keyed, so a
+    /// rename changes how a future restore matches price rows (§7).
+    #[serde(default)]
+    pub isin: Option<String>,
+    #[serde(default)]
+    pub exchange: Option<String>,
 }
 
 // --- API error ---
@@ -783,6 +804,7 @@ mod tests {
             sector: Some("Auto".to_string()),
             currency: "USD".to_string(),
             isin: "US88160R1014".to_string(),
+            exchange: String::new(),
         };
         let json = serde_json::to_string(&a).unwrap();
         let deserialized: AssetCreate = serde_json::from_str(&json).unwrap();
@@ -835,7 +857,9 @@ mod tests {
             sector: Some("Technology".to_string()),
             currency: "USD".to_string(),
             isin: Some("US0378331005".to_string()),
+            exchange: Some("XNAS".to_string()),
             transactions: vec![],
+            warnings: vec![],
         };
         let json = serde_json::to_string(&a).unwrap();
         let deserialized: AssetOut = serde_json::from_str(&json).unwrap();
@@ -897,10 +921,14 @@ mod tests {
     fn test_asset_update_roundtrip() {
         let u = AssetUpdate {
             currency: "GBP".to_string(),
+            isin: Some("IE00BK5BZW84".to_string()),
+            exchange: Some("XETR".to_string()),
         };
         let json = serde_json::to_string(&u).unwrap();
         let deserialized: AssetUpdate = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.currency, "GBP");
+        assert_eq!(deserialized.isin.as_deref(), Some("IE00BK5BZW84"));
+        assert_eq!(deserialized.exchange.as_deref(), Some("XETR"));
     }
 
     #[test]

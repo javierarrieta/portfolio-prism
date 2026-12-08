@@ -11,6 +11,8 @@
 
 use backend_rust::agent::protocol::{Proposal, ProposalAsset, Target};
 use backend_rust::agent::staging;
+use backend_rust::services::identity::{FakeResolver, ResolveOutcome};
+use backend_rust::services::identity_preview::{resolve_batch, ItemRequest};
 use rocket::http::{Method, Status};
 use rocket::local::asynchronous::{Client, LocalResponse};
 use serde_json::{json, Value};
@@ -214,5 +216,36 @@ async fn approving_an_expired_batch_is_a_conflict_that_says_so() {
             .0,
         "staged",
         "and nothing was recorded as a human act"
+    );
+}
+
+#[tokio::test]
+async fn the_detail_route_serves_the_stage_time_resolution() {
+    // The preview is stored, not recomputed, so the `resolution` written at stage time is
+    // exactly what `GET /api/staged-batches/<handle>` serves — the shape the human approves.
+    let (pool, alice, _, as_alice, _) = two_users("detail_resolution").await;
+    let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
+    let items = vec![ItemRequest {
+        client_ref: "IWDA".into(),
+        isin: "IE00B4L5Y983".into(),
+        exchange: String::new(),
+    }];
+    let batch = resolve_batch(&pool, &resolver, &items).await.unwrap();
+
+    let mut p = proposal();
+    p.assets[0].isin = Some("IE00B4L5Y983".into());
+    let staged = staging::stage_with_resolution(&pool, alice, &p, 60, Some(&batch))
+        .await
+        .unwrap();
+
+    let path = format!("/api/staged-batches/{}", staged.handle);
+    let resp = req(&as_alice, Method::Get, &path).await;
+    assert_eq!(resp.status(), Status::Ok);
+    let body: Value = resp.into_json().await.unwrap();
+    assert_eq!(body["resolution"][0]["kind"], json!("provider_down"));
+    assert_eq!(body["resolution"][0]["client_ref"], json!("IWDA"));
+    assert_eq!(
+        body["resolution_summary"]["provider_status"],
+        json!("down")
     );
 }

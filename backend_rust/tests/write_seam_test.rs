@@ -18,6 +18,8 @@
 mod common;
 
 use chrono::{TimeZone, Utc};
+use rocket::http::{ContentType, Status};
+use rocket::local::asynchronous::Client;
 use rust_decimal::Decimal;
 use sqlx::Acquire;
 
@@ -25,9 +27,10 @@ use backend_rust::models::TxType;
 use backend_rust::schemas::{AssetCreate, TransactionCreate};
 use backend_rust::services::assets;
 use backend_rust::services::error::WriteError;
+use backend_rust::services::identity::{Candidate, FakeResolver, ResolveOutcome};
 use backend_rust::services::transactions;
 
-use common::{db_with_user, seed_portfolio};
+use common::{build_rocket_with_identity, db_with_user, seed_portfolio};
 
 fn asset_create(symbol: &str) -> AssetCreate {
     AssetCreate {
@@ -37,6 +40,19 @@ fn asset_create(symbol: &str) -> AssetCreate {
         sector: None,
         currency: "USD".to_string(),
         isin: String::new(),
+        exchange: String::new(),
+    }
+}
+
+fn create_with(symbol: &str, isin: Option<&str>, exchange: Option<&str>) -> AssetCreate {
+    AssetCreate {
+        symbol: symbol.to_string(),
+        name: symbol.to_string(),
+        asset_type: "STOCK".to_string(),
+        sector: None,
+        currency: "EUR".to_string(),
+        isin: isin.unwrap_or("").to_string(),
+        exchange: exchange.unwrap_or("").to_string(),
     }
 }
 
@@ -318,4 +334,348 @@ async fn a_lowercase_row_is_found_by_the_check_rather_than_slipping_past_it() {
         WriteError::SymbolExists,
         "a collision the service can name, not a database error from the index"
     );
+}
+
+/// One ISIN, two venues, one portfolio: the case D1 exists for.
+///
+/// The check that used to refuse this is `SELECT id … WHERE portfolio_id = $1 AND isin = $2`,
+/// which treats a fund listed in Xetra and Amsterdam as one asset and makes the second listing
+/// impossible to record. Identity is (ISIN, venue), not ISIN alone.
+#[tokio::test]
+async fn two_listings_of_one_fund_can_both_be_stored() {
+    let (pool, user) = db_with_user("two_listings_one_fund").await;
+    let port = seed_portfolio(&pool, user, "Listings", "EUR").await;
+
+    let a = assets::insert(
+        &mut pool.acquire().await.unwrap(),
+        port,
+        &create_with("VWCE", Some("IE00BK5BQT80"), Some("XETR")),
+    )
+    .await;
+    let b = assets::insert(
+        &mut pool.acquire().await.unwrap(),
+        port,
+        &create_with("VWCE2", Some("IE00BK5BQT80"), Some("XAMS")),
+    )
+    .await;
+    assert!(a.is_ok(), "first listing: {a:?}");
+    assert!(
+        b.is_ok(),
+        "second listing of the same ISIN at another venue: {b:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_isin_at_the_same_venue_is_still_refused() {
+    let (pool, user) = db_with_user("same_isin_same_venue").await;
+    let port = seed_portfolio(&pool, user, "Dup", "EUR").await;
+    let mut conn = pool.acquire().await.unwrap();
+    assets::insert(
+        &mut conn,
+        port,
+        &create_with("AAA", Some("IE00BK5BQT80"), Some("XETR")),
+    )
+    .await
+    .unwrap();
+    let again = assets::insert(
+        &mut conn,
+        port,
+        &create_with("BBB", Some("IE00BK5BQT80"), Some("XETR")),
+    )
+    .await;
+    assert_eq!(again.unwrap_err(), WriteError::IsinExists);
+}
+
+#[tokio::test]
+async fn two_null_venue_rows_with_one_isin_are_refused() {
+    // Neither write can prove a different listing, so the second is the same asset. A plain
+    // `exchange IS NOT DISTINCT FROM $3` was considered and is not enough on its own: it is
+    // true here, but false for a known venue written against an unknown one.
+    let (pool, user) = db_with_user("null_venue_dup").await;
+    let port = seed_portfolio(&pool, user, "NullVenue", "EUR").await;
+    let mut conn = pool.acquire().await.unwrap();
+    assets::insert(
+        &mut conn,
+        port,
+        &create_with("AAA", Some("IE00BK5BQT80"), None),
+    )
+    .await
+    .unwrap();
+    let again = assets::insert(
+        &mut conn,
+        port,
+        &create_with("BBB", Some("IE00BK5BQT80"), None),
+    )
+    .await;
+    assert_eq!(
+        again.unwrap_err(),
+        WriteError::IsinExists,
+        "two unknown venues cannot prove a different listing"
+    );
+}
+
+#[tokio::test]
+async fn a_lowercase_mic_is_stored_uppercase_not_500() {
+    let (pool, user) = db_with_user("lowercase_mic").await;
+    let port = seed_portfolio(&pool, user, "Case", "EUR").await;
+    let a = assets::insert(
+        &mut pool.acquire().await.unwrap(),
+        port,
+        &create_with("AAA", None, Some("xetr")),
+    )
+    .await
+    .expect("a lowercase venue is normalised, not rejected by the CHECK");
+    assert_eq!(a.exchange.as_deref(), Some("XETR"));
+}
+
+#[tokio::test]
+async fn an_unknown_mic_is_a_named_refusal_not_a_database_error() {
+    let (pool, user) = db_with_user("unknown_mic").await;
+    let port = seed_portfolio(&pool, user, "Unknown", "EUR").await;
+    let bad = assets::insert(
+        &mut pool.acquire().await.unwrap(),
+        port,
+        &create_with("AAA", None, Some("ZZZZ")),
+    )
+    .await;
+    assert_eq!(bad.unwrap_err(), WriteError::MicInvalid);
+}
+
+/// An unknown venue cannot prove a different listing, however it got to the check.
+///
+/// `IS NOT DISTINCT FROM` alone treated NULL as its own venue, so a staged import — which
+/// carries no MIC, `agent/staging.rs` fills `exchange` with the empty string — silently
+/// duplicated a fund already stored with `XETR` and split its cost basis. Before the venue
+/// existed, `isin = $2` matched regardless of venue and refused it. Only two *known* and
+/// different venues may coexist; anything else is the same asset.
+#[tokio::test]
+async fn an_unknown_venue_cannot_create_a_second_asset_for_a_known_isin() {
+    let (pool, user) = db_with_user("unknown_venue_no_second").await;
+    let port = seed_portfolio(&pool, user, "NoSecond", "EUR").await;
+    let mut conn = pool.acquire().await.unwrap();
+    assets::insert(
+        &mut conn,
+        port,
+        &create_with("AAA", Some("IE00BK5BQT80"), Some("XETR")),
+    )
+    .await
+    .unwrap();
+    let second = assets::insert(
+        &mut conn,
+        port,
+        &create_with("BBB", Some("IE00BK5BQT80"), None),
+    )
+    .await;
+    assert_eq!(second.unwrap_err(), WriteError::IsinExists);
+}
+
+/// The write path resolves the asset's identity, and stores what it learned.
+///
+/// `asset_pricing_identity` exists so a later read can price this asset by the symbol the
+/// provider actually knows it under, rather than by the label a statement happened to carry.
+/// The row has to be written by **the same transaction as the asset** — an asset priced by
+/// its label because the identity write was lost is exactly the state §13.1 has to repair
+/// later, and it is cheaper to never create it.
+#[tokio::test]
+async fn a_successful_resolution_writes_the_identity_row() {
+    let (pool, user) = db_with_user("identity_row_written").await;
+    let port = seed_portfolio(&pool, user, "Identity", "EUR").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: None,
+            security_type: None,
+        },
+    )]);
+    let client = Client::tracked(build_rocket_with_identity(pool.clone(), user, resolver))
+        .await
+        .unwrap();
+
+    let resp = client
+        .post(format!("/api/portfolios/{port}/assets"))
+        .header(ContentType::JSON)
+        .body(r#"{"symbol":"VWCE","name":"Vanguard","asset_type":"ETF","currency":"EUR","isin":"IE00BK5BQT80","exchange":"XETR"}"#)
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let created: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).expect("the response is JSON");
+    let asset_id = created["id"]
+        .as_i64()
+        .expect("the create answer carries the new asset's id");
+
+    // Selected **by that id**, not `fetch_one` over the whole table: a row attached to the
+    // wrong asset is the failure this test exists to rule out, and an unfiltered read would
+    // have found it and passed.
+    let row: (i64, String, String, String) = sqlx::query_as(
+        "SELECT asset_id, provider, provider_symbol, source
+           FROM asset_pricing_identity WHERE asset_id = $1",
+    )
+    .bind(asset_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the identity row belongs to the asset the response named");
+    assert_eq!(
+        row,
+        (
+            asset_id,
+            "openfigi".to_string(),
+            "VWCE.DE".to_string(),
+            "human".to_string(),
+        )
+    );
+}
+
+/// D1's two values, produced from one resolution, over a real POST.
+///
+/// `GET /api/assets/lookup` pre-fills the create-asset form, so whatever it answers as
+/// `symbol` becomes `assets.symbol`, which D1 calls the human label. The create's write path
+/// resolves the same ISIN again and stores the provider's spelling in
+/// `asset_pricing_identity.provider_symbol`. For a Xetra listing those are `VWCE` and
+/// `VWCE.DE`, and this test exists to keep them from collapsing into one another: a route
+/// that answered the suffixed spelling puts a provider dialect in a user's label, and a
+/// write path that stored the label would ask the provider for a string it does not serve.
+#[tokio::test]
+async fn the_label_prefilled_and_the_provider_symbol_stored_are_the_two_d1_values() {
+    let (pool, user) = db_with_user("d1_two_values").await;
+    let port = seed_portfolio(&pool, user, "D1", "EUR").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Resolved {
+            provider_symbol: "VWCE.DE".into(),
+            ticker: Some("VWCE".into()),
+            name: Some("Vanguard FTSE All-World".into()),
+            security_type: Some("ETF".into()),
+        },
+    )]);
+    let client = Client::tracked(build_rocket_with_identity(pool.clone(), user, resolver))
+        .await
+        .unwrap();
+
+    // 1. What the form pre-fills.
+    let lookup = client
+        .get("/api/assets/lookup?isin=IE00BK5BQT80")
+        .dispatch()
+        .await;
+    assert_eq!(lookup.status(), Status::Ok);
+    let answered: serde_json::Value =
+        serde_json::from_str(&lookup.into_string().await.unwrap()).expect("the lookup is JSON");
+    assert_eq!(answered["symbol"], "VWCE", "the label, not Xetra's spelling");
+    assert_eq!(answered["asset_type"], "ETF");
+
+    // 2. The user submits the pre-filled label, and the write path stores the derived
+    //    spelling beside it.
+    let resp = client
+        .post(format!("/api/portfolios/{port}/assets"))
+        .header(ContentType::JSON)
+        .body(r#"{"symbol":"VWCE","name":"Vanguard FTSE All-World","asset_type":"ETF","currency":"EUR","isin":"IE00BK5BQT80","exchange":"XETR"}"#)
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok);
+    let created: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).expect("the response is JSON");
+    let asset_id = created["id"]
+        .as_i64()
+        .expect("the create answer carries the new asset's id");
+
+    let label: String = sqlx::query_scalar("SELECT symbol FROM assets WHERE id = $1")
+        .bind(asset_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the asset exists");
+    let provider_symbol: String = sqlx::query_scalar(
+        "SELECT provider_symbol FROM asset_pricing_identity WHERE asset_id = $1",
+    )
+    .bind(asset_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the identity row exists");
+
+    assert_eq!(label, "VWCE");
+    assert_eq!(provider_symbol, "VWCE.DE");
+    assert_ne!(label, provider_symbol, "D1 keeps these two distinct");
+}
+
+/// §7's import column: a resolution failure is not a write failure.
+///
+/// Without this, a provider outage becomes a create outage — and it would take out the whole
+/// CSV import path, because every row of it creates an asset. The asset is stored
+/// identity-less and priced by its label, which is the state §13.1 repairs later; refusing
+/// the write instead would leave the user with no way to record a holding at all.
+#[tokio::test]
+async fn a_provider_outage_still_creates_the_asset_without_an_identity_row() {
+    let (pool, user) = db_with_user("outage_still_creates").await;
+    let port = seed_portfolio(&pool, user, "Outage", "EUR").await;
+    let resolver = FakeResolver::always(ResolveOutcome::ProviderDown);
+    let client = Client::tracked(build_rocket_with_identity(pool.clone(), user, resolver))
+        .await
+        .unwrap();
+
+    let resp = client
+        .post(format!("/api/portfolios/{port}/assets"))
+        .header(ContentType::JSON)
+        .body(r#"{"symbol":"AAA","name":"A","asset_type":"STOCK","currency":"EUR","isin":"IE00BK5BQT80"}"#)
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "the asset is created; only the cache is empty");
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM asset_pricing_identity")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+/// O8 at the HTTP surface: an ISIN with several listings is a `200` carrying the candidates
+/// and no symbol.
+///
+/// The status decision is a one-line `match` on `IsinLookup::into_body`, and the unit tests in
+/// `api_routes::lookup` pin the mapping — but not the wire status, because
+/// `tests/auth_test.rs` only ever asserts this route's `401`: it is excluded from the
+/// authenticated sweep precisely because reaching its handler can make a live provider call.
+/// So this is the only place the status for an ambiguous ISIN is pinned end to end. A `404`
+/// here is what the route answered before O8 (after trying Yahoo); a `200` with a symbol is
+/// the guess O8 removes.
+#[tokio::test]
+async fn an_ambiguous_isin_answers_200_with_its_candidates_and_no_symbol() {
+    let (pool, user) = db_with_user("ambiguous_lookup_200").await;
+    let resolver = FakeResolver::new(vec![(
+        vec!["IE00BK5BQT80"],
+        ResolveOutcome::Ambiguous(vec![
+            Candidate {
+                provider_symbol: "VWCE.DE".into(),
+                exch_code: "GY".into(),
+                mic: Some("XETR".into()),
+                name: "Vanguard FTSE All-World".into(),
+            },
+            Candidate {
+                provider_symbol: "VWCE.F".into(),
+                exch_code: "GF".into(),
+                mic: Some("XFRA".into()),
+                name: "Vanguard FTSE All-World".into(),
+            },
+        ]),
+    )]);
+    let client = Client::tracked(build_rocket_with_identity(pool, user, resolver))
+        .await
+        .unwrap();
+
+    let resp = client
+        .get("/api/assets/lookup?isin=IE00BK5BQT80")
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "several listings is an answer, not a 404");
+    let answered: serde_json::Value =
+        serde_json::from_str(&resp.into_string().await.unwrap()).expect("the lookup is JSON");
+    assert_eq!(
+        answered["symbol"],
+        serde_json::Value::Null,
+        "nothing may be picked for the caller: {answered}"
+    );
+    assert_eq!(answered["name"], serde_json::Value::Null);
+    assert_eq!(answered["asset_type"], serde_json::Value::Null);
+    assert_eq!(answered["candidates"][0]["provider_symbol"], "VWCE.DE");
+    assert_eq!(answered["candidates"][1]["exch_code"], "GF");
 }

@@ -86,6 +86,25 @@ describe('validateCsvRow', () => {
     expect(result.fee).toBe('0');
   });
 
+  test('a venue column holding an exchange name is a row error, not a batch failure', () => {
+    // The `exchange` header is auto-detected now, and broker exports commonly fill it with a
+    // name or OpenFIGI's code. Only a MIC is accepted by the write path, so the shape check
+    // has to happen here — where a row can be fixed — rather than as a 400 for the whole file.
+    const mapping = detectColumns(['date', 'symbol', 'type', 'qty', 'price', 'isin', 'exchange']);
+    const row = (exchange: string) =>
+      validateCsvRow(
+        { date: '2024-01-15', symbol: 'VWCE', type: 'BUY', qty: '1', price: '100', isin: 'IE00BK5BQT80', exchange },
+        mapping,
+        1,
+      );
+    expect(row('XETR').errors).toHaveLength(0);
+    expect(row('xetr').errors).toHaveLength(0);
+    expect(row('').errors).toHaveLength(0);
+    for (const bad of ['Frankfurt', 'NASDAQ', 'GY', 'XETRA']) {
+      expect(row(bad).errors.some((e) => e.field === 'exchange')).toBe(true);
+    }
+  });
+
   test('case-insensitive type accepted', () => {
     const row = { date: '2024-01-15', symbol: 'AAPL', type: 'buy', qty: '100', price: '150.00' };
     const result = validateCsvRow(row, columnMapping, 1);
@@ -148,6 +167,24 @@ describe('validateCsvRow', () => {
     const row = { date: '2024-01-15', symbol: '', type: 'BUY', qty: '100', price: '150.00' };
     const result = validateCsvRow(row, columnMapping, 1);
     expect(result.errors.some((e) => e.field === 'symbol')).toBe(true);
+  });
+
+  test('rejects a malformed ISIN but not a missing one', () => {
+    const mapping = detectColumns(['date', 'symbol', 'type', 'qty', 'price', 'isin']);
+    const base = { date: '2024-01-15', symbol: 'AAPL', type: 'BUY', qty: '100', price: '150.00' };
+
+    const missing = validateCsvRow({ ...base, isin: '' }, mapping, 1);
+    expect(missing.errors).toHaveLength(0);
+    expect(missing.isin).toBe('');
+
+    const wrongShape = validateCsvRow({ ...base, isin: 'US037833100' }, mapping, 1);
+    expect(wrongShape.errors.some((e) => e.field === 'isin')).toBe(true);
+
+    const wrongDigit = validateCsvRow({ ...base, isin: 'US0378331006' }, mapping, 1);
+    expect(wrongDigit.errors.some((e) => e.field === 'isin')).toBe(true);
+
+    const valid = validateCsvRow({ ...base, isin: 'US0378331005' }, mapping, 1);
+    expect(valid.errors).toHaveLength(0);
   });
 
   test('rejects negative fee', () => {
