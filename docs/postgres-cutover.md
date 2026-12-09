@@ -171,6 +171,11 @@ runs where the binary is — `kubectl exec` into the pod and pass the flag, with
 already in the environment. It is checked before configuration, so the pod having no OIDC
 configuration does not stop it. Dry run is the default: `--apply` writes.
 
+`--apply` also deletes an asset's cached closes when the resolved provider symbol differs from
+its label (`clear_prices`), so after a restore that carried prices it discards them and
+refetches; for a delisted symbol that refetch cannot succeed, so keep the priced bundle until
+the new closes are confirmed and check `asset_prices` afterwards.
+
 ### Rolling back past `0006` is not a clean operation
 
 `0006_asset_symbol_unique.sql` deliberately does **not** rewrite `assets.symbol`, because
@@ -624,7 +629,9 @@ transports:
   when a row is missing, so a restored foreign listing is priced by its label — a different
   instrument or no price at all — until a resolve runs. After restoring, run
   `--reresolve-identity --apply` (see the section above) and check the resolved symbols
-  before relying on the charts. A `replace` preview names this deletion in its warnings.
+  before relying on the charts. That command clears cached closes when the resolved symbol
+  differs from the label, so keep the priced bundle; see the re-resolve section above. A
+  `replace` preview names this deletion in its warnings.
 - Then compare a report, not just a count: `GET /api/portfolios/<id>/tax-summary` for one
   portfolio must reproduce the pre-cutover realized-P&L figure. `docs/walkthrough.md` §6
   covers the performance endpoint, and says plainly which of its four figures are
