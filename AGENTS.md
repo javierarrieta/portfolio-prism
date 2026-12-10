@@ -228,8 +228,10 @@ From root:
   before the apply rather than assuming which rollout behaviour you are about to cause. The
   data procedure an operator follows on the day is `docs/postgres-cutover.md`.
 - **Stock dividends have no transaction type**: `KNOWN_TRANSACTION_TYPES` is `BUY`/`SELL`/`SPLIT`, so
-  shares received for free can only be encoded as a zero-cost `BUY` — and a type invented to do it
-  properly is accepted by the write path and then refused by the backup restore. Write-up, the
-  demonstrated round-trip failure, and what a fix touches (including a backup schema `v2`):
-  `docs/roadmap/stock-dividend-transactions.md`.
+  shares received for free can only be encoded as a zero-cost `BUY`. That is correct data, not a
+  missing field. The write path no longer accepts an invented type — `models::TxType` refuses any
+  other spelling, `0002`'s `CHECK` backs it up — so adding one is deliberate work: the enum, the
+  constant, the `CHECK`, and a new bundle version (`v3`; `v2` shipped with asset identity and `v1`/`v2`
+  are accepted forever). Write-up and the basis question the product must not answer by itself:
+  `docs/roadmap/stock-dividend-transactions.md`, tracked as #106.
 - **Multi-Currency Support**: Implementing asset currency tracking and exchange rate conversion for tax and stats (see `docs/implementation_plan.md`).
