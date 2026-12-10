@@ -6,11 +6,13 @@
 //! promised a per-user bucket on `lookup` and it was never built — so this is the first, and
 //! it is written as a seam rather than inline in a handler so every caller can use it.
 //!
-//! Two callers are deliberately outside it. `GET /api/assets/lookup` — and the MCP
-//! `lookup_asset` tool, which shares its resolver call — is **unmetered**: it draws on the
-//! ~5 requests/minute the process ceiling of 20 leaves under the provider's 25. And
-//! `--reresolve-identity` is a separate process, so an in-process bucket could not bind it;
-//! it runs one request at a time and stops at the first provider 429 (the resolver does not
+//! Two callers are outside it. `GET /api/assets/lookup` — and the MCP `lookup_asset` tool,
+//! which shares its resolver call — is **unmetered for now**, not by design: the per-user
+//! bucket on it is [issue #35](https://github.com/javierarrieta/portfolio-prism/issues/35),
+//! still open. It draws, in steady state, on the ~5 requests/minute the process ceiling of
+//! 20 leaves under the provider's 25. And `--reresolve-identity` is outside it for a reason
+//! that cannot change: a separate process, so an in-process bucket could not bind it. It
+//! runs one request at a time and stops at the first provider 429 (the resolver does not
 //! keep asking a throttle). A deployment with more than one replica multiplies the process
 //! bucket by the replica count.
 //!
@@ -73,8 +75,10 @@ pub struct RequestBudget {
 }
 
 impl RequestBudget {
-    /// `process_per_minute` is the ceiling the *endpoint* may spend, not the provider's: the
-    /// spec leaves ~5 requests/min of the 25 for staging and `lookup` (D4).
+    /// `process_per_minute` is what every budgeted caller together may spend — the resolve
+    /// endpoint, staging, `apply`'s re-ask, and create/venue-edit — not the provider's 25:
+    /// the ~5 requests/min it leaves under that 25 is the headroom the unmetered `lookup`
+    /// path uses (D4). Staging is inside this bucket, not in that headroom.
     pub fn new(per_user_rate: u32, per_user_burst: u32, process_per_minute: u32) -> Self {
         Self {
             per_user: Mutex::new(HashMap::new()),
