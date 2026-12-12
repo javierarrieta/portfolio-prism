@@ -69,6 +69,15 @@ describe('print.css', () => {
     expect(css).toMatch(/tr\s*\{[^}]*break-inside:\s*avoid/);
   });
 
+  it('repeats the column headers on every page and keeps the totals to one row', () => {
+    // A bare `thead` is a row group, so page 2 printed nine unlabeled numeric columns. `tfoot`
+    // defaults the other way and would repeat the portfolio totals at the foot of every page,
+    // which reads as a running subtotal that never was. Both are pinned as declarations because
+    // the two defaults are opposite and neither is visible in a one-page render.
+    expect(css).toMatch(/\.statement-table\s+thead\s*\{[^}]*display:\s*table-header-group/);
+    expect(css).toMatch(/\.statement-table\s+tfoot\s*\{[^}]*display:\s*table-row-group/);
+  });
+
   it('declares exactly one @page block, carrying A4 and 14mm', () => {
     // Counts, so a second @page cannot be added unnoticed. It cannot see whether the block
     // is nested inside @media print — nothing in this file can; the smoke's on-screen checks

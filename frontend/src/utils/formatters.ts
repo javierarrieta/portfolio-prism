@@ -98,3 +98,26 @@ export const formatPercent = (value: string | number | null | undefined): string
   const v = toNumber(value);
   return `${v >= 0 ? '+' : ''}${(v * 100).toFixed(2)}%`;
 };
+
+/**
+ * A share count, printed the same way in every browser.
+ *
+ * `toLocaleString(undefined, …)` takes the *browser's* locale, so `1000` printed `1,000` in
+ * en-US and `1.000` in de-DE — on a statement an adviser reconciles against the CSV export,
+ * where the same figure is `1000`. That is the argument `dates.ts` makes about
+ * `toLocaleDateString()`, and the same fix: name the locale instead of inheriting it. Money
+ * already goes through `Intl.NumberFormat('en-US', …)` above, so this is the convention the
+ * file had, not a new one.
+ *
+ * `minimumFractionDigits: 0` is deliberate: a whole holding prints `10`, not `10.000000`.
+ */
+export const formatQuantity = (
+  value: string | number | null | undefined,
+  maximumFractionDigits: number = 6,
+): string => {
+  const v = toNumber(value);
+  return new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits,
+  }).format(v);
+};

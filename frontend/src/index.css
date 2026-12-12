@@ -1063,3 +1063,70 @@ button, input, select, textarea {
 .app-container--nav-collapsed .main-content {
   max-width: 1600px;
 }
+
+/* The printable statement, on screen.
+ *
+ * This is the one screen whose layout was print-first: `print.css` owns its paper form, and
+ * until now nothing styled it here, so it rendered as default block flow plus `.data-table` —
+ * the headline was three plain lines and the nine-column table wore the 16px cell padding
+ * meant for five-column tables. Everything below is scoped to `@media screen` so the two
+ * stylesheets cannot fight: `print.css` stays the only thing that decides what the sheet
+ * looks like, and the smoke asserts that the print typography does not reach the screen
+ * (`e2e/statement.smoke.mjs`).
+ *
+ * The padding matches `.data-table--compact` rather than the default: nine columns at 16px a
+ * side is 288px of padding before a single glyph, which is what pushed the three rightmost
+ * columns behind a horizontal scrollbar on anything narrower than a desktop. */
+@media screen {
+  .statement-headline {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 16px;
+    margin: 24px 0;
+  }
+
+  .statement-headline > div {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 16px 20px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+  }
+
+  .statement-headline span {
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+
+  .statement-headline strong {
+    font-size: 1.5rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .statement-table th,
+  .statement-table td {
+    padding: 10px 12px;
+  }
+
+  /* Figures line up when they are right-aligned in a tabular face: the columns are read by
+   * comparing digits, which is the whole point of printing them in a column. The first two
+   * columns are labels and stay left-aligned. */
+  .statement-table th:nth-child(n + 3),
+  .statement-table td:nth-child(n + 3) {
+    text-align: right;
+  }
+
+  .statement-table td {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .statement-table tfoot td {
+    border-top: 1px solid var(--border-color);
+    font-weight: 600;
+  }
+}
