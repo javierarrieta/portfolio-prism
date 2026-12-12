@@ -142,12 +142,18 @@ try {
     ok(`sidebar keeps its dark background on screen (${sidebarBg})`)
   }
 
+  // The expected value is index.css's screen padding for the statement table (its
+  // `@media screen` block at the end of the file), NOT .data-table's 16px default: the
+  // statement is styled for the screen now, and nine columns at 16px a side is 288px of
+  // padding before a single glyph. What this assertion still guards is unchanged — print.css's
+  // 4px 6px must not reach the screen — so the number moved with the screen rule, it did not
+  // stop being a number.
   const tdPadding = await page.locator('[data-print="statement"] td').first()
     .evaluate((el) => getComputedStyle(el).padding)
-  if (tdPadding !== '16px') {
-    fail(`statement td computes padding ${tdPadding} on screen, expected 16px: the print typography rule escaped @media print`)
+  if (tdPadding !== '10px 12px') {
+    fail(`statement td computes padding ${tdPadding} on screen, expected 10px 12px: the print typography rule escaped @media print, or index.css's statement block changed without this line`)
   } else {
-    ok('statement table keeps its 16px on-screen padding')
+    ok('statement table keeps its 10px 12px on-screen padding')
   }
 
   // Same argument again, for the rule that would be visible on screen if it escaped: print.css

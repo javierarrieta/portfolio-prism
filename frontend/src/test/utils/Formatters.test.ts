@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { formatCurrency, formatCurrencyCompact, formatPercent } from '../../utils/formatters'
+import { formatCurrency, formatCurrencyCompact, formatPercent, formatQuantity } from '../../utils/formatters'
 
 /**
  * Money as the app prints it.
@@ -98,5 +98,35 @@ describe('formatPercent', () => {
   it('signs a gain and leaves a loss alone', () => {
     expect(formatPercent(0.1234)).toBe('+12.34%')
     expect(formatPercent(-0.1234)).toBe('-12.34%')
+  })
+})
+
+/**
+ * Quantities are pinned as whole strings, unlike the compact money formatter above.
+ *
+ * The difference is the locale argument: `formatQuantity` names `en-US` and takes no compact
+ * notation, so the grouping and the digits are the runtime's only if ICU's `en-US` data
+ * changes — which `formatCurrency` already assumes it will not. What is being pinned is the
+ * absence of the browser's locale: `1000` must print `1,000`, never `1.000`, whichever zone or
+ * locale the machine running the suite happens to have.
+ */
+describe('formatQuantity', () => {
+  it('groups thousands the same way regardless of the runtime locale', () => {
+    expect(formatQuantity(1000)).toBe('1,000')
+    expect(formatQuantity(1234567)).toBe('1,234,567')
+  })
+
+  it('prints a whole holding with no decimals and a fractional one with up to six', () => {
+    expect(formatQuantity(10)).toBe('10')
+    expect(formatQuantity(1234.5)).toBe('1,234.5')
+    expect(formatQuantity(0.1234567)).toBe('0.123457')
+  })
+
+  it('takes a string, because the payload carries decimals as strings', () => {
+    expect(formatQuantity('2500')).toBe('2,500')
+  })
+
+  it('prints zero rather than blanking a missing value', () => {
+    expect(formatQuantity(null)).toBe('0')
   })
 })

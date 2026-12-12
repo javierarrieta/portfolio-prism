@@ -1,4 +1,4 @@
-import { formatCurrency, formatPercent } from '../utils/formatters';
+import { formatCurrency, formatPercent, formatQuantity } from '../utils/formatters';
 import type { Portfolio, TaxSummary } from '../types';
 import { formatDate, formatDateTime } from '../utils/dates';
 
@@ -7,8 +7,6 @@ interface PortfolioStatementProps {
   portfolio: Portfolio;
   fetchedAt: Date;
 }
-
-const QTY_OPTS: Intl.NumberFormatOptions = { maximumFractionDigits: 6 };
 
 /* The Type column prints a display label, not the stored enum: MUTUAL_FUND is an internal
  * identifier rather than financial data, and at 11 unbreakable characters (`_` is not a
@@ -20,7 +18,6 @@ const QTY_OPTS: Intl.NumberFormatOptions = { maximumFractionDigits: 6 };
 const ASSET_TYPE_LABEL: Record<string, string> = {
   STOCK: 'Stock', CRYPTO: 'Crypto', ETF: 'ETF', MUTUAL_FUND: 'Fund',
 };
-
 export default function PortfolioStatement(
   { taxSummary, portfolio, fetchedAt }: PortfolioStatementProps,
 ) {
@@ -77,8 +74,10 @@ export default function PortfolioStatement(
           <table className="data-table statement-table" data-testid="holdings">
             <thead>
               <tr>
-                <th>Symbol</th><th>Type</th><th>Quantity</th><th>Avg cost</th><th>Price</th>
-                <th>Market value</th><th>Realized</th><th>Unrealized</th><th>Unrealized ROI</th>
+                <th scope="col">Symbol</th><th scope="col">Type</th><th scope="col">Quantity</th>
+                <th scope="col">Avg cost</th><th scope="col">Price</th>
+                <th scope="col">Market value</th><th scope="col">Realized</th>
+                <th scope="col">Unrealized</th><th scope="col">Unrealized ROI</th>
               </tr>
             </thead>
             <tbody>
@@ -86,7 +85,7 @@ export default function PortfolioStatement(
                 <tr key={`${a.symbol}-${a.asset_type}`}>
                   <td>{a.symbol}</td>
                   <td>{ASSET_TYPE_LABEL[a.asset_type] ?? a.asset_type}</td>
-                  <td>{a.current_shares.toLocaleString(undefined, QTY_OPTS)}</td>
+                  <td>{formatQuantity(a.current_shares)}</td>
                   <td>{formatCurrency(a.average_cost, currency)}</td>
                   <td>{formatCurrency(a.current_price, currency)}</td>
                   <td>{formatCurrency(a.market_value, currency)}</td>
@@ -96,6 +95,29 @@ export default function PortfolioStatement(
                 </tr>
               ))}
             </tbody>
+            {/* The totals come from the payload, not from summing the rows, so the row cannot
+              * disagree with the headline above it. The four cells with no total are empty on
+              * purpose: quantity, average cost, price and ROI are not additive, and a dash or a
+              * repeated figure there would invite the reader to add them up. */}
+            <tfoot>
+              <tr>
+                <td>Total</td>
+                <td />
+                <td />
+                <td />
+                <td />
+                <td data-testid="total-market-value">
+                  {formatCurrency(taxSummary.total_portfolio_value, currency)}
+                </td>
+                <td data-testid="total-realized">
+                  {formatCurrency(taxSummary.total_realized_pnl, currency)}
+                </td>
+                <td data-testid="total-unrealized">
+                  {formatCurrency(taxSummary.total_unrealized_pnl, currency)}
+                </td>
+                <td />
+              </tr>
+            </tfoot>
           </table>
 
           <footer>

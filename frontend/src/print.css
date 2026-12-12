@@ -147,4 +147,16 @@
   /* 5. Break rules. */
   tr { break-inside: avoid; }
   .statement-headline { break-inside: avoid; }
+
+  /* 6. Repeat the column headers, and keep the totals on the last page only.
+        Chromium lays a bare `thead` out as a row group, so a statement longer than one page
+        printed page 2 onwards as nine unlabeled numeric columns -- the reader cannot tell
+        Market value from Realized on any page but the first. `table-header-group` is what
+        re-emits the header at the top of each page.
+        `tfoot` is the mirror image and defaults the other way: left alone it repeats at the
+        foot of EVERY page, which would restate the portfolio totals under each page's rows
+        and read as a running subtotal that never was. `table-row-group` keeps it a single
+        row at the end of the table. */
+  .statement-table thead { display: table-header-group; }
+  .statement-table tfoot { display: table-row-group; }
 }

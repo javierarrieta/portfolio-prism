@@ -110,6 +110,48 @@ describe('PortfolioStatement, populated', () => {
     expect(document.querySelectorAll('[data-testid="holdings"] tbody tr')).toHaveLength(1);
   });
 
+  it('scopes every column header to its column, so a screen reader reads a cell with its name', () => {
+    renderIt();
+    const scopes = Array.from(
+      document.querySelectorAll('[data-testid="holdings"] thead th')
+    ).map((th) => th.getAttribute('scope'));
+    expect(scopes).toEqual(Array(9).fill('col'));
+  });
+
+  it('prints the payload totals in a footer row, and leaves the non-additive columns empty', () => {
+    renderIt();
+    const foot = document.querySelector('[data-testid="holdings"] tfoot');
+    expect(foot).not.toBeNull();
+    // The payload totals, not a sum of the rows: the row cannot then disagree with the
+    // headline above it, which prints the same three figures.
+    expect(screen.getByTestId('total-market-value').textContent).toBe('€10,400.00');
+    expect(screen.getByTestId('total-realized').textContent).toBe('€1,234.57');
+    expect(screen.getByTestId('total-unrealized').textContent).toBe('-€800.00');
+    const cells = Array.from(foot!.querySelectorAll('td')).map((td) => td.textContent);
+    expect(cells[0]).toBe('Total');
+    // Quantity, average cost, price and ROI are not additive; a figure there would invite the
+    // reader to add them up.
+    for (const i of [1, 2, 3, 4, 8]) expect(cells[i]).toBe('');
+  });
+
+  it('prints the quantity the same way in every browser', () => {
+    render(
+      <PortfolioStatement
+        taxSummary={summary({ assets: [
+          { ...asset, current_shares: 1000 },
+          { ...asset, current_shares: 1234.5 },
+        ] })}
+        portfolio={portfolio} fetchedAt={fetchedAt}
+      />
+    );
+    const qty = Array.from(
+      document.querySelectorAll('[data-testid="holdings"] tbody td:nth-child(3)')
+    ).map((td) => td.textContent);
+    // `toLocaleString(undefined, …)` took the browser's locale, so a German browser printed
+    // `1.000` here on a statement reconciled against the CSV export's `1000`.
+    expect(qty).toEqual(['1,000', '1,234.5']);
+  });
+
   it('prints a display label for the asset type, and falls through for a type it has never seen', () => {
     render(
       <PortfolioStatement
