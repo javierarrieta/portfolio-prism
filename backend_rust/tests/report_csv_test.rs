@@ -240,7 +240,14 @@ async fn the_lot_pnl_column_sums_to_the_assets_realized_in_window() {
 
 #[tokio::test]
 async fn every_row_kind_reaches_the_file_and_nulls_are_empty_cells() {
-    let body = csv_body("every_row_kind_reaches_the_file_and_nulls_are_empty_cells", "strategy=FIFO&from=2024-01-01&to=2024-06-30").await;
+    // All three kinds asked for by name: the default selection is the realized pair, which
+    // `the_default_file_is_the_realized_kinds` pins. This test is about the file being able
+    // to carry every kind at all.
+    let body = csv_body(
+        "every_row_kind_reaches_the_file_and_nulls_are_empty_cells",
+        "strategy=FIFO&from=2024-01-01&to=2024-06-30&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED",
+    )
+    .await;
     let (header, rows) = parse(&body);
 
     let kinds: Vec<&str> = rows.iter().map(|r| cell(&header, r, "row_type")).collect();
@@ -264,6 +271,34 @@ async fn every_row_kind_reaches_the_file_and_nulls_are_empty_cells() {
     // notation, and neither would a plausible f64 regression produce one. Removed rather than
     // kept as decoration -- the real guarantee is `Decimal::to_string` in `decimal_cell` plus
     // the wire-form pins in `tax_report_test.rs`.)
+}
+
+#[tokio::test]
+async fn the_default_file_is_the_realized_kinds() {
+    // The default selection, pinned in the artifact the owner files away. The window and
+    // fixture are the ones `every_row_kind...` uses, which does have an open lot at the
+    // window end -- so the absence of `OPEN_LOT` here is the selection and not the position.
+    let body = csv_body(
+        "the_default_file_is_the_realized_kinds",
+        "strategy=FIFO&from=2024-01-01&to=2024-06-30",
+    )
+    .await;
+    let (header, rows) = parse(&body);
+
+    let kinds: Vec<&str> = rows.iter().map(|r| cell(&header, r, "row_type")).collect();
+    assert!(kinds.contains(&"SOLD_LOT"), "{kinds:?}");
+    assert!(kinds.contains(&"UNMATCHED"), "{kinds:?}");
+    assert!(!kinds.contains(&"OPEN_LOT"), "an open lot is not a closed position: {kinds:?}");
+
+    // Filtering rows moves no realized or basis figure: the file still states the open
+    // position's cost basis, because that is arithmetic and not a price. The two mark
+    // columns are empty cells instead -- the selection asked for no mark, and "0" would be
+    // a fabricated close. This is the CSV half of
+    // `selecting_kinds_moves_no_server_computed_total`.
+    let first = &rows[0];
+    assert_ne!(cell(&header, first, "asset_cost_basis"), "");
+    assert_eq!(cell(&header, first, "asset_market_value"), "");
+    assert_eq!(cell(&header, first, "asset_unrealized_at_end"), "");
 }
 
 #[tokio::test]

@@ -141,8 +141,8 @@ fn render_row(
         row.fx_rate_date_used.map(|d| d.to_string()).unwrap_or_default(),
         decimal_cell(totals.map(|t| t.realized_in_window)),
         decimal_cell(totals.map(|t| t.realized_cumulative)),
-        decimal_cell(totals.map(|t| t.unrealized_at_end)),
-        decimal_cell(totals.map(|t| t.market_value)),
+        decimal_cell(totals.and_then(|t| t.unrealized_at_end)),
+        decimal_cell(totals.and_then(|t| t.market_value)),
         decimal_cell(totals.map(|t| t.cost_basis)),
         row.sell_transaction_id.map(|v| v.to_string()).unwrap_or_default(),
         row.sell_date

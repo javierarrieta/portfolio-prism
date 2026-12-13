@@ -300,7 +300,12 @@ It carries three groups:
     `threshold_days`; the response does not repeat them at top level.
 *   **Rows:** `SOLD_LOT` and `OPEN_LOT` carry lot-level values only; `UNMATCHED` carries a
     sell id and an unmatched quantity — the quantity no buy lot covers — with all money
-    cells null.
+    cells null. *(Amended 2026-12-13: `?kinds=` selects which of the three are emitted and
+    defaults to `SOLD_LOT,UNMATCHED`, so an `OPEN_LOT` row is now asked for rather than
+    assumed. The realized and basis figures are not filtered with the rows, but the two that
+    need a market mark — `market_value` and `unrealized_at_end` — are `null` unless
+    `OPEN_LOT` was selected, and a selection without it resolves no close.
+    `../../release-notes/2026-12-13-tax-report-defaults-to-realized-rows.md`.)*
 
 Renderers must not sum row values. The CSV writes the server-computed totals verbatim and
 states which columns are legal to sum. A total derived in TypeScript is a double and

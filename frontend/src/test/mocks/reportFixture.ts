@@ -15,6 +15,9 @@ export const REPORT_FIXTURE: TaxReport = {
     portfolio_id: 1, portfolio_name: 'Retirement', base_currency: 'USD', strategy: 'FIFO',
     threshold_days: 30, requested_from: '2024-01-01', requested_to: '2024-06-30',
     splits_note: 'Splits are as recorded.',
+    // The realized selection: this fixture has one sold lot and no unmatched tail, which is
+    // a report that asked for `UNMATCHED` and had none to show.
+    kinds: ['SOLD_LOT', 'UNMATCHED'],
   },
   asset_totals: [{
     asset_id: 1, symbol: 'AAPL', asset_type: 'STOCK', asset_currency: 'USD',

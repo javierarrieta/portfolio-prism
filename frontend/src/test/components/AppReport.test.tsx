@@ -43,7 +43,32 @@ describe('the tax report tab', () => {
     // the bytes the route produced, not a client-side re-render of the payload. The API
     // prefix is part of the assertion because `buildReportQuery` returns a server path.
     expect(screen.getByTestId('download-csv').getAttribute('href')).toMatch(
-      /^\/api\/portfolios\/1\/tax-summary\?from=\d{4}-01-01&to=\d{4}-\d{2}-\d{2}&strategy=FIFO&threshold_days=30&format=csv$/,
+      /^\/api\/portfolios\/1\/tax-summary\?from=\d{4}-01-01&to=\d{4}-\d{2}-\d{2}&strategy=FIFO&threshold_days=30&kinds=SOLD_LOT%2CUNMATCHED&format=csv$/,
+    )
+  })
+
+  it('asks for the open lots only when the toggle says so, and the download follows', async () => {
+    // The default is the realized pair: an open lot is not a closed position. The toggle must
+    // change both the fetch and the download link -- one selection, one artifact -- or the file
+    // and the table would describe different reports from the same screen.
+    server.use(datedHandler())
+    render(<App />)
+    await userEvent.click(await screen.findByText('Tax Report'))
+    await waitFor(() => expect(screen.getByTestId('total-realized-in-window')).toBeInTheDocument())
+
+    expect(seen.some((q) => q.includes('kinds=SOLD_LOT%2CUNMATCHED'))).toBe(true)
+    expect(
+      screen.getByTestId('download-csv').getAttribute('href'),
+    ).toContain('kinds=SOLD_LOT%2CUNMATCHED')
+
+    await userEvent.click(screen.getByLabelText(/Show open lots/))
+    await waitFor(() =>
+      expect(seen.some((q) => q.includes('kinds=SOLD_LOT%2COPEN_LOT%2CUNMATCHED'))).toBe(true),
+    )
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('download-csv').getAttribute('href'),
+      ).toContain('kinds=SOLD_LOT%2COPEN_LOT%2CUNMATCHED'),
     )
   })
 

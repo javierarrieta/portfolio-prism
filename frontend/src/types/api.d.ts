@@ -74,8 +74,15 @@ export interface paths {
      * With a window the response is `ReportResponse`.
      *
      * No `params(...)` block, deliberately: the parameters come from the handler's own
-     * arguments, which is why `strategy`, `threshold_days`, `from`, `to` and `format` are
-     * all in the committed document without one. `?format=csv` (dated requests only) answers
+     * arguments, which is why `strategy`, `threshold_days`, `from`, `to`, `kinds` and `format`
+     * are all in the committed document without one. `?kinds=` (dated requests only) selects
+     * which row kinds the report answers with, comma-separated, from `SOLD_LOT`, `OPEN_LOT`
+     * and `UNMATCHED`; absent means the realized kinds (`SOLD_LOT,UNMATCHED`), because an
+     * open lot is not a closed position and a tax report is about closed positions unless its
+     * caller says otherwise. The selection is echoed in `context.kinds`, and it moves no
+     * server-computed total — but the two figures that need a market mark (`market_value`,
+     * `unrealized_at_end`) are null unless `OPEN_LOT` was asked for, and a selection without it
+     * resolves no close at all. `?format=csv` (dated requests only) answers
      * the same bytes the JSON payload carries, as a server-generated file: the CSV is a
      * projection of `ReportResponse`, so no number in it is re-derived. It is described here
      * rather than as a second content type for status 200, which utoipa's response map —
@@ -261,6 +268,11 @@ export interface components {
       /** Format: int64 */
       asset_id: number;
       asset_type: string;
+      /**
+       * @description The open position's cost, which needs no close: remaining quantity times the
+       * fee-amortised unit cost. Always a number, because it is arithmetic over recorded
+       * transactions rather than a price.
+       */
       cost_basis: string;
       /**
        * @description The asset's currency differs from the portfolio base, so its realized figures are
@@ -271,7 +283,7 @@ export interface components {
       fx_applied: boolean;
       /** Format: date */
       fx_rate_date_used?: string | null;
-      market_value: string;
+      market_value?: string | null;
       /**
        * Format: date
        * @description The close that priced this asset, and the date it actually came from. Null when no
@@ -285,7 +297,13 @@ export interface components {
       /** @description A SPLIT dated on or before the window end was applied to the lots in scope. */
       split_applied: boolean;
       symbol: string;
-      unrealized_at_end: string;
+      /**
+       * @description The open position marked at the window's close, and the gain that mark implies.
+       * `None` means **the mark was not asked for** — the request's `kinds` excluded
+       * `OPEN_LOT`, see `ReportContext.kinds` — never a fabricated zero: `Some(0)` means
+       * there was nothing open to mark, so the value really is zero.
+       */
+      unrealized_at_end?: string | null;
     };
     AssetUpdate: {
       currency: string;
@@ -465,6 +483,14 @@ export interface components {
      */
     ReportContext: {
       base_currency: string;
+      /**
+       * @description The row kinds actually answered, in `RowKind::ALL` order. Echoed rather than left to
+       * the reader for the reason `requested_from` is: a file with no open-lot rows must
+       * say whether that is the position or the selection. Absent `kinds` on the request
+       * means `RowKind::DEFAULT` — the realized kinds — so a caller that wants the lots
+       * still open at the window end asks for `OPEN_LOT` by name.
+       */
+      kinds: components["schemas"]["RowKind"][];
       /** Format: int64 */
       portfolio_id: number;
       portfolio_name: string;
@@ -577,13 +603,20 @@ export interface components {
       unrealized_gain_loss?: string | null;
       unrealized_roi?: string | null;
     };
-    /** @description The portfolio rollup: exactly the five per-asset figures, summed across assets. */
+    /**
+     * @description The portfolio rollup: exactly the five per-asset figures, summed across assets.
+     *
+     * The two mark-dependent figures are `None` when any asset could not be marked, which is
+     * what a realized-only selection makes of every asset still open at the window end. A
+     * partial sum would be a portfolio value missing one holding, so the rollup refuses to
+     * state one rather than understating it.
+     */
     ReportTotals: {
       cost_basis: string;
-      market_value: string;
+      market_value?: string | null;
       realized_cumulative: string;
       realized_in_window: string;
-      unrealized_at_end: string;
+      unrealized_at_end?: string | null;
     };
     ResolveRequest: {
       items: components["schemas"]["ItemRequestDto"][];
@@ -1309,8 +1342,15 @@ export interface operations {
    * With a window the response is `ReportResponse`.
    *
    * No `params(...)` block, deliberately: the parameters come from the handler's own
-   * arguments, which is why `strategy`, `threshold_days`, `from`, `to` and `format` are
-   * all in the committed document without one. `?format=csv` (dated requests only) answers
+   * arguments, which is why `strategy`, `threshold_days`, `from`, `to`, `kinds` and `format`
+   * are all in the committed document without one. `?kinds=` (dated requests only) selects
+   * which row kinds the report answers with, comma-separated, from `SOLD_LOT`, `OPEN_LOT`
+   * and `UNMATCHED`; absent means the realized kinds (`SOLD_LOT,UNMATCHED`), because an
+   * open lot is not a closed position and a tax report is about closed positions unless its
+   * caller says otherwise. The selection is echoed in `context.kinds`, and it moves no
+   * server-computed total — but the two figures that need a market mark (`market_value`,
+   * `unrealized_at_end`) are null unless `OPEN_LOT` was asked for, and a selection without it
+   * resolves no close at all. `?format=csv` (dated requests only) answers
    * the same bytes the JSON payload carries, as a server-generated file: the CSV is a
    * projection of `ReportResponse`, so no number in it is re-derived. It is described here
    * rather than as a second content type for status 200, which utoipa's response map —
@@ -1321,6 +1361,7 @@ export interface operations {
       query?: {
         format?: string | null;
         from?: string | null;
+        kinds?: string | null;
         strategy?: string | null;
         threshold_days?: number | null;
         to?: string | null;

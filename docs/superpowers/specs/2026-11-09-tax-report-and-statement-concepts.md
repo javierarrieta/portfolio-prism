@@ -44,6 +44,12 @@ Rows are at lot granularity, separated by the existing `row_type` column:
   does. Realized P&L lives here, in the per-lot `lot_pnl` column.
 * `OPEN_LOT` — one row per lot still holding quantity at `end`, priced at the last close
   at or before `end`. Unrealized P&L lives here.
+
+  > **Amended 2026-12-13:** this kind is now **opt-in**. `?kinds=` selects the row kinds a
+  > dated report answers with, and its default is the realized pair `SOLD_LOT,UNMATCHED` —
+  > an open lot is not a closed position, and a driver that taxed it would be inventing a
+  > regime. Nothing else about the row changes; see
+  > `../../release-notes/2026-12-13-tax-report-defaults-to-realized-rows.md`.
 * `UNMATCHED` — kept from the existing export: sold quantity no buy lot covers, money
   cells blank so `SUM(lot_pnl)` still equals realized P&L.
 

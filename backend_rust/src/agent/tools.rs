@@ -574,6 +574,13 @@ impl AgentServer {
             None => analytics::normalize_strategy(args.strategy.as_deref()),
         };
         let threshold = args.threshold_days.unwrap_or(30);
+        // Same parse as the route, so the tool cannot answer a selection the HTTP surface
+        // would refuse -- and so its default is the route's realized-only default rather
+        // than an accidental "everything".
+        let kinds = match analytics::parse_kinds(args.kinds.as_deref(), window.is_some()) {
+            Ok(k) => k,
+            Err(e) => return Ok(refused_report(&e)),
+        };
 
         let value = match window {
             Some(window) => {
@@ -585,6 +592,7 @@ impl AgentServer {
                     &strategy,
                     threshold,
                     &window,
+                    &kinds,
                     analytics::REPORT_DEADLINE,
                 )
                 .await
@@ -879,6 +887,11 @@ pub struct TaxSummaryArgs {
     pub from: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
+    /// Comma-separated row kinds (`SOLD_LOT`, `OPEN_LOT`, `UNMATCHED`). Dated reports only;
+    /// absent means the realized kinds, so an agent that wants the lots still open at the
+    /// window end must ask for `OPEN_LOT`.
+    #[serde(default)]
+    pub kinds: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

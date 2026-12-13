@@ -13,6 +13,7 @@ export interface ReportWindow { from: string; to: string }
 // is re-exported here because `ReportControls` and its test already import it from this module.
 import { isoDate } from './dates';
 export { isoDate };
+import type { ReportRowKind } from '../types';
 
 /**
  * The default window: the current year to date. Not January 1 to December 31 -- a December
@@ -73,16 +74,33 @@ export function quarterPresets(today: Date): ReportPreset[] {
  * date: `from` absent means inception and `to` absent means today, and inventing either
  * silently changes the number.
  *
+ * `kinds` is always sent, even when it is the server's default: the selection is what makes
+ * an `OPEN_LOT`-less file readable, and a request that leaves it out cannot be told from one
+ * that asked for the realized kinds. The tokens are the wire tokens, comma-separated like
+ * the parameter the route parses, and their order is the server's canonical order.
+ *
  * The path is the server's, without the `/api` prefix: the caller adds `API_BASE`, which is
  * the one place the prefix is written down (`utils/api.ts`).
  */
 export function buildReportQuery(
-  portfolioId: number, window: ReportWindow, strategy: string, thresholdDays: number,
+  portfolioId: number,
+  window: ReportWindow,
+  strategy: string,
+  thresholdDays: number,
+  kinds: readonly ReportRowKind[],
 ): string {
   const qs = new URLSearchParams();
   if (window.from) qs.set('from', window.from);
   if (window.to) qs.set('to', window.to);
   qs.set('strategy', strategy);
   qs.set('threshold_days', String(thresholdDays));
+  qs.set('kinds', kinds.join(','));
   return `/portfolios/${portfolioId}/tax-summary?${qs.toString()}`;
 }
+
+/**
+ * The kinds the tab asks for when the user has not chosen: the realized pair. An open lot is
+ * not a closed position, so it is opt-in — `OPEN_LOT_KINDS` is what the toggle adds.
+ */
+export const REALIZED_KINDS = ['SOLD_LOT', 'UNMATCHED'] as const;
+export const ALL_KINDS = ['SOLD_LOT', 'OPEN_LOT', 'UNMATCHED'] as const;

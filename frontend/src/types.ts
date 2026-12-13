@@ -180,6 +180,12 @@ export interface ReportContext {
   requested_from: string | null;
   requested_to: string;
   splits_note: string;
+  /**
+   * The row kinds the server answered with, in canonical order — the selection, echoed.
+   * Read it rather than inferring from `rows`: an empty open-lot set is a flat position and
+   * an unasked-for one at the same time, and only this field tells them apart.
+   */
+  kinds: ReportRowKind[];
 }
 
 export interface ReportAssetTotals {
@@ -189,8 +195,13 @@ export interface ReportAssetTotals {
   asset_currency: string;
   realized_in_window: string;
   realized_cumulative: string;
-  unrealized_at_end: string;
-  market_value: string;
+  /**
+   * The open position marked at the window's close. `null` means the mark was not asked
+   * for -- the request's `kinds` excluded `OPEN_LOT` -- never a zero: `"0"` means there was
+   * nothing open to mark.
+   */
+  unrealized_at_end: string | null;
+  market_value: string | null;
   cost_basis: string;
   price_date_used: string | null;
   fx_rate_date_used: string | null;
@@ -202,8 +213,9 @@ export interface ReportAssetTotals {
 export interface ReportTotals {
   realized_in_window: string;
   realized_cumulative: string;
-  unrealized_at_end: string;
-  market_value: string;
+  /** `null` while any asset in the rollup is unmarked: a partial sum would understate it. */
+  unrealized_at_end: string | null;
+  market_value: string | null;
   cost_basis: string;
 }
 
