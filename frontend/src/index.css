@@ -216,8 +216,14 @@ button, input, select, textarea {
   margin-bottom: 32px;
 }
 
-.header-title h1 {
+/* The portfolio name, styled like the `<h1>` it replaced (issue #115). It is a plain
+   element because it labels the shell, not the document -- see App.tsx. `font-weight` and
+   `letter-spacing` are restated here because the shared heading rule near the top of this
+   file only matches heading elements, so nothing else would supply them. */
+.header-title-name {
   font-size: 2rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   margin-bottom: 4px;
 }
 

@@ -38,6 +38,25 @@ describe('statement tab', () => {
     })
   })
 
+  it('renders exactly one h1 -- the document title, not the shell label', async () => {
+    const user = userEvent.setup()
+    const { container } = render(<App />)
+    await user.click(await screen.findByText('Printable Statement'))
+    await waitFor(() => expect(screen.getByTestId('print-button')).toBeInTheDocument())
+
+    const h1s = container.querySelectorAll('h1')
+    expect(h1s).toHaveLength(1)
+    expect(h1s[0].textContent).toBe('Portfolio Statement')
+
+    // Issue #115: the shell's header used to be an <h1> too, so this tab's outline read
+    // h1 (portfolio name) -> h1 (document title). It is demoted, not deleted: the name still
+    // labels the content column. print.css hides the whole row on paper, which is why the
+    // sheet never needed this fix -- only the screen did.
+    const shell = container.querySelector('.header-row')
+    expect(shell?.querySelector('.header-title-name')?.textContent).toBe('Test Portfolio')
+    expect(shell?.querySelector('h1, h2, h3, h4, h5, h6')).toBeNull()
+  })
+
   it('renders nothing while the loaded summary belongs to another portfolio', async () => {
     const user = userEvent.setup()
     // Portfolio 2's tax-summary never resolves, so after the switch taxSummary still
