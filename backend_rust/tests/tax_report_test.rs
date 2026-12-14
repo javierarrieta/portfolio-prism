@@ -1093,6 +1093,10 @@ async fn a_split_only_asset_is_flat_and_needs_no_close() {
     // D6 item 6. A SPLIT creates no lot and consumes none, so nothing is open and no close
     // is needed. No prices are seeded: with a reachable close today's code already emits
     // this shape, so a seeded fixture would pass before the change and prove nothing.
+    //
+    // `OPEN_LOT` is asked for by name, because the flat-position rule is about the mark: a
+    // realized-only selection resolves no close whatever the position, so the default would
+    // prove the wrong thing here.
     let (pool, user) = db_with_user("a_split_only_asset_is_flat_and_needs_no_close").await;
     let port_id = common::seed_portfolio(&pool, user, "Split Only", "USD").await;
     let asset = common::seed_asset(&pool, port_id, "SPLTT", "Split Only Corp").await;
@@ -1101,7 +1105,7 @@ async fn a_split_only_asset_is_flat_and_needs_no_close() {
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1179,7 +1183,7 @@ async fn a_flat_foreign_asset_reports_no_provenance_and_converts_nothing_at_the_
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1208,7 +1212,7 @@ async fn a_flat_foreign_assets_csv_cells_are_empty_not_zero() {
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?from=2024-01-01&to=2024-03-31&format=csv"
+            "/api/portfolios/{port_id}/tax-summary?from=2024-01-01&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED&format=csv"
         ))
         .dispatch()
         .await;
@@ -1657,8 +1661,10 @@ async fn a_realized_only_report_over_an_open_position_needs_no_close() {
     // shape that used to be unreachable.
     assert!(report["rows"].as_array().unwrap().is_empty(), "{:?}", report["rows"]);
 
-    // And the CSV agrees, because it is the same payload: the two mark columns are empty
-    // cells rather than a fabricated zero, while the basis is stated.
+    // And the CSV is the same payload: header-only like the JSON, and still declaring the
+    // mark columns even though this report carries no mark. The empty-cell contract itself
+    // is asserted in `report_csv_test.rs::the_default_file_is_the_realized_kinds`, where
+    // the fixture does emit a row.
     let csv = client
         .get(format!(
             "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-02-03&format=csv"
@@ -1673,4 +1679,73 @@ async fn a_realized_only_report_over_an_open_position_needs_no_close() {
     for column in ["asset_market_value", "asset_unrealized_at_end", "asset_cost_basis"] {
         assert!(header.contains(&column), "{column} must still be declared");
     }
+}
+
+#[tokio::test]
+async fn a_realized_only_foreign_holding_resolves_no_valuation_rate() {
+    // A realized-only selection asks for no mark, so it must not resolve the window-end
+    // (valuation-date) rate either: that rate converts the open lots' market value, and
+    // there is no market value in this report. A foreign holding's *realized* legs are
+    // still converted at their own transaction dates, so `fx_applied` stays true and the
+    // pair is still required -- only the window-end conversion is gone.
+    //
+    // No asset close is seeded at all. The first request proves the realized-only report
+    // answers without one; the second asks for `OPEN_LOT` and proves the price really is
+    // missing, so the 200 cannot be a defaulted or cached close.
+    let (pool, user) = db_with_user("a_realized_only_foreign_holding_resolves_no_valuation_rate").await;
+    let port_id = common::seed_portfolio(&pool, user, "FX Realized", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "AAPL", "Apple", "USD").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 130.0, 0.0, "2024-03-08T00:00:00Z").await;
+
+    // The buy- and sell-date rows convert the realized legs at their own dates; the
+    // 2024-03-28 row is the one a valuation-date lookup would have used for
+    // `to = 2024-03-31`. The response must not name that one: it belongs to a mark nobody
+    // asked for. Seeded close to the window end so the pair is fresh for the prefetch.
+    common::seed_rate(&pool, "USD", "EUR", day("2024-01-02"), "0.8700").await;
+    common::seed_rate(&pool, "USD", "EUR", day("2024-03-08"), "0.9125").await;
+    common::seed_rate(&pool, "USD", "EUR", day("2024-03-28"), "0.9000").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "a realized-only report needs no close");
+    let report: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = &report["asset_totals"][0];
+    assert_eq!(totals["fx_applied"], true, "the realized legs are converted");
+    assert_eq!(totals["market_value"], serde_json::Value::Null);
+    assert_eq!(totals["unrealized_at_end"], serde_json::Value::Null);
+    assert_eq!(totals["price_date_used"], serde_json::Value::Null);
+    assert_eq!(totals["price_source"], serde_json::Value::Null);
+    assert_eq!(
+        totals["fx_rate_date_used"], serde_json::Value::Null,
+        "no mark was wanted, so no window-end rate date may be echoed",
+    );
+    assert_ne!(
+        dec_at(totals, "/cost_basis"), Decimal::ZERO,
+        "the open position's basis is arithmetic, and needs no price or valuation date",
+    );
+    assert_ne!(
+        dec_at(totals, "/realized_in_window"), Decimal::ZERO,
+        "the realized legs are still converted at their own transaction dates",
+    );
+    // The default selection answered the sale and nothing about the open position.
+    let kinds: Vec<&str> = report["rows"].as_array().unwrap().iter()
+        .map(|r| r["row_type"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"SOLD_LOT"), "{kinds:?}");
+    assert!(!kinds.contains(&"OPEN_LOT"), "{kinds:?}");
+
+    // The mark is what `OPEN_LOT` buys: asking for it asks for the close, and none exists.
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity, "OPEN_LOT asks for the missing close");
 }

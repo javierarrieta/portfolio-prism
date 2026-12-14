@@ -197,7 +197,9 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
   // selected the three end-of-window figures are hidden, because on a realized-only report
   // "Unrealized at end" invites exactly the reading this selection exists to prevent. The
   // payload still carries them, and so does every CSV row's `asset_*` columns; this is
-  // visibility, not arithmetic.
+  // visibility, not arithmetic. Same rule for "Price as of": a selection without `OPEN_LOT`
+  // resolves no close, so every cell would be an em dash and the column would be a heading
+  // over nothing.
   const showsOpenLots = context.kinds.includes('OPEN_LOT');
   // `requested_from` is null when the portfolio holds no transaction on or before `to`
   // (`api_routes/analytics.rs:839`, `schemas.rs:318-323`); the route's own CSV prints
@@ -242,7 +244,7 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
           <thead>
             <tr>
               <th>Symbol</th><th>Kind</th><th>Date</th><th>Quantity</th>
-              <th>Value</th><th>Gain/Loss</th><th>Price as of</th>
+              <th>Value</th><th>Gain/Loss</th>{showsOpenLots && <th>Price as of</th>}
             </tr>
           </thead>
           <tbody>
@@ -260,7 +262,9 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
                   {/* `== null`, not `=== null`: a key that is absent entirely must read as unknown, not as a formatted zero. */}
                   <td>{c.value == null ? '—' : formatCurrency(c.value, currency)}</td>
                   <td>{c.gain == null ? '—' : formatCurrency(c.gain, currency)}</td>
-                  <td data-testid={`row-${i}-price-date`}>{row.price_date_used ?? '—'}</td>
+                  {showsOpenLots && (
+                    <td data-testid={`row-${i}-price-date`}>{row.price_date_used ?? '—'}</td>
+                  )}
                 </tr>
               );
             })}

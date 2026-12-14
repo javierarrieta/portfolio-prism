@@ -454,11 +454,13 @@ pub struct ReportContext {
     /// figures. A constant string in the payload rather than prose in each renderer,
     /// because the CSV carries it as a cell (the file's first row is the header row).
     pub splits_note: String,
-    /// The row kinds actually answered, in `RowKind::ALL` order. Echoed rather than left to
-    /// the reader for the reason `requested_from` is: a file with no open-lot rows must
-    /// say whether that is the position or the selection. Absent `kinds` on the request
-    /// means `RowKind::DEFAULT` — the realized kinds — so a caller that wants the lots
-    /// still open at the window end asks for `OPEN_LOT` by name.
+    /// The row kinds the caller selected, echoed in `RowKind::ALL` order. It records the
+    /// selection, not the position: `["SOLD_LOT","UNMATCHED"]` is what an absent `kinds`
+    /// answers whether or not the portfolio held an open lot. Asking for `OPEN_LOT` (so the
+    /// echo contains it) and getting no open-lot rows is what proves the position was flat
+    /// at the window end. Absent `kinds` on the request means `RowKind::DEFAULT` — the
+    /// realized kinds — so a caller that wants the lots still open at the window end asks
+    /// for `OPEN_LOT` by name.
     pub kinds: Vec<RowKind>,
 }
 
@@ -488,15 +490,20 @@ pub struct AssetTotals {
     #[serde(with = "decimal_json")]
     pub cost_basis: Decimal,
     /// The close that priced this asset, and the date it actually came from. Null when no
-    /// close was needed — either the asset has no transaction at or before the window end,
-    /// or it has no open position there.
+    /// close was needed — the asset has no transaction at or before the window end, it has
+    /// no open position there, or the selection excluded `OPEN_LOT` and so resolved no close
+    /// at all (see `ReportContext.kinds`).
     pub price_date_used: Option<NaiveDate>,
+    /// The valuation-date rate that converted the open position's mark. Null when no mark
+    /// was wanted: the selection excluded `OPEN_LOT`, or the position is flat. The realized
+    /// legs are converted at their own transaction dates and do not use this cell.
     pub fx_rate_date_used: Option<NaiveDate>,
     pub price_source: Option<PriceSource>,
     /// The asset's currency differs from the portfolio base, so its realized figures are
     /// converted at their transaction-date rates. Not an assertion that a valuation-date
-    /// rate was used: a flat position converts its realized legs and marks nothing, so
-    /// this is `true` beside a null `fx_rate_date_used`.
+    /// rate was used: a flat position, or a selection that excluded `OPEN_LOT`, converts its
+    /// realized legs and marks nothing, so this is `true` beside a null
+    /// `fx_rate_date_used`.
     pub fx_applied: bool,
     /// A SPLIT dated on or before the window end was applied to the lots in scope.
     pub split_applied: bool,

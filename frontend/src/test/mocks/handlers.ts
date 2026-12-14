@@ -1,7 +1,7 @@
 import { http, HttpResponse } from 'msw'
 import type { Portfolio, Asset } from '../../types'
 import type { AssetType } from '../../types'
-import { REPORT_FIXTURE } from './reportFixture'
+import { REPORT_FIXTURE, REPORT_WITH_OPEN_LOTS_FIXTURE } from './reportFixture'
 
 export const handlers = [
   http.get('/api/portfolios', () => {
@@ -138,7 +138,11 @@ export const handlers = [
      // tab would receive the summary body and its renderer would show nothing, which is the
      // failure the dated tests exist to catch.
      if (url.searchParams.has('from') || url.searchParams.has('to')) {
-       return HttpResponse.json(REPORT_FIXTURE)
+       return HttpResponse.json(
+         url.searchParams.get('kinds')?.includes('OPEN_LOT')
+           ? REPORT_WITH_OPEN_LOTS_FIXTURE
+           : REPORT_FIXTURE,
+       )
      }
      return HttpResponse.json({ currency: 'USD', total_portfolio_value: 5000, total_realized_pnl: 0, total_unrealized_pnl: 0, assets: [] })
    }),

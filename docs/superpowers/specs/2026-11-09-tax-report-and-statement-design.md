@@ -91,7 +91,11 @@ signal.
     inputs*, the same numbers come out on regeneration. The CSV records the strategy, the
     threshold, the portfolio base currency, the requested date range, the
     `price_date_used` and `fx_rate_date_used` per asset, and a `price_source` flag saying
-    where each value came from. The printable statement prints a **subset** — portfolio, base
+    where each value came from. *(Amended 2026-12-13: when the request's `kinds` excludes
+    `OPEN_LOT` no close is resolved, so those three provenance columns are empty for that
+    asset and the realized figures come from the recorded transaction prices and their
+    transaction-date FX rates. The selection is echoed in `context.kinds` in the JSON; it is
+    not a CSV column.)* The printable statement prints a **subset** — portfolio, base
     currency, strategy, threshold, and its own dates — and no per-asset pricing provenance,
     because it renders the undated response, which carries none. See
     `2026-11-09-portfolio-statement-print.md`, *Non-Goals*. The pricing-layer fixes are what make this hold; a split recorded after the fact
@@ -291,8 +295,10 @@ required money (`db_types.rs:22`) and `decimal_opt_json` for nullable money
 It carries three groups:
 
 *   **Run context:** portfolio id and name, base currency, strategy, `threshold_days`,
-    the requested `[start, end]`, the `price_date_used` and `fx_rate_date_used` per asset,
-    a `price_source` flag per asset, and a statement that splits are as recorded.
+    the requested `[start, end]`, the row kinds the request selected (`kinds`, in the JSON),
+    the `price_date_used` and `fx_rate_date_used` per asset, a `price_source` flag per asset —
+    all three provenance fields are null when the selection resolved no close — and a
+    statement that splits are as recorded.
 *   **Totals:** per-asset `realized_in_window`, `realized_cumulative`,
     `unrealized_at_end`, `market_value` and `cost_basis`, plus a portfolio rollup carrying
     exactly those five fields summed across assets. Computed in Rust from the same replay

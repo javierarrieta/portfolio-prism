@@ -1024,3 +1024,66 @@ async fn a_staged_import_through_the_tool_survives_a_provider_outage() {
         "the asset is stored and priced by its label; nothing was resolved to record"
     );
 }
+
+#[tokio::test]
+async fn tax_summary_tool_takes_the_same_row_selection_as_the_route() {
+    // `kinds` is parsed by the same helper as the route, so the tool must answer the same
+    // selection and the same refusals. Before this test the argument was new code with no
+    // coverage: deleting it, ignoring it, or accepting it without a window all left the
+    // suite green, and the release note's "the MCP tool takes the same parameter" was
+    // unpinned.
+    let (pool, user, client) = client("mcp_tax_summary_kinds").await;
+    let secret = token(&pool, user, &["read"]).await;
+    rpc(&client, initialize(1), Some(&secret)).await;
+    let (portfolio, _) = seed_rows(&pool, user).await;
+
+    // The default is the realized pair. `seed_rows` leaves 1.0 unit open and seeds no
+    // prices, so a tool that asked for the mark -- or ignored `kinds` and answered
+    // everything -- would fail here instead of answering rows.
+    let (_, resp) = rpc(
+        &client,
+        call(2, "get_tax_summary", json!({
+            "portfolio_id": portfolio, "from": "2024-01-01", "to": "2024-03-31"
+        })),
+        Some(&secret),
+    )
+    .await;
+    let body = payload(&resp);
+    assert_eq!(body["context"]["kinds"], json!(["SOLD_LOT", "UNMATCHED"]), "{body}");
+    let kinds: Vec<&str> = body["rows"].as_array().unwrap().iter()
+        .map(|r| r["row_type"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"SOLD_LOT"), "{kinds:?}");
+    assert!(!kinds.contains(&"OPEN_LOT"), "{kinds:?}");
+
+    // Asking for the open lots asks for a close the fixture does not have, and the tool
+    // must refuse with the route's body rather than answer a selection it could not honour.
+    let (_, resp) = rpc(
+        &client,
+        call(3, "get_tax_summary", json!({
+            "portfolio_id": portfolio, "from": "2024-01-01", "to": "2024-03-31",
+            "kinds": "OPEN_LOT"
+        })),
+        Some(&secret),
+    )
+    .await;
+    let body = payload(&resp);
+    assert_eq!(body["missing_prices"], json!(["IWDA"]), "{body}");
+
+    // `kinds` without a window is refused, not ignored: the undated answer has no rows to
+    // select, which is the same rule the route applies.
+    let (_, resp) = rpc(
+        &client,
+        call(4, "get_tax_summary", json!({
+            "portfolio_id": portfolio, "kinds": "SOLD_LOT"
+        })),
+        Some(&secret),
+    )
+    .await;
+    let body = payload(&resp);
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(error.contains("kinds"), "the refusal names the parameter: {body}");
+    assert!(
+        error.contains("from") && error.contains("to"),
+        "and says a window is what it needs: {body}"
+    );
+}

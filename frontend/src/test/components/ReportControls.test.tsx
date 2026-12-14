@@ -3,7 +3,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ReportControls, { TaxReportTable } from '../../components/ReportControls'
 import { currentYearToDate, buildReportQuery, isoDate } from '../../utils/reportWindow'
-import { REPORT_FIXTURE } from '../mocks/reportFixture'
+import { REPORT_FIXTURE, REPORT_WITH_OPEN_LOTS_FIXTURE } from '../mocks/reportFixture'
 import type { ReportErrorBody } from '../../types'
 
 const window2024 = { from: '2024-01-01', to: '2024-06-30' }
@@ -152,6 +152,19 @@ describe('ReportControls', () => {
     expect(onIncludeOpenLotsChange).toHaveBeenCalledWith(true)
   })
 
+  it('reflects the selection it was given and asks for the opposite on click', async () => {
+    // The other direction. A control whose `checked` prop ignores `includeOpenLots` would
+    // keep showing "unchecked" after the user turned the open lots on -- the control lying
+    // about the selection it drives -- and a handler that always sent `ALL_KINDS` would
+    // leave the open lots in the fetch after the box was cleared.
+    const onIncludeOpenLotsChange = vi.fn()
+    renderControls({ includeOpenLots: true, onIncludeOpenLotsChange })
+    const toggle = screen.getByLabelText(/Show open lots/)
+    expect(toggle).toBeChecked()
+    await userEvent.click(toggle)
+    expect(onIncludeOpenLotsChange).toHaveBeenCalledWith(false)
+  })
+
   it('offers no download without a window, because `format=csv` alone is a 422', () => {
     render(
       <ReportControls window={{ from: '', to: '' }} onWindowChange={() => {}} includeOpenLots={false}
@@ -181,11 +194,11 @@ describe('ReportControls', () => {
 
 describe('TaxReportTable', () => {
   it('prints the payload totals and never a sum of the rows', () => {
-    // Review Focus 2. The rows' `lot_pnl` sums to 1800.00 and the payload's total is
+    // Review Focus 2. The rows' `lot_pnl` sums to 2400.00 and the payload's total is
     // 1234.56; the screen must show the server's figure.
     render(<TaxReportTable report={REPORT_FIXTURE} />)
     expect(screen.getByTestId('total-realized-in-window')).toHaveTextContent('$1,234.56')
-    expect(screen.getByTestId('total-realized-in-window')).not.toHaveTextContent('1,800.00')
+    expect(screen.getByTestId('total-realized-in-window')).not.toHaveTextContent('2,400.00')
   })
 
   it('says widening the window past a sale can produce a missing price', () => {
@@ -233,35 +246,35 @@ describe('TaxReportTable', () => {
     expect(screen.getByText(/the dates or the strategy have to change/i)).toBeInTheDocument()
   })
 
-  it('hides the end-of-window figures when the payload carries no open lots', () => {
+  it('hides the end-of-window figures and the close column when the payload carries no open lots', () => {
     // A realized-only report that still displayed "Unrealized at end" would invite the same
     // reading the row selection exists to prevent: unrealized P&L is not in the window and is
     // not reportable. The figures are still in the payload and in the CSV's `asset_*`
     // columns; this is visibility, and it is decided by the server's own `context.kinds` echo
-    // rather than by counting rows.
+    // rather than by counting rows. The same rule hides "Price as of": no close was resolved,
+    // so every cell would be an em dash under a heading that promises provenance.
     render(<TaxReportTable report={REPORT_FIXTURE} />)
     expect(screen.getByTestId('total-realized-in-window')).toBeInTheDocument()
     expect(screen.queryByTestId('total-unrealized-at-end')).toBeNull()
     expect(screen.queryByTestId('total-market-value')).toBeNull()
     expect(screen.queryByTestId('total-cost-basis')).toBeNull()
+    expect(screen.queryByRole('columnheader', { name: 'Price as of' })).toBeNull()
+    expect(screen.queryByTestId('row-0-price-date')).toBeNull()
   })
 
   it('shows them again when the open lots were asked for', () => {
-    render(
-      <TaxReportTable
-        report={{
-          ...REPORT_FIXTURE,
-          context: { ...REPORT_FIXTURE.context, kinds: ['SOLD_LOT', 'OPEN_LOT', 'UNMATCHED'] },
-        }}
-      />,
-    )
-    expect(screen.getByTestId('total-unrealized-at-end')).toHaveTextContent('$2,500.00')
-    expect(screen.getByTestId('total-market-value')).toHaveTextContent('$12,500.00')
-    expect(screen.getByTestId('total-cost-basis')).toHaveTextContent('$10,000.00')
+    // The payload here is the marked one, because a realized-only payload cannot carry these
+    // figures: the server nulls them unless `OPEN_LOT` was selected.
+    render(<TaxReportTable report={REPORT_WITH_OPEN_LOTS_FIXTURE} />)
+    expect(screen.getByTestId('total-unrealized-at-end')).toHaveTextContent('$500.00')
+    expect(screen.getByTestId('total-market-value')).toHaveTextContent('$2,500.00')
+    expect(screen.getByTestId('total-cost-basis')).toHaveTextContent('$2,000.00')
+    expect(screen.getByRole('columnheader', { name: 'Price as of' })).toBeInTheDocument()
+    expect(screen.getByTestId('row-0-price-date')).toHaveTextContent('2024-06-28')
   })
 
   it('names the window that was actually applied and the close it used', () => {
-    render(<TaxReportTable report={REPORT_FIXTURE} />)
+    render(<TaxReportTable report={REPORT_WITH_OPEN_LOTS_FIXTURE} />)
     expect(screen.getByTestId('report-context')).toHaveTextContent('2024-01-01')
     expect(screen.getByTestId('report-context')).toHaveTextContent('2024-06-30')
     expect(screen.getByTestId('row-0-price-date')).toHaveTextContent('2024-06-28')

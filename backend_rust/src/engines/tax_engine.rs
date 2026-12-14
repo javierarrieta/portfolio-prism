@@ -933,6 +933,14 @@ impl TaxLotEngine {
     /// the SPLIT branch rescales every lot in scope: a split dated after `end` would
     /// move the cost basis of a window that closed before it happened.
     ///
+    /// A `current_price` of zero means **no mark is wanted**, not "the instrument is
+    /// worth nothing" — `build_tax_report` passes zero when its row selection excludes
+    /// `OPEN_LOT`, and the no-close probe passes it to ask whether anything is open
+    /// without pricing it. Such a caller discards `market_value`, so the valuation-date
+    /// rate is not resolved: it exists only to convert the mark, and asking for it would
+    /// be an outbound call, a failure mode, and a `fx_rate_date_used` for a conversion
+    /// that produced nothing.
+    ///
     /// `too_many_arguments` is silenced for the same reason as `calculate_lots`: the
     /// tenth is the `DbPool` threaded through for `get_rate`.
     #[allow(clippy::too_many_arguments)]
@@ -1002,7 +1010,14 @@ impl TaxLotEngine {
         // cell would lie. `replay` (:639) and `calculate_lots` (:795) still use a plain
         // `!=`; neither exposes provenance, so the difference is invisible today and is
         // tracked rather than changed here, since :795 is the live undated path.
-        let current_price_base = if !asset_currency.eq_ignore_ascii_case(base_currency) {
+        let current_price_base = if current_price.is_zero() {
+            // No mark wanted (see the doc comment): skip the valuation-date lookup rather
+            // than spend a provider call and a failure mode on a figure every zero-price
+            // caller discards. The realized legs in `replay` have already done their own
+            // per-transaction-date conversions by now, so nothing in the response loses a
+            // number -- only the provenance of a mark that does not exist stays absent.
+            Decimal::ZERO
+        } else if !asset_currency.eq_ignore_ascii_case(base_currency) {
             // The market-value leg marks the position at the close the caller quoted for
             // `valuation_date`, so it is converted at that date's rate. The realized legs
             // in `replay` are each converted at their own transaction date, which is the
