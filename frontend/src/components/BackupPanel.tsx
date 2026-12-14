@@ -665,10 +665,10 @@ export default function BackupPanel({ portfolios }: Props) {
   const replaceConfirmed = confirm === 'REPLACE' && confirmFor === plan;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+    <div className="backup-panel">
       <ExportCard portfolios={portfolios} caps={caps} />
 
-      <section className="glass-card" data-testid="restore-card">
+      <section className="glass-card panel-card" data-testid="restore-card">
         <h2>Restore a backup</h2>
         <p className="text-muted">
           Choose a bundle file, preview what it changes, then restore. Nothing is written until
@@ -768,7 +768,7 @@ export default function BackupPanel({ portfolios }: Props) {
           />
         </div>
 
-        <fieldset style={{ border: 0, padding: 0, marginBottom: '12px' }}>
+        <fieldset className="backup-mode">
           <legend>Mode</legend>
           <label>
             <input type="radio" name="mode" value="copy" checked={mode === 'copy'}
@@ -784,7 +784,7 @@ export default function BackupPanel({ portfolios }: Props) {
         </fieldset>
 
         {mode === 'replace' && (
-          <label style={{ display: 'block', marginBottom: '12px' }}>
+          <label className="backup-check">
             Type <strong>REPLACE</strong> to confirm that everything you own will be deleted
             <input
               data-testid="replace-confirm"
@@ -808,7 +808,7 @@ export default function BackupPanel({ portfolios }: Props) {
         )}
 
         {plan && (
-          <div data-testid="preview-summary" role="status" style={{ marginTop: '12px' }}>
+          <div data-testid="preview-summary" role="status" className="backup-plan">
             {/* One `PlanSideView` per side, so the sentence the summary used to be is
                 the first line of the detail rather than a second copy of it. The
                 listing under it is the server's own bounded one — this renders what
@@ -877,17 +877,17 @@ export default function BackupPanel({ portfolios }: Props) {
         </button>
 
         {restoreError && (
-          <div data-testid="restore-error" role="alert" style={{ marginTop: '12px', color: 'var(--color-danger)' }}>
+          <div data-testid="restore-error" role="alert" style={{ color: 'var(--color-danger)' }}>
             {restoreError}
           </div>
         )}
         {restoreResult && (
-          <div data-testid="restore-result" role="status" style={{ marginTop: '12px' }}>
+          <div data-testid="restore-result" role="status">
             {restoreSentence(restoreResult)}
           </div>
         )}
         {restoreResult && owned && (
-          <div data-testid="restore-owned" style={{ marginTop: '12px' }}>
+          <div data-testid="restore-owned">
             <PlanSideView title="Your portfolios now" side={owned} />
           </div>
         )}
@@ -896,7 +896,7 @@ export default function BackupPanel({ portfolios }: Props) {
             would print "Your portfolios now …" and "could not be read back" about the
             same write the moment that ever stops holding. */}
         {restoreResult && !owned && ownedFailed && (
-          <p data-testid="restore-owned-failed" className="text-muted" style={{ marginTop: '8px' }}>
+          <p data-testid="restore-owned-failed" className="text-muted">
             The restore succeeded, but your data could not be read back to confirm it. Reload to see what is there.
           </p>
         )}
@@ -973,20 +973,20 @@ function ExportCard({ portfolios, caps }: { portfolios: PortfolioOption[]; caps:
   }
 
   return (
-    <section className="glass-card" data-testid="export-card">
+    <section className="glass-card panel-card" data-testid="export-card">
       <h2>Export a backup</h2>
       <p className="text-muted">
         Choose the portfolios to include. The file is downloaded to your device and is never
         stored on the server.
       </p>
       {caps && (
-        <p className="text-muted" data-testid="caps-note" style={{ fontSize: '0.8rem' }}>
+        <p className="text-muted backup-caps-note" data-testid="caps-note">
           {`A bundle is refused above ${caps.max_rows.toLocaleString('en-US')} rows or ` +
             `${caps.max_bytes.toLocaleString('en-US')} bytes.`}
         </p>
       )}
       {portfolios.length === 0 && <p data-testid="no-portfolios">No portfolios to export.</p>}
-      <ul style={{ listStyle: 'none', padding: 0, display: 'grid', gap: '8px' }}>
+      <ul className="backup-portfolio-list">
         {portfolios.map((p) => (
           <li key={p.id}>
             <label>
@@ -1020,7 +1020,7 @@ function ExportCard({ portfolios, caps }: { portfolios: PortfolioOption[]; caps:
           put a price section in a bundle this panel cannot apply. The gate opens when
           this panel grows an `apply_prices` control, not before. */}
       {caps?.allow_price_restore && (
-        <label style={{ display: 'block', marginTop: '12px' }}>
+        <label className="backup-check">
           <input
             data-testid="include-prices"
             type="checkbox"
@@ -1062,7 +1062,7 @@ function ExportCard({ portfolios, caps }: { portfolios: PortfolioOption[]; caps:
         <div
           data-testid="export-error"
           role="alert"
-          style={{ marginTop: '12px', color: 'var(--color-danger)' }}
+          style={{ color: 'var(--color-danger)' }}
         >
           {exportError}
         </div>

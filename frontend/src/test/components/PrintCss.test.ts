@@ -49,9 +49,10 @@ describe('print.css', () => {
     expect(declarations).not.toMatch(/overflow-wrap|word-break|hyphens/);
   });
 
-  it('collapses .main-content print padding for the statement only, and keeps 24px at the bottom', () => {
-    // The 80px this buys back is what the nine-column fit is measured against: the printed box
-    // is the full 688px @page content box, not 608px. The :has() scope is load-bearing —
+  it('collapses most of .main-content print padding for the statement only, and keeps 24px at the bottom', () => {
+    // The 64px this buys back is what the nine-column fit is measured against: the printed box
+    // is 656px, not the full 688px @page content box and not the 608px an unoverridden
+    // .main-content would leave. The :has() scope is load-bearing —
     // unscoped, every other tab loses its padding too — and specificity (0,2,0) beats
     // .main-content's (0,1,0) in index.css without !important.
     // This text assertion is the ONLY thing anywhere that sees the rule being deleted. That was
@@ -60,7 +61,10 @@ describe('print.css', () => {
     // margin, not necessity. It used to look measurable as a Type column squeezed to 37px
     // with MUTUAL_FUND broken across lines, but that measurement belonged to the raw enum and to
     // the Type-column break rule this stylesheet no longer has.
-    expect(css).toMatch(/\.main-content:has\(\[data-print="statement"\]\)\s*\{\s*padding:\s*0 0 24px/);
+    // The 16px is pinned because it is a measured budget, not a taste value: the table's
+    // max-content is 603px and the widest shape ever measured here is 635px, so 656px is what
+    // leaves clearance. Someone who raises this to 24px leaves that worst case 5px.
+    expect(css).toMatch(/\.main-content:has\(\[data-print="statement"\]\)\s*\{\s*padding:\s*0 16px 24px/);
   });
 
   it('collapses the two-column grid and keeps the headline off a page break', () => {

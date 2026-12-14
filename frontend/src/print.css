@@ -46,8 +46,17 @@
         of slack, bought when the Type column stopped printing the raw enum. So deleting this costs
         nothing today, and PrintCss.test.ts — which pins this line as text — is the only gate that
         would notice. Read that as "do not fear deleting it", not as "it is safe to delete": the
-        slack belongs to today's fixture, and rule 4's ceiling argument is untouched by it. */
-  .main-content:has([data-print="statement"]) { padding: 0 0 24px; }
+        slack belongs to today's fixture, and rule 4's ceiling argument is untouched by it.
+
+        It now gives back 16px of that 40px rather than all of it. The 0 was bought for a table that
+        no longer needs it: measured at the shipped fixture under emulated print media, the table's
+        min-content is 566px and its max-content 603px, so at a 656px box it lays out at max-content
+        with nothing squeezed. The ceiling is the 635px — the widest portfolio shape ever measured
+        here — and 656 keeps 21px of clearance against it. 24px was tried and rejected: a 640px box
+        leaves that worst case 5px, one wider symbol away from the silent clip. The remaining 24px
+        is what rule 4's arithmetic is written against; do not spend it without repeating the
+        measurement. */
+  .main-content:has([data-print="statement"]) { padding: 0 16px 24px; }
 
   /* 3. Invert the palette. Legibility comes entirely from the TEXT overrides: text is
         always painted and does not depend on the "background graphics" setting. The
@@ -159,4 +168,63 @@
         row at the end of the table. */
   .statement-table thead { display: table-header-group; }
   .statement-table tfoot { display: table-row-group; }
+
+  /* 7. Vertical rhythm on the sheet.
+        The `* { margin: 0; padding: 0 }` reset at the top of index.css is NOT scoped to
+        `@media screen`, so it applies here too, and nothing in this stylesheet had put any
+        of it back. Two consequences, one of them a defect rather than a preference:
+
+        (a) `.statement-headline > div` is a flex column only inside index.css's
+            `@media screen` block. On paper it reverts to a plain <div> holding an inline
+            <span> and an inline <strong>, so the label and its figure ran together on one
+            line -- the sheet read `Portfolio value$34,345.13`. The block form has to be
+            restated here because the screen rule cannot reach the sheet; this is not the
+            screen typography leaking through, it is the sheet having never had any.
+
+        (b) The masthead's four lines and the footer's two stacked at zero leading.
+
+        Sizes are rem, matching rule 4: 1rem is the 16px the smoke's 688px box is measured
+        in, so 0.75rem here is the same 12pt the table body prints at. */
+  [data-print="statement"] > header h1 {
+    margin: 0 0 6px;
+    font-size: 1.25rem;
+  }
+
+  [data-print="statement"] > header p {
+    margin: 0 0 2px;
+    font-size: 0.8125rem;
+  }
+
+  .statement-headline {
+    margin: 14px 0;
+  }
+
+  .statement-headline > div {
+    display: block;
+    margin-bottom: 6px;
+  }
+
+  .statement-headline span {
+    display: block;
+    font-size: 0.75rem;
+  }
+
+  .statement-headline strong {
+    font-size: 1rem;
+  }
+
+  /* The totals row's rule is a screen rule (index.css's statement block); without its
+        mirror here the totals sit under the last holding with nothing separating them. */
+  .statement-table tfoot td {
+    border-top: 1px solid #333333;
+  }
+
+  [data-print="statement"] > footer {
+    margin-top: 14px;
+  }
+
+  [data-print="statement"] > footer p {
+    margin: 0 0 3px;
+    font-size: 0.75rem;
+  }
 }

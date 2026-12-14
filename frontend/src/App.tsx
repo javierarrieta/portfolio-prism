@@ -922,7 +922,7 @@ export default function App() {
             {activeTab === 'statement' && taxSummary && taxMeta?.portfolioId === selectedId && (
               <>
                 <button
-                  className="btn btn-primary"
+                  className="btn btn-primary statement-print"
                   data-testid="print-button"
                   onClick={() => window.print()}
                 >
