@@ -492,34 +492,45 @@ button, input, select, textarea {
    insert half side by side, each a panel of the same height budget, so the two can be
    read against each other rather than scrolled apart.
 
-   The split is container-driven, not viewport-driven. `auto-fit` asks how many 420px
+   The split is container-driven, not viewport-driven. `auto-fit` asks how many 704px
    tracks *this container* holds, and the container is the restore card — 260px of
    `.app-container` sidebar (64px once the rail below is collapsed), 80px of
-   `.main-content` padding and 2px of card border narrower than the window. A viewport
-   `@media` rule measures the window instead, and the two then disagree: the old
-   `max-width: 900px` rule split at a viewport at which
-   each panel was already far too narrow for a table. At 901px the container is 559px,
-   two tracks and the 16px gap leave each panel a 271px border box, and 32px of panel
-   padding plus its own border leave 237px of table — enough for the counts columns and
-   not enough for Flags, so `zero-price` / `future_dated` / `currency_mismatch` fell off
-   the panel's own scroller. That is the one column the comparison exists to show.
+   `.main-content` padding, 64px of card padding and 2px of card border narrower than
+   the window. A viewport `@media` rule measures the window instead, and the two then
+   disagree.
 
-   Two 420px tracks plus the 16px gap need 856px of container, so the row splits at a
-   1198px viewport with the nav rail expanded (856 + 342, and 342 is 260 sidebar + 80
-   padding + 2 border) and at a 1002px viewport with it collapsed (856 + 146, and 146 is
-   64 + 80 + 2 -- see `.app-container--nav-collapsed` at the foot of this file). Below the
-   split each half gets the whole container and Flags stays on screen.
+   The floor was 420px, and a first attempt at this fix tried 560px (issue #114). Both
+   were guesses smaller than the table's own width. Measured in Chromium on an
+   asset-bearing preview: the nested asset table (seven columns, two nowrap ISO date
+   columns, a 140px Flags floor) had a min-content of 647px, and the outer portfolio
+   table 667px once its 20px cell padding was added — so a 560px panel (526px of table)
+   still scrolled and clipped Flags. This fix trims `.plan-table` horizontal cell padding
+   from 10px to 8px and `.plan-cell-flags` min-width from 140px to 120px: the measured
+   min-content of the outer table is now 619px, plus 34px of panel chrome (16px padding
+   either side and the 1px border), so a panel needs 653px to show Flags with no
+   scroller.
 
-   The floor is `min(420px, 100%)` rather than a bare 420px. A hard floor is a promise the
-   container cannot always keep: below a 420px container — a viewport under roughly 762px
-   expanded, or 566px with the rail collapsed, where `.app-container` has already given
-   `.main-content` the leftovers of the sidebar — a 420px track refuses to shrink and
-   pushes the card wider than the page, which is a worse failure than the narrow-and-
+   The floor is 704px rather than 653px, for a little slack so a panel that would just
+   fit does not sit on the edge of the scroller. Two 704px tracks plus the 16px gap need
+   1424px of container. With the rail expanded `.main-content` is capped at 1400px, so
+   the grid is at most 1254px and the comparison is always stacked; with the rail
+   collapsed the 1600px cap leaves a 1454px grid, so two-up appears from about a 1634px
+   viewport (measured at 1700px: two 719px panels, Flags visible). The stacked panel is
+   694px at a 1100px viewport (660px of table) and 1034px at 1440px, both clear of the
+   619px min-content. At 900px expanded the panel is 494px — 460px of table — and the
+   seven-column asset table genuinely does not fit that, so the scroll wrapper keeps
+   doing its job there.
+
+   The floor is `min(704px, 100%)` rather than a bare 704px. A hard floor is a promise
+   the container cannot always keep: below a 704px container — a viewport under roughly
+   1110px expanded, or 914px with the rail collapsed, where `.app-container` has already
+   given `.main-content` the leftovers of the sidebar — a 704px track refuses to shrink
+   and pushes the card wider than the page, which is a worse failure than the narrow-and-
    scrolling one it replaces. With `min()` the track gives way and the panel's own scroll
    wrapper absorbs the overflow. */
 .plan-sides {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(704px, 100%), 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -626,9 +637,13 @@ button, input, select, textarea {
   font-size: 0.875rem;
 }
 
+/* 8px horizontal rather than 10px (issue #114): the seven-column asset table's
+   min-content width decides whether a preview panel can show Flags without its own
+   scroller, and 4px per column was 28px of that budget. Vertical stays 8px.
+   `.plan-assets-row > td` shares the 8px side padding for the same reason. */
 .plan-table th,
 .plan-table td {
-  padding: 8px 10px;
+  padding: 8px 8px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
   vertical-align: top;
 }
@@ -662,13 +677,17 @@ button, input, select, textarea {
 }
 
 .plan-assets-row > td {
-  padding: 4px 10px 12px;
+  padding: 4px 8px 12px;
 }
 
 /* The flags column is the one that grows — a portfolio can carry several badges — so it
-   keeps enough width to hold one without squeezing the counts column beside it. */
+   keeps enough width to hold one without squeezing the counts column beside it. 120px
+   rather than 140px since issue #114: together with the 8px cell padding it is what
+   brings the outer table's min-content to 619px, so the stacked panel at 1100px fits.
+   `.plan-flags` wraps badges, so a wider set wraps to more lines instead of pushing the
+   column wider. */
 .plan-cell-flags {
-  min-width: 140px;
+  min-width: 120px;
 }
 
 /* A note row (the toggle, the server's cap, the no-assets row) belongs to the rows above
