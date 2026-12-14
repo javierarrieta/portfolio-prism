@@ -311,8 +311,9 @@ pub struct DatedReplay {
     pub open_lots: Vec<DatedLot>,
     pub sell_breakdowns: Vec<SellBreakdown>,
     /// The base-currency price the open lots were valued at. The report sums lot values
-    /// and never multiplies this by a quantity of its own. `ZERO` when nothing is open —
-    /// no lot consumed it, so no valuation-date rate was fetched either.
+    /// and never multiplies this by a quantity of its own. `ZERO` when nothing is open, and
+    /// also when the caller asked for no mark and passed a zero price — no lot consumed it
+    /// in either case, so no valuation-date rate was fetched either.
     pub current_price_base: Decimal,
     /// The date whose close priced the market value, or `None` when no conversion priced
     /// anything. Compared case-insensitively, matching `get_rate`'s own identity rule —
@@ -322,7 +323,8 @@ pub struct DatedReplay {
     ///
     /// `None` does **not** mean no conversion happened: a flat position's realized legs
     /// are converted at their transaction dates, and this field is null because nothing
-    /// was *marked*. That is the one case where `fx_applied` is true beside a null here.
+    /// was *marked*. So does a caller that asked for no mark and passed a zero price.
+    /// Those are the cases where `fx_applied` is true beside a null here.
     pub fx_rate_date_used: Option<NaiveDate>,
 }
 
@@ -495,8 +497,10 @@ pub struct AssetTotals {
     /// at all (see `ReportContext.kinds`).
     pub price_date_used: Option<NaiveDate>,
     /// The valuation-date rate that converted the open position's mark. Null when no mark
-    /// was wanted: the selection excluded `OPEN_LOT`, or the position is flat. The realized
-    /// legs are converted at their own transaction dates and do not use this cell.
+    /// was wanted — the selection excluded `OPEN_LOT`, or the position is flat — and when
+    /// the asset is already in the portfolio's base currency, where no conversion happens.
+    /// The realized legs are converted at their own transaction dates and do not use this
+    /// cell.
     pub fx_rate_date_used: Option<NaiveDate>,
     pub price_source: Option<PriceSource>,
     /// The asset's currency differs from the portfolio base, so its realized figures are

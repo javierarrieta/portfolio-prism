@@ -12,10 +12,11 @@ window: no tax regime taxes a gain that has not been realized. The screen now sh
 brings the rest back.
 
 **The two figures that need a market price are now `null` on a realized-only report.**
-`market_value` and `unrealized_at_end` are marks at the window's close, so they exist only
-when `OPEN_LOT` was asked for; otherwise they are absent rather than `0`, and the report
-never asks for a close it has no use for. `cost_basis` stays a number — it is quantity times
-unit cost, not a price.
+`market_value` and `unrealized_at_end` are marks at the window's close. A selection that
+excludes `OPEN_LOT` while something is open reports `null`, never a `0` it did not compute;
+a position with nothing open reports a real `"0"` under every selection, because no close is
+needed to know it is flat. The report never asks for a close it has no use for. `cost_basis`
+stays a number — it is quantity times unit cost, not a price.
 
 **So is the close provenance.** A report that resolved no close has nothing to name, so
 `price_source`, `price_date_used` and the valuation-date `fx_rate_date_used` are `null` on
@@ -27,8 +28,8 @@ their own transaction dates.
 **The CSV and the JSON changed the same way, from one place.** The row selection and the
 price requirement are both decided in `build_tax_report`, so the table, the file and the API
 answer the same report. The file gained no column; on a realized-only report the two mark
-columns (`asset_market_value`, `asset_unrealized_at_end`) and the two close-provenance columns
-(`price_source`, `price_date_used`) are empty cells.
+columns (`asset_market_value`, `asset_unrealized_at_end`) and the three provenance columns
+(`price_source`, `price_date_used`, `fx_rate_date_used`) are empty cells.
 
 **The selected kinds are echoed.** `ReportContext.kinds` records the selection the report
 was answered under, and the OpenAPI schema says so. That matters because the default echo is
@@ -59,19 +60,21 @@ open-lot rows is what proves the position was flat at the window's end.
 ## What deliberately did not change
 
 - **A selection that asks for no mark resolves no close.** `market_value` and
-  `unrealized_at_end` are prices, so they are `null` unless `OPEN_LOT` was asked for — never a
-  fabricated zero. `null` means "not asked for"; `"0"` still means "nothing open to mark",
-  which is the one case a report can state without a close. `cost_basis` stays a number:
-  remaining quantity times unit cost is arithmetic over recorded transactions.
+  `unrealized_at_end` are prices, so a selection without `OPEN_LOT` reports `null` for an open
+  position — never a fabricated zero. `null` means "not asked for"; `"0"` still means
+  "nothing open to mark", which is the one case a report can state without a close, under any
+  selection, because a flat position needs no price to be known flat. `cost_basis` stays a
+  number: remaining quantity times unit cost is arithmetic over recorded transactions.
 - **A realized-only report over an open holding now answers without a price.** The order of
   events is deliberate: `OPEN_LOT` out of `kinds` means `resolve_close` is never called, so no
   close is looked up, and a cold **price** cache is no longer a `422`. The same window with
   `OPEN_LOT` in it still refuses when the close is missing — asking for the mark is asking for
   the price that produces it. This narrows the lookup, not the currency work: a holding whose
   currency differs from the portfolio base still needs its **FX** rates at its transaction
-  dates to convert its realized figures, so an unavailable or missing pair is still a
-  `503`/`422` and still names the pair. The portfolio rollup is `null` while any asset in it is
-  unmarked, because a partial sum would understate the portfolio.
+  dates to convert its realized figures. A missing pair is still a `422` whose
+  `missing_rates` names it; an unreachable provider is still a `503` that reports what the
+  provider answered, and names no pair. The portfolio rollup is `null` while any asset in it
+  is unmarked, because a partial sum would understate the portfolio.
 - **No realized or basis total is filtered with the rows.** `realized_in_window`,
   `realized_cumulative` and `cost_basis` are computed from the replay and never by re-adding
   rendered cells, so they are identical under every selection. What the screen shows does
@@ -117,4 +120,5 @@ query parameter and one required `ReportContext.kinds` field.
 - `the_default_file_is_the_realized_kinds` (`tests/report_csv_test.rs`) — the CSV.
 - `ReportControls` / `AppReport` — the toggle drives the fetch **and** the download link in
   both directions, and the end-of-window figures and the close column appear only when the
-  payload says it carries open lots.
+  payload's `kinds` include `OPEN_LOT`. That is a decision about the selection, not about the
+  rows: a flat position asked for that way still shows the figures (`"0"` is a real mark).

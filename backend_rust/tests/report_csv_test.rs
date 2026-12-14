@@ -292,13 +292,16 @@ async fn the_default_file_is_the_realized_kinds() {
 
     // Filtering rows moves no realized or basis figure: the file still states the open
     // position's cost basis, because that is arithmetic and not a price. The two mark
-    // columns are empty cells instead -- the selection asked for no mark, and "0" would be
-    // a fabricated close. This is the CSV half of
-    // `selecting_kinds_moves_no_server_computed_total`.
+    // columns and the three provenance columns are empty cells instead -- the selection
+    // asked for no mark, so nothing was closed over and nothing converted it. This is the
+    // CSV half of `selecting_kinds_moves_no_server_computed_total`.
     let first = &rows[0];
     assert_ne!(cell(&header, first, "asset_cost_basis"), "");
     assert_eq!(cell(&header, first, "asset_market_value"), "");
     assert_eq!(cell(&header, first, "asset_unrealized_at_end"), "");
+    assert_eq!(cell(&header, first, "price_source"), "");
+    assert_eq!(cell(&header, first, "price_date_used"), "");
+    assert_eq!(cell(&header, first, "fx_rate_date_used"), "");
 }
 
 #[tokio::test]

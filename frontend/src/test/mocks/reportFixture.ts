@@ -2,7 +2,9 @@ import type { TaxReport } from '../../types'
 
 /**
  * Two payloads, shared by the component tests, the App tests and the MSW branch, so every
- * surface describes a report the server can actually emit:
+ * surface describes a report the server can actually emit — apart from one deliberate
+ * exception, the totals-versus-rows disagreement described at the end of this comment,
+ * which exists only to catch a renderer that adds rows up and is not a server payload:
  *
  * - `REPORT_FIXTURE` is the **realized-only** report. It carries an open position (20 of
  *   the 100 bought units are still held) but no `OPEN_LOT` row, because the selection did
@@ -14,7 +16,7 @@ import type { TaxReport } from '../../types'
  *   mark, its provenance and the open-lot row are present.
  *
  * Totals that deliberately disagree with the rows: `lot_pnl` sums to 2400.00 while
- * `realized_in_window` says 1234.56. A renderer that adds rows up shows 1800.00 and the
+ * `realized_in_window` says 1234.56. A renderer that adds rows up shows 2400.00 and the
  * test fails. The money is strings on purpose, exactly as the server sends it -- the report
  * is the one payload that is not normalized through `number` (types.ts), so a renderer that
  * tried to add these would concatenate them and be visible immediately.

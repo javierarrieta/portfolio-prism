@@ -285,8 +285,10 @@ export interface components {
       /**
        * Format: date
        * @description The valuation-date rate that converted the open position's mark. Null when no mark
-       * was wanted: the selection excluded `OPEN_LOT`, or the position is flat. The realized
-       * legs are converted at their own transaction dates and do not use this cell.
+       * was wanted — the selection excluded `OPEN_LOT`, or the position is flat — and when
+       * the asset is already in the portfolio's base currency, where no conversion happens.
+       * The realized legs are converted at their own transaction dates and do not use this
+       * cell.
        */
       fx_rate_date_used?: string | null;
       market_value?: string | null;
