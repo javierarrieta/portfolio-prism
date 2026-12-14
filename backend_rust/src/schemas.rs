@@ -311,8 +311,9 @@ pub struct DatedReplay {
     pub open_lots: Vec<DatedLot>,
     pub sell_breakdowns: Vec<SellBreakdown>,
     /// The base-currency price the open lots were valued at. The report sums lot values
-    /// and never multiplies this by a quantity of its own. `ZERO` when nothing is open —
-    /// no lot consumed it, so no valuation-date rate was fetched either.
+    /// and never multiplies this by a quantity of its own. `ZERO` when nothing is open, and
+    /// also when the caller asked for no mark and passed a zero price — no lot consumed it
+    /// in either case, so no valuation-date rate was fetched either.
     pub current_price_base: Decimal,
     /// The date whose close priced the market value, or `None` when no conversion priced
     /// anything. Compared case-insensitively, matching `get_rate`'s own identity rule —
@@ -322,7 +323,8 @@ pub struct DatedReplay {
     ///
     /// `None` does **not** mean no conversion happened: a flat position's realized legs
     /// are converted at their transaction dates, and this field is null because nothing
-    /// was *marked*. That is the one case where `fx_applied` is true beside a null here.
+    /// was *marked*. So does a caller that asked for no mark and passed a zero price.
+    /// Those are the cases where `fx_applied` is true beside a null here.
     pub fx_rate_date_used: Option<NaiveDate>,
 }
 
@@ -400,6 +402,11 @@ pub enum RowKind {
 }
 
 impl RowKind {
+    /// Every kind, in the order this module declares them. Canonical, because two
+    /// spellings of one selection must produce the same artifact: `kinds` echoes a
+    /// request in this order rather than in the order the caller typed it.
+    pub const ALL: [RowKind; 3] = [RowKind::SoldLot, RowKind::OpenLot, RowKind::Unmatched];
+
     pub fn as_str(self) -> &'static str {
         match self {
             RowKind::SoldLot => "SOLD_LOT",
@@ -407,6 +414,25 @@ impl RowKind {
             RowKind::Unmatched => "UNMATCHED",
         }
     }
+
+    /// The wire token back to the enum. Case-insensitive, unlike `as_str`, because this
+    /// parses a query parameter a human may have typed; `as_str` is the one spelling that
+    /// is ever written, so the artifact never inherits the caller's capitalisation.
+    pub fn parse(token: &str) -> Option<RowKind> {
+        match token.trim().to_ascii_uppercase().as_str() {
+            "SOLD_LOT" => Some(RowKind::SoldLot),
+            "OPEN_LOT" => Some(RowKind::OpenLot),
+            "UNMATCHED" => Some(RowKind::Unmatched),
+            _ => None,
+        }
+    }
+
+    /// The kinds present when the caller does not choose: the realized half of the report.
+    /// `UNMATCHED` belongs here because a sale is a realized event even when no buy lot
+    /// backs its quantity — the row carries no money, and without it the file would stop
+    /// saying that part of a sale had no cost basis. `OPEN_LOT` is the one kind that is
+    /// not a closed position, so it is the one the default leaves out.
+    pub const DEFAULT: [RowKind; 2] = [RowKind::SoldLot, RowKind::Unmatched];
 }
 
 /// What a dated request was answered about. `ReportContext` is the single authority for
@@ -430,6 +456,14 @@ pub struct ReportContext {
     /// figures. A constant string in the payload rather than prose in each renderer,
     /// because the CSV carries it as a cell (the file's first row is the header row).
     pub splits_note: String,
+    /// The row kinds the caller selected, echoed in `RowKind::ALL` order. It records the
+    /// selection, not the position: `["SOLD_LOT","UNMATCHED"]` is what an absent `kinds`
+    /// answers whether or not the portfolio held an open lot. Asking for `OPEN_LOT` (so the
+    /// echo contains it) and getting no open-lot rows is what proves the position was flat
+    /// at the window end. Absent `kinds` on the request means `RowKind::DEFAULT` — the
+    /// realized kinds — so a caller that wants the lots still open at the window end asks
+    /// for `OPEN_LOT` by name.
+    pub kinds: Vec<RowKind>,
 }
 
 /// One asset's dated totals. Every field is computed in Rust from the same replay that
@@ -444,38 +478,57 @@ pub struct AssetTotals {
     pub realized_in_window: Decimal,
     #[serde(with = "decimal_json")]
     pub realized_cumulative: Decimal,
-    #[serde(with = "decimal_json")]
-    pub unrealized_at_end: Decimal,
-    #[serde(with = "decimal_json")]
-    pub market_value: Decimal,
+    /// The open position marked at the window's close, and the gain that mark implies.
+    /// `None` means **the mark was not asked for** — the request's `kinds` excluded
+    /// `OPEN_LOT`, see `ReportContext.kinds` — never a fabricated zero: `Some(0)` means
+    /// there was nothing open to mark, so the value really is zero.
+    #[serde(with = "decimal_opt_json")]
+    pub unrealized_at_end: Option<Decimal>,
+    #[serde(with = "decimal_opt_json")]
+    pub market_value: Option<Decimal>,
+    /// The open position's cost, which needs no close: remaining quantity times the
+    /// fee-amortised unit cost. Always a number, because it is arithmetic over recorded
+    /// transactions rather than a price.
     #[serde(with = "decimal_json")]
     pub cost_basis: Decimal,
     /// The close that priced this asset, and the date it actually came from. Null when no
-    /// close was needed — either the asset has no transaction at or before the window end,
-    /// or it has no open position there.
+    /// close was needed — the asset has no transaction at or before the window end, it has
+    /// no open position there, or the selection excluded `OPEN_LOT` and so resolved no close
+    /// at all (see `ReportContext.kinds`).
     pub price_date_used: Option<NaiveDate>,
+    /// The valuation-date rate that converted the open position's mark. Null when no mark
+    /// was wanted — the selection excluded `OPEN_LOT`, or the position is flat — and when
+    /// the asset is already in the portfolio's base currency, where no conversion happens.
+    /// The realized legs are converted at their own transaction dates and do not use this
+    /// cell.
     pub fx_rate_date_used: Option<NaiveDate>,
     pub price_source: Option<PriceSource>,
     /// The asset's currency differs from the portfolio base, so its realized figures are
     /// converted at their transaction-date rates. Not an assertion that a valuation-date
-    /// rate was used: a flat position converts its realized legs and marks nothing, so
-    /// this is `true` beside a null `fx_rate_date_used`.
+    /// rate was used: a flat position, or a selection that excluded `OPEN_LOT`, converts its
+    /// realized legs and marks nothing, so this is `true` beside a null
+    /// `fx_rate_date_used`.
     pub fx_applied: bool,
     /// A SPLIT dated on or before the window end was applied to the lots in scope.
     pub split_applied: bool,
 }
 
 /// The portfolio rollup: exactly the five per-asset figures, summed across assets.
+///
+/// The two mark-dependent figures are `None` when any asset could not be marked, which is
+/// what a realized-only selection makes of every asset still open at the window end. A
+/// partial sum would be a portfolio value missing one holding, so the rollup refuses to
+/// state one rather than understating it.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ReportTotals {
     #[serde(with = "decimal_json")]
     pub realized_in_window: Decimal,
     #[serde(with = "decimal_json")]
     pub realized_cumulative: Decimal,
-    #[serde(with = "decimal_json")]
-    pub unrealized_at_end: Decimal,
-    #[serde(with = "decimal_json")]
-    pub market_value: Decimal,
+    #[serde(with = "decimal_opt_json")]
+    pub unrealized_at_end: Option<Decimal>,
+    #[serde(with = "decimal_opt_json")]
+    pub market_value: Option<Decimal>,
     #[serde(with = "decimal_json")]
     pub cost_basis: Decimal,
 }
@@ -693,8 +746,10 @@ impl AssetTotals {
             asset_currency: asset.currency.clone(),
             realized_in_window: Decimal::ZERO,
             realized_cumulative: Decimal::ZERO,
-            unrealized_at_end: Decimal::ZERO,
-            market_value: Decimal::ZERO,
+            // Nothing dated at or before the end means nothing is open, so both marks are a
+            // real zero rather than an absent one -- no close was needed to know that.
+            unrealized_at_end: Some(Decimal::ZERO),
+            market_value: Some(Decimal::ZERO),
             cost_basis: Decimal::ZERO,
             price_date_used: None,
             fx_rate_date_used: None,
@@ -706,14 +761,30 @@ impl AssetTotals {
 }
 
 impl ReportTotals {
+    /// The running rollup starts at zero, not at "unknown": an empty portfolio has a market
+    /// value of zero, and only an asset that could not be marked turns it into `None`.
     pub fn zero() -> Self {
         ReportTotals {
             realized_in_window: Decimal::ZERO,
             realized_cumulative: Decimal::ZERO,
-            unrealized_at_end: Decimal::ZERO,
-            market_value: Decimal::ZERO,
+            unrealized_at_end: Some(Decimal::ZERO),
+            market_value: Some(Decimal::ZERO),
             cost_basis: Decimal::ZERO,
         }
+    }
+
+    /// Add one asset's marks to the rollup. `None` is contagious on purpose: a portfolio
+    /// total that silently dropped an unmarked holding would be wrong in the one direction
+    /// nobody checks.
+    pub fn add_marks(&mut self, market_value: Option<Decimal>, unrealized_at_end: Option<Decimal>) {
+        self.market_value = match (self.market_value, market_value) {
+            (Some(sum), Some(value)) => Some(sum + value),
+            _ => None,
+        };
+        self.unrealized_at_end = match (self.unrealized_at_end, unrealized_at_end) {
+            (Some(sum), Some(value)) => Some(sum + value),
+            _ => None,
+        };
     }
 }
 

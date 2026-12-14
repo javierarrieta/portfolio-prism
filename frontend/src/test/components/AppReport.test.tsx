@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import App from '../../App'
 import { server } from '../mocks/server'
-import { REPORT_FIXTURE } from '../mocks/reportFixture'
+import { REPORT_FIXTURE, REPORT_WITH_OPEN_LOTS_FIXTURE } from '../mocks/reportFixture'
 
 /** The dated branch of the shared handler, with the query the tab sent. */
 const seen: string[] = []
@@ -16,7 +16,13 @@ function datedHandler() {
     if (!url.searchParams.has('from') && !url.searchParams.has('to')) {
       return HttpResponse.json({ currency: 'USD', total_portfolio_value: 5000, total_realized_pnl: 0, total_unrealized_pnl: 0, assets: [] })
     }
-    return HttpResponse.json(REPORT_FIXTURE)
+    // The dated branch answers the payload the selection can actually produce: asking for
+    // `OPEN_LOT` is what makes the mark and the close column appear.
+    return HttpResponse.json(
+      url.searchParams.get('kinds')?.includes('OPEN_LOT')
+        ? REPORT_WITH_OPEN_LOTS_FIXTURE
+        : REPORT_FIXTURE,
+    )
   })
 }
 
@@ -43,8 +49,58 @@ describe('the tax report tab', () => {
     // the bytes the route produced, not a client-side re-render of the payload. The API
     // prefix is part of the assertion because `buildReportQuery` returns a server path.
     expect(screen.getByTestId('download-csv').getAttribute('href')).toMatch(
-      /^\/api\/portfolios\/1\/tax-summary\?from=\d{4}-01-01&to=\d{4}-\d{2}-\d{2}&strategy=FIFO&threshold_days=30&format=csv$/,
+      /^\/api\/portfolios\/1\/tax-summary\?from=\d{4}-01-01&to=\d{4}-\d{2}-\d{2}&strategy=FIFO&threshold_days=30&kinds=SOLD_LOT%2CUNMATCHED&format=csv$/,
     )
+  })
+
+  it('asks for the open lots only when the toggle says so, and the download follows', async () => {
+    // The default is the realized pair: an open lot is not a closed position. The toggle must
+    // change both the fetch and the download link -- one selection, one artifact -- or the file
+    // and the table would describe different reports from the same screen.
+    server.use(datedHandler())
+    render(<App />)
+    await userEvent.click(await screen.findByText('Tax Report'))
+    await waitFor(() => expect(screen.getByTestId('total-realized-in-window')).toBeInTheDocument())
+
+    expect(seen.some((q) => q.includes('kinds=SOLD_LOT%2CUNMATCHED'))).toBe(true)
+    expect(
+      screen.getByTestId('download-csv').getAttribute('href'),
+    ).toContain('kinds=SOLD_LOT%2CUNMATCHED')
+    const toggle = screen.getByLabelText(/Show open lots/)
+    expect(toggle).not.toBeChecked()
+    // A realized-only report has no close, so the provenance column is not a column of
+    // dashes: it is absent, like the end-of-window totals.
+    expect(screen.queryByRole('columnheader', { name: 'Price as of' })).toBeNull()
+
+    await userEvent.click(toggle)
+    await waitFor(() =>
+      expect(seen.some((q) => q.includes('kinds=SOLD_LOT%2COPEN_LOT%2CUNMATCHED'))).toBe(true),
+    )
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('download-csv').getAttribute('href'),
+      ).toContain('kinds=SOLD_LOT%2COPEN_LOT%2CUNMATCHED'),
+    )
+    expect(toggle).toBeChecked()
+    await waitFor(() => expect(screen.getByTestId('total-market-value')).toBeInTheDocument())
+    expect(screen.getByRole('columnheader', { name: 'Price as of' })).toBeInTheDocument()
+
+    // And back off again: the unchecked state has to clear the open lots from both the fetch
+    // and the download, not just from the checkbox.
+    await userEvent.click(toggle)
+    await waitFor(() => expect(toggle).not.toBeChecked())
+    await waitFor(() =>
+      expect(
+        seen.filter((q) => q.includes('kinds=SOLD_LOT%2CUNMATCHED')).length,
+      ).toBeGreaterThan(1),
+    )
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('download-csv').getAttribute('href'),
+      ).toContain('kinds=SOLD_LOT%2CUNMATCHED'),
+    )
+    await waitFor(() => expect(screen.queryByTestId('total-market-value')).toBeNull())
+    expect(screen.queryByRole('columnheader', { name: 'Price as of' })).toBeNull()
   })
 
   it('does not render a report that belongs to another portfolio', async () => {

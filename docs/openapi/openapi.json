@@ -779,7 +779,7 @@
           "crate::api_routes::analytics"
         ],
         "summary": "The tax summary, or — with `from` and/or `to` — the dated tax report.",
-        "description": "Same route, same access level, two shapes. Without a window the response is the\nsummary object this endpoint has always returned, which carries `assets` with the\nopen lots the Holdings tab renders; it is not described here, and its shape is\ndeliberately unchanged (the printable statement and `PortfolioDetail` both read it).\nWith a window the response is `ReportResponse`.\n\nNo `params(...)` block, deliberately: the parameters come from the handler's own\narguments, which is why `strategy`, `threshold_days`, `from`, `to` and `format` are\nall in the committed document without one. `?format=csv` (dated requests only) answers\nthe same bytes the JSON payload carries, as a server-generated file: the CSV is a\nprojection of `ReportResponse`, so no number in it is re-derived. It is described here\nrather than as a second content type for status 200, which utoipa's response map —\nkeyed by status — cannot express.",
+        "description": "Same route, same access level, two shapes. Without a window the response is the\nsummary object this endpoint has always returned, which carries `assets` with the\nopen lots the Holdings tab renders; it is not described here, and its shape is\ndeliberately unchanged (the printable statement and `PortfolioDetail` both read it).\nWith a window the response is `ReportResponse`.\n\nNo `params(...)` block, deliberately: the parameters come from the handler's own\narguments, which is why `strategy`, `threshold_days`, `from`, `to`, `kinds` and `format`\nare all in the committed document without one. `?kinds=` (dated requests only) selects\nwhich row kinds the report answers with, comma-separated, from `SOLD_LOT`, `OPEN_LOT`\nand `UNMATCHED`; absent means the realized kinds (`SOLD_LOT,UNMATCHED`), because an\nopen lot is not a closed position and a tax report is about closed positions unless its\ncaller says otherwise. The selection is echoed in `context.kinds`, and it moves no\nserver-computed total — but the two figures that need a market mark (`market_value`,\n`unrealized_at_end`) are null unless `OPEN_LOT` was asked for, and a selection without it\nresolves no close at all. `?format=csv` (dated requests only) answers\nthe same bytes the JSON payload carries, as a server-generated file: the CSV is a\nprojection of `ReportResponse`, so no number in it is re-derived. It is described here\nrather than as a second content type for status 200, which utoipa's response map —\nkeyed by status — cannot express.",
         "operationId": "get_portfolio_tax_summary",
         "parameters": [
           {
@@ -807,6 +807,15 @@
             "schema": {
               "type": "integer",
               "format": "int64"
+            }
+          },
+          {
+            "name": "kinds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
             }
           },
           {
@@ -1678,8 +1687,6 @@
           "asset_currency",
           "realized_in_window",
           "realized_cumulative",
-          "unrealized_at_end",
-          "market_value",
           "cost_basis",
           "fx_applied",
           "split_applied"
@@ -1696,24 +1703,27 @@
             "type": "string"
           },
           "cost_basis": {
-            "type": "string"
+            "type": "string",
+            "description": "The open position's cost, which needs no close: remaining quantity times the\nfee-amortised unit cost. Always a number, because it is arithmetic over recorded\ntransactions rather than a price."
           },
           "fx_applied": {
             "type": "boolean",
-            "description": "The asset's currency differs from the portfolio base, so its realized figures are\nconverted at their transaction-date rates. Not an assertion that a valuation-date\nrate was used: a flat position converts its realized legs and marks nothing, so\nthis is `true` beside a null `fx_rate_date_used`."
+            "description": "The asset's currency differs from the portfolio base, so its realized figures are\nconverted at their transaction-date rates. Not an assertion that a valuation-date\nrate was used: a flat position, or a selection that excluded `OPEN_LOT`, converts its\nrealized legs and marks nothing, so this is `true` beside a null\n`fx_rate_date_used`."
           },
           "fx_rate_date_used": {
             "type": "string",
             "format": "date",
+            "description": "The valuation-date rate that converted the open position's mark. Null when no mark\nwas wanted — the selection excluded `OPEN_LOT`, or the position is flat — and when\nthe asset is already in the portfolio's base currency, where no conversion happens.\nThe realized legs are converted at their own transaction dates and do not use this\ncell.",
             "nullable": true
           },
           "market_value": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "price_date_used": {
             "type": "string",
             "format": "date",
-            "description": "The close that priced this asset, and the date it actually came from. Null when no\nclose was needed — either the asset has no transaction at or before the window end,\nor it has no open position there.",
+            "description": "The close that priced this asset, and the date it actually came from. Null when no\nclose was needed — the asset has no transaction at or before the window end, it has\nno open position there, or the selection excluded `OPEN_LOT` and so resolved no close\nat all (see `ReportContext.kinds`).",
             "nullable": true
           },
           "price_source": {
@@ -1738,7 +1748,9 @@
             "type": "string"
           },
           "unrealized_at_end": {
-            "type": "string"
+            "type": "string",
+            "description": "The open position marked at the window's close, and the gain that mark implies.\n`None` means **the mark was not asked for** — the request's `kinds` excluded\n`OPEN_LOT`, see `ReportContext.kinds` — never a fabricated zero: `Some(0)` means\nthere was nothing open to mark, so the value really is zero.",
+            "nullable": true
           }
         }
       },
@@ -2154,11 +2166,19 @@
           "strategy",
           "threshold_days",
           "requested_to",
-          "splits_note"
+          "splits_note",
+          "kinds"
         ],
         "properties": {
           "base_currency": {
             "type": "string"
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RowKind"
+            },
+            "description": "The row kinds the caller selected, echoed in `RowKind::ALL` order. It records the\nselection, not the position: `[\"SOLD_LOT\",\"UNMATCHED\"]` is what an absent `kinds`\nanswers whether or not the portfolio held an open lot. Asking for `OPEN_LOT` (so the\necho contains it) and getting no open-lot rows is what proves the position was flat\nat the window end. Absent `kinds` on the request means `RowKind::DEFAULT` — the\nrealized kinds — so a caller that wants the lots still open at the window end asks\nfor `OPEN_LOT` by name."
           },
           "portfolio_id": {
             "type": "integer",
@@ -2386,12 +2406,10 @@
       },
       "ReportTotals": {
         "type": "object",
-        "description": "The portfolio rollup: exactly the five per-asset figures, summed across assets.",
+        "description": "The portfolio rollup: exactly the five per-asset figures, summed across assets.\n\nThe two mark-dependent figures are `None` when any asset could not be marked, which is\nwhat a realized-only selection makes of every asset still open at the window end. A\npartial sum would be a portfolio value missing one holding, so the rollup refuses to\nstate one rather than understating it.",
         "required": [
           "realized_in_window",
           "realized_cumulative",
-          "unrealized_at_end",
-          "market_value",
           "cost_basis"
         ],
         "properties": {
@@ -2399,7 +2417,8 @@
             "type": "string"
           },
           "market_value": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "realized_cumulative": {
             "type": "string"
@@ -2408,7 +2427,8 @@
             "type": "string"
           },
           "unrealized_at_end": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           }
         }
       },

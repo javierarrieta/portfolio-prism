@@ -3,7 +3,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ReportControls, { TaxReportTable } from '../../components/ReportControls'
 import { currentYearToDate, buildReportQuery, isoDate } from '../../utils/reportWindow'
-import { REPORT_FIXTURE } from '../mocks/reportFixture'
+import { REPORT_FIXTURE, REPORT_WITH_OPEN_LOTS_FIXTURE } from '../mocks/reportFixture'
 import type { ReportErrorBody } from '../../types'
 
 const window2024 = { from: '2024-01-01', to: '2024-06-30' }
@@ -12,6 +12,8 @@ const renderControls = (over: Partial<Record<string, unknown>> = {}) => render(
   <ReportControls
     window={window2024}
     onWindowChange={() => {}}
+    includeOpenLots={false}
+    onIncludeOpenLotsChange={() => {}}
     csvHref=""
     onRetry={() => {}}
     report={null}
@@ -38,7 +40,9 @@ describe('ReportControls', () => {
       <ReportControls
         window={window2024}
         onWindowChange={() => {}}
-        csvHref="/api/portfolios/1/tax-summary?from=2024-01-01&to=2024-06-30&strategy=FIFO&threshold_days=30&format=csv"
+        includeOpenLots={false}
+        onIncludeOpenLotsChange={() => {}}
+        csvHref="/api/portfolios/1/tax-summary?from=2024-01-01&to=2024-06-30&strategy=FIFO&threshold_days=30&kinds=SOLD_LOT%2CUNMATCHED&format=csv"
         onRetry={() => {}}
         report={null}
         error={null}
@@ -49,7 +53,7 @@ describe('ReportControls', () => {
     expect(screen.getByLabelText('To')).toHaveValue('2024-06-30')
     expect(screen.getByTestId('download-csv')).toHaveAttribute(
       'href',
-      '/api/portfolios/1/tax-summary?from=2024-01-01&to=2024-06-30&strategy=FIFO&threshold_days=30&format=csv',
+      '/api/portfolios/1/tax-summary?from=2024-01-01&to=2024-06-30&strategy=FIFO&threshold_days=30&kinds=SOLD_LOT%2CUNMATCHED&format=csv',
     )
   })
 
@@ -59,6 +63,8 @@ describe('ReportControls', () => {
       <ReportControls
         window={{ from: '', to: '' }}
         onWindowChange={onWindowChange}
+        includeOpenLots={false}
+        onIncludeOpenLotsChange={() => {}}
         csvHref=""
         onRetry={() => {}}
         report={null}
@@ -87,7 +93,8 @@ describe('ReportControls', () => {
       retryable: false,
     }
     render(
-      <ReportControls window={window2024} onWindowChange={() => {}} csvHref="" onRetry={() => {}}
+      <ReportControls window={window2024} onWindowChange={() => {}} includeOpenLots={false}
+        onIncludeOpenLotsChange={() => {}} csvHref="" onRetry={() => {}}
         report={null} error={error} loading={false} />,
     )
     expect(screen.getByTestId('report-error')).toHaveTextContent('AAA, BBB')
@@ -106,7 +113,8 @@ describe('ReportControls', () => {
       retryable: false,
     }
     render(
-      <ReportControls window={window2024} onWindowChange={() => {}} csvHref="" onRetry={() => {}}
+      <ReportControls window={window2024} onWindowChange={() => {}} includeOpenLots={false}
+        onIncludeOpenLotsChange={() => {}} csvHref="" onRetry={() => {}}
         report={null} error={error} loading={false} />,
     )
     expect(screen.getByTestId('report-error')).toHaveTextContent('EUR→USD')
@@ -124,16 +132,43 @@ describe('ReportControls', () => {
       retryable: false,
     }
     render(
-      <ReportControls window={window2024} onWindowChange={() => {}} csvHref="" onRetry={() => {}}
+      <ReportControls window={window2024} onWindowChange={() => {}} includeOpenLots={false}
+        onIncludeOpenLotsChange={() => {}} csvHref="" onRetry={() => {}}
         report={null} error={error} loading={false} />,
     )
     expect(screen.getByTestId('report-error')).toHaveTextContent('AAA')
     expect(screen.getByTestId('report-error')).not.toHaveTextContent('more')
   })
 
+  it('defaults to the realized kinds and asks for the open lots only when told to', async () => {
+    // The tab is a tax report. An open lot is marked at a market close and is not a realized
+    // gain, so it is opt-in -- and the control says so in its label, because a checkbox called
+    // "open lots" beside a tax report otherwise reads like one more row to sum.
+    const onIncludeOpenLotsChange = vi.fn()
+    renderControls({ includeOpenLots: false, onIncludeOpenLotsChange })
+    const toggle = screen.getByLabelText(/Show open lots/)
+    expect(toggle).not.toBeChecked()
+    await userEvent.click(toggle)
+    expect(onIncludeOpenLotsChange).toHaveBeenCalledWith(true)
+  })
+
+  it('reflects the selection it was given and asks for the opposite on click', async () => {
+    // The other direction. A control whose `checked` prop ignores `includeOpenLots` would
+    // keep showing "unchecked" after the user turned the open lots on -- the control lying
+    // about the selection it drives -- and a handler that always sent `ALL_KINDS` would
+    // leave the open lots in the fetch after the box was cleared.
+    const onIncludeOpenLotsChange = vi.fn()
+    renderControls({ includeOpenLots: true, onIncludeOpenLotsChange })
+    const toggle = screen.getByLabelText(/Show open lots/)
+    expect(toggle).toBeChecked()
+    await userEvent.click(toggle)
+    expect(onIncludeOpenLotsChange).toHaveBeenCalledWith(false)
+  })
+
   it('offers no download without a window, because `format=csv` alone is a 422', () => {
     render(
-      <ReportControls window={{ from: '', to: '' }} onWindowChange={() => {}} csvHref=""
+      <ReportControls window={{ from: '', to: '' }} onWindowChange={() => {}} includeOpenLots={false}
+        onIncludeOpenLotsChange={() => {}} csvHref=""
         onRetry={() => {}} report={null} error={null} loading={false} />,
     )
     expect(screen.queryByTestId('download-csv')).toBeNull()
@@ -147,7 +182,8 @@ describe('ReportControls', () => {
       retryable: true,
     }
     render(
-      <ReportControls window={window2024} onWindowChange={() => {}} csvHref="" onRetry={onRetry}
+      <ReportControls window={window2024} onWindowChange={() => {}} includeOpenLots={false}
+        onIncludeOpenLotsChange={() => {}} csvHref="" onRetry={onRetry}
         report={null} error={error} loading={false} />,
     )
     expect(screen.getByTestId('report-error')).toHaveTextContent('the report exceeded its 20 second deadline')
@@ -158,11 +194,11 @@ describe('ReportControls', () => {
 
 describe('TaxReportTable', () => {
   it('prints the payload totals and never a sum of the rows', () => {
-    // Review Focus 2. The rows' `lot_pnl` sums to 1800.00 and the payload's total is
+    // Review Focus 2. The rows' `lot_pnl` sums to 2400.00 and the payload's total is
     // 1234.56; the screen must show the server's figure.
     render(<TaxReportTable report={REPORT_FIXTURE} />)
     expect(screen.getByTestId('total-realized-in-window')).toHaveTextContent('$1,234.56')
-    expect(screen.getByTestId('total-realized-in-window')).not.toHaveTextContent('1,800.00')
+    expect(screen.getByTestId('total-realized-in-window')).not.toHaveTextContent('2,400.00')
   })
 
   it('says widening the window past a sale can produce a missing price', () => {
@@ -210,8 +246,35 @@ describe('TaxReportTable', () => {
     expect(screen.getByText(/the dates or the strategy have to change/i)).toBeInTheDocument()
   })
 
-  it('names the window that was actually applied and the close it used', () => {
+  it('hides the end-of-window figures and the close column when the payload carries no open lots', () => {
+    // A realized-only report that still displayed "Unrealized at end" would invite the same
+    // reading the row selection exists to prevent: unrealized P&L is not in the window and is
+    // not reportable. The figures are still in the payload and in the CSV's `asset_*`
+    // columns; this is visibility, and it is decided by the server's own `context.kinds` echo
+    // rather than by counting rows. The same rule hides "Price as of": no close was resolved,
+    // so every cell would be an em dash under a heading that promises provenance.
     render(<TaxReportTable report={REPORT_FIXTURE} />)
+    expect(screen.getByTestId('total-realized-in-window')).toBeInTheDocument()
+    expect(screen.queryByTestId('total-unrealized-at-end')).toBeNull()
+    expect(screen.queryByTestId('total-market-value')).toBeNull()
+    expect(screen.queryByTestId('total-cost-basis')).toBeNull()
+    expect(screen.queryByRole('columnheader', { name: 'Price as of' })).toBeNull()
+    expect(screen.queryByTestId('row-0-price-date')).toBeNull()
+  })
+
+  it('shows them again when the open lots were asked for', () => {
+    // The payload here is the marked one, because a realized-only payload cannot carry these
+    // figures: the server nulls them unless `OPEN_LOT` was selected.
+    render(<TaxReportTable report={REPORT_WITH_OPEN_LOTS_FIXTURE} />)
+    expect(screen.getByTestId('total-unrealized-at-end')).toHaveTextContent('$500.00')
+    expect(screen.getByTestId('total-market-value')).toHaveTextContent('$2,500.00')
+    expect(screen.getByTestId('total-cost-basis')).toHaveTextContent('$2,000.00')
+    expect(screen.getByRole('columnheader', { name: 'Price as of' })).toBeInTheDocument()
+    expect(screen.getByTestId('row-0-price-date')).toHaveTextContent('2024-06-28')
+  })
+
+  it('names the window that was actually applied and the close it used', () => {
+    render(<TaxReportTable report={REPORT_WITH_OPEN_LOTS_FIXTURE} />)
     expect(screen.getByTestId('report-context')).toHaveTextContent('2024-01-01')
     expect(screen.getByTestId('report-context')).toHaveTextContent('2024-06-30')
     expect(screen.getByTestId('row-0-price-date')).toHaveTextContent('2024-06-28')
@@ -253,9 +316,23 @@ describe('buildReportQuery', () => {
     // `from=` is not a date: the route answers 422 "from: expected YYYY-MM-DD". A single-sided
     // window is legal (the server defaults the other side to inception / today), so the empty
     // side must be absent, not blank.
-    expect(buildReportQuery(1, { from: '', to: '2024-06-30' }, 'FIFO', 30)).toContain('to=2024-06-30')
-    expect(buildReportQuery(1, { from: '', to: '2024-06-30' }, 'FIFO', 30)).not.toContain('from=')
-    expect(buildReportQuery(1, { from: '2024-01-01', to: '' }, 'FIFO', 30)).not.toContain('to=')
+    expect(buildReportQuery(1, { from: '', to: '2024-06-30' }, 'FIFO', 30, ['SOLD_LOT', 'UNMATCHED'])).toContain('to=2024-06-30')
+    expect(buildReportQuery(1, { from: '', to: '2024-06-30' }, 'FIFO', 30, ['SOLD_LOT', 'UNMATCHED'])).not.toContain('from=')
+    expect(buildReportQuery(1, { from: '2024-01-01', to: '' }, 'FIFO', 30, ['SOLD_LOT', 'UNMATCHED'])).not.toContain('to=')
+  })
+
+  it('always sends the row kinds, comma-separated', () => {
+    // Always, even when it equals the server's default: an absent parameter and an explicit
+    // realized selection produce the same rows but cannot be told apart, and the selection is
+    // what makes an `OPEN_LOT`-less report readable.
+    const url = new URL(
+      `http://x${buildReportQuery(1, window2024, 'FIFO', 30, ['SOLD_LOT', 'UNMATCHED'])}`,
+    )
+    expect(url.searchParams.get('kinds')).toBe('SOLD_LOT,UNMATCHED')
+    const withOpen = new URL(
+      `http://x${buildReportQuery(1, window2024, 'FIFO', 30, ['SOLD_LOT', 'OPEN_LOT', 'UNMATCHED'])}`,
+    )
+    expect(withOpen.searchParams.get('kinds')).toBe('SOLD_LOT,OPEN_LOT,UNMATCHED')
   })
 })
 
@@ -264,6 +341,8 @@ describe('ReportControls guards', () => {
     <ReportControls
       window={window2024}
       onWindowChange={() => {}}
+      includeOpenLots={false}
+      onIncludeOpenLotsChange={() => {}}
       csvHref="/api/x"
       onRetry={() => {}}
       report={null}

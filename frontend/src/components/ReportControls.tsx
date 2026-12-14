@@ -6,6 +6,13 @@ import type { ReportErrorBody, ReportRow, TaxReport } from '../types';
 interface ReportControlsProps {
   window: ReportWindow;
   onWindowChange: (window: ReportWindow) => void;
+  /**
+   * Whether the report also carries the lots still open at the window's end (`OPEN_LOT`).
+   * False is the default: the realized kinds are what a tax report is about, and the open
+   * lots are marked at a market close, which is a different measure.
+   */
+  includeOpenLots: boolean;
+  onIncludeOpenLotsChange: (include: boolean) => void;
   /** The `format=csv` URL for the current selection; empty while there is no window to export. */
   csvHref: string;
   onRetry: () => void;
@@ -31,7 +38,7 @@ interface ReportControlsProps {
  * which is a lie to the person reconciling the window.
  */
 export default function ReportControls(props: ReportControlsProps) {
-  const { window, onWindowChange, csvHref, onRetry, error, loading, today = new Date() } = props;
+  const { window, onWindowChange, includeOpenLots, onIncludeOpenLotsChange, csvHref, onRetry, error, loading, today = new Date() } = props;
   const omittedPrices = error ? error.missing_prices_total - error.missing_prices.length : 0;
   const omittedRates = error ? error.missing_rates_total - error.missing_rates.length : 0;
   const nothingMissing = error !== null
@@ -74,6 +81,22 @@ export default function ReportControls(props: ReportControlsProps) {
             {label}
           </button>
         ))}
+        {/* The row selection. A checkbox rather than a `<select multiple>` because exactly one
+            axis is meaningful -- the realized kinds, or those plus the lots still open at the
+            window's end -- and a control that let a user tick `UNMATCHED` off would let them
+            hide the only row saying part of a sale had no cost basis. It drives the fetch and
+            the download link together: the file and the table are one selection. */}
+        <div className="form-group" style={{ marginBottom: 0 }}>
+          <label htmlFor="report-open-lots" title="Lots still holding quantity at the window's end, marked at that date. Not realized gains: nothing here is taxable in the window.">
+            <input
+              id="report-open-lots"
+              type="checkbox"
+              checked={includeOpenLots}
+              onChange={(e) => onIncludeOpenLotsChange(e.target.checked)}
+            />{' '}
+            Show open lots (unrealized)
+          </label>
+        </div>
         {/* An anchor, not a fetch: the bytes the route produced reach the disk unchanged, and
             the session cookie rides along because `/api` is same-origin. Rendered only with a
             window, because `?format=csv` without one is a 422 naming `format`. */}
@@ -168,6 +191,16 @@ function TotalFigure(
 export function TaxReportTable({ report }: { report: TaxReport }) {
   const { context, totals, rows } = report;
   const currency = context.base_currency;
+  // Whether this payload carries the open lots, read from the server's own echo rather than
+  // inferred from `rows`: a selection with no open lots and a position that is flat produce
+  // the same empty row set, and only `context.kinds` tells them apart. When they are not
+  // selected the three end-of-window figures are hidden, because on a realized-only report
+  // "Unrealized at end" invites exactly the reading this selection exists to prevent. The
+  // payload still carries them, and so does every CSV row's `asset_*` columns; this is
+  // visibility, not arithmetic. Same rule for "Price as of": a selection without `OPEN_LOT`
+  // resolves no close, so every cell would be an em dash and the column would be a heading
+  // over nothing.
+  const showsOpenLots = context.kinds.includes('OPEN_LOT');
   // `requested_from` is null when the portfolio holds no transaction on or before `to`
   // (`api_routes/analytics.rs:839`, `schemas.rs:318-323`); the route's own CSV prints
   // "inception" for that case (`analytics.rs:102`), so the screen says the same word.
@@ -193,9 +226,17 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
       >
         <TotalFigure testId="total-realized-in-window" label="Realized in window" value={totals.realized_in_window} currency={currency} />
         <TotalFigure testId="total-realized-cumulative" label="Realized since inception" value={totals.realized_cumulative} currency={currency} />
-        <TotalFigure testId="total-unrealized-at-end" label="Unrealized at end" value={totals.unrealized_at_end} currency={currency} />
-        <TotalFigure testId="total-market-value" label="Market value at end" value={totals.market_value} currency={currency} />
-        <TotalFigure testId="total-cost-basis" label="Cost basis at end" value={totals.cost_basis} currency={currency} />
+        {showsOpenLots && (
+          <>
+            {/* `?? '—'` and not a zero: the payload states the mark as null when it was not
+                asked for, and this block only renders when it was. Reaching the fallback means
+                a server that answered open lots without marks, which is a payload bug worth
+                showing rather than papering over with 0. */}
+            <TotalFigure testId="total-unrealized-at-end" label="Unrealized at end" value={totals.unrealized_at_end ?? '—'} currency={currency} />
+            <TotalFigure testId="total-market-value" label="Market value at end" value={totals.market_value ?? '—'} currency={currency} />
+            <TotalFigure testId="total-cost-basis" label="Cost basis at end" value={totals.cost_basis} currency={currency} />
+          </>
+        )}
       </div>
 
       <div className="data-table-container">
@@ -203,7 +244,7 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
           <thead>
             <tr>
               <th>Symbol</th><th>Kind</th><th>Date</th><th>Quantity</th>
-              <th>Value</th><th>Gain/Loss</th><th>Price as of</th>
+              <th>Value</th><th>Gain/Loss</th>{showsOpenLots && <th>Price as of</th>}
             </tr>
           </thead>
           <tbody>
@@ -221,7 +262,9 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
                   {/* `== null`, not `=== null`: a key that is absent entirely must read as unknown, not as a formatted zero. */}
                   <td>{c.value == null ? '—' : formatCurrency(c.value, currency)}</td>
                   <td>{c.gain == null ? '—' : formatCurrency(c.gain, currency)}</td>
-                  <td data-testid={`row-${i}-price-date`}>{row.price_date_used ?? '—'}</td>
+                  {showsOpenLots && (
+                    <td data-testid={`row-${i}-price-date`}>{row.price_date_used ?? '—'}</td>
+                  )}
                 </tr>
               );
             })}

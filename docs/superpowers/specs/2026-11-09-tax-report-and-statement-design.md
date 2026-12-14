@@ -91,7 +91,11 @@ signal.
     inputs*, the same numbers come out on regeneration. The CSV records the strategy, the
     threshold, the portfolio base currency, the requested date range, the
     `price_date_used` and `fx_rate_date_used` per asset, and a `price_source` flag saying
-    where each value came from. The printable statement prints a **subset** — portfolio, base
+    where each value came from. *(Amended 2026-12-13: when the request's `kinds` excludes
+    `OPEN_LOT` no close is resolved, so those three provenance columns are empty for that
+    asset and the realized figures come from the recorded transaction prices and their
+    transaction-date FX rates. The selection is echoed in `context.kinds` in the JSON; it is
+    not a CSV column.)* The printable statement prints a **subset** — portfolio, base
     currency, strategy, threshold, and its own dates — and no per-asset pricing provenance,
     because it renders the undated response, which carries none. See
     `2026-11-09-portfolio-statement-print.md`, *Non-Goals*. The pricing-layer fixes are what make this hold; a split recorded after the fact
@@ -291,8 +295,10 @@ required money (`db_types.rs:22`) and `decimal_opt_json` for nullable money
 It carries three groups:
 
 *   **Run context:** portfolio id and name, base currency, strategy, `threshold_days`,
-    the requested `[start, end]`, the `price_date_used` and `fx_rate_date_used` per asset,
-    a `price_source` flag per asset, and a statement that splits are as recorded.
+    the requested `[start, end]`, the row kinds the request selected (`kinds`, in the JSON),
+    the `price_date_used` and `fx_rate_date_used` per asset, a `price_source` flag per asset —
+    all three provenance fields are null when the selection resolved no close — and a
+    statement that splits are as recorded.
 *   **Totals:** per-asset `realized_in_window`, `realized_cumulative`,
     `unrealized_at_end`, `market_value` and `cost_basis`, plus a portfolio rollup carrying
     exactly those five fields summed across assets. Computed in Rust from the same replay
@@ -300,7 +306,12 @@ It carries three groups:
     `threshold_days`; the response does not repeat them at top level.
 *   **Rows:** `SOLD_LOT` and `OPEN_LOT` carry lot-level values only; `UNMATCHED` carries a
     sell id and an unmatched quantity — the quantity no buy lot covers — with all money
-    cells null.
+    cells null. *(Amended 2026-12-13: `?kinds=` selects which of the three are emitted and
+    defaults to `SOLD_LOT,UNMATCHED`, so an `OPEN_LOT` row is now asked for rather than
+    assumed. The realized and basis figures are not filtered with the rows, but the two that
+    need a market mark — `market_value` and `unrealized_at_end` — are `null` unless
+    `OPEN_LOT` was selected, and a selection without it resolves no close.
+    `../../release-notes/2026-12-13-tax-report-defaults-to-realized-rows.md`.)*
 
 Renderers must not sum row values. The CSV writes the server-computed totals verbatim and
 states which columns are legal to sum. A total derived in TypeScript is a double and

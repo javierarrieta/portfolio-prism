@@ -320,7 +320,7 @@ async fn a_dated_report_sums_its_own_rows_and_agrees_with_the_undated_summary() 
     for strategy in ["FIFO", "LIFO", "HYBRID"] {
         let dated = client
             .get(format!(
-                "/api/portfolios/{port_id}/tax-summary?strategy={strategy}&threshold_days=30&from=2024-01-01&to={through}"
+                "/api/portfolios/{port_id}/tax-summary?strategy={strategy}&threshold_days=30&from=2024-01-01&to={through}&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
             ))
             .dispatch()
             .await;
@@ -468,7 +468,7 @@ async fn a_window_end_on_a_non_trading_day_reports_the_close_it_used() {
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
 
     let resp = client
-        .get(format!("/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"))
+        .get(format!("/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"))
         .dispatch()
         .await;
     assert_eq!(resp.status(), Status::Ok);
@@ -517,7 +517,7 @@ async fn the_window_selects_the_sells_but_not_the_lots_behind_them() {
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
 
     let resp = client
-        .get(format!("/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-06-01&to=2024-06-30"))
+        .get(format!("/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-06-01&to=2024-06-30&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"))
         .dispatch()
         .await;
     let report: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
@@ -614,7 +614,7 @@ async fn a_dated_fx_report_converts_to_base_currency_and_reports_the_rate_date_i
     let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
 
     let resp = client
-        .get(format!("/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"))
+        .get(format!("/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"))
         .dispatch()
         .await;
     assert_eq!(resp.status(), Status::Ok);
@@ -876,6 +876,7 @@ async fn the_deadline_fails_closed_instead_of_returning_a_partial_report() {
     let err = build_tax_report(
         &pool, &svc, &portfolio, &assets, "FIFO", 30,
         &ReportWindow { from: None, to: day("2024-06-30") },
+        &RowKind::ALL,
         Duration::ZERO,
     )
     .await
@@ -903,7 +904,7 @@ async fn an_unpriceable_symbol_is_a_422_that_names_the_symbol() {
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -967,7 +968,7 @@ async fn a_provider_outage_is_still_a_503_and_names_no_symbol() {
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1063,6 +1064,11 @@ async fn a_window_ending_before_the_sale_still_refuses() {
     // the sale still refuses one ending before it, because there the position is open and
     // genuinely needs a mark. The existing guard is buy-only, so it cannot see a flatness
     // rule that treats "has sold at least once" as flat; this one can.
+    //
+    // The refusal is a property of the *selection* since `?kinds=`: asking for `OPEN_LOT`
+    // asks for the mark, so the mark is what may be missing. The counterpart -- the same
+    // window with the realized kinds answering without a close -- is
+    // `a_realized_only_report_over_an_open_position_needs_no_close`.
     let (pool, user) = db_with_user("a_window_ending_before_the_sale_still_refuses").await;
     let port_id = common::seed_portfolio(&pool, user, "Half Sold", "USD").await;
     let asset = common::seed_asset(&pool, port_id, "GONE", "Gone Corp").await;
@@ -1072,7 +1078,7 @@ async fn a_window_ending_before_the_sale_still_refuses() {
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-02-03"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-02-03&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1087,6 +1093,10 @@ async fn a_split_only_asset_is_flat_and_needs_no_close() {
     // D6 item 6. A SPLIT creates no lot and consumes none, so nothing is open and no close
     // is needed. No prices are seeded: with a reachable close today's code already emits
     // this shape, so a seeded fixture would pass before the change and prove nothing.
+    //
+    // `OPEN_LOT` is asked for by name, because the flat-position rule is about the mark: a
+    // realized-only selection resolves no close whatever the position, so the default would
+    // prove the wrong thing here.
     let (pool, user) = db_with_user("a_split_only_asset_is_flat_and_needs_no_close").await;
     let port_id = common::seed_portfolio(&pool, user, "Split Only", "USD").await;
     let asset = common::seed_asset(&pool, port_id, "SPLTT", "Split Only Corp").await;
@@ -1095,7 +1105,7 @@ async fn a_split_only_asset_is_flat_and_needs_no_close() {
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1130,7 +1140,7 @@ async fn an_unreachable_rate_does_not_turn_a_missing_price_into_a_missing_rate()
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-06-30&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1173,7 +1183,7 @@ async fn a_flat_foreign_asset_reports_no_provenance_and_converts_nothing_at_the_
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1202,7 +1212,7 @@ async fn a_flat_foreign_assets_csv_cells_are_empty_not_zero() {
 
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?from=2024-01-01&to=2024-03-31&format=csv"
+            "/api/portfolios/{port_id}/tax-summary?from=2024-01-01&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED&format=csv"
         ))
         .dispatch()
         .await;
@@ -1317,7 +1327,7 @@ async fn a_resolved_asset_prices_from_its_provider_symbol_and_echoes_the_label()
     let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1349,7 +1359,7 @@ async fn an_asset_with_no_resolution_still_prices_by_its_label() {
     let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1384,7 +1394,7 @@ async fn a_close_cached_under_the_label_is_read_for_the_asset_that_fetched_it() 
     let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
     let resp = client
         .get(format!(
-            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31"
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
         ))
         .dispatch()
         .await;
@@ -1434,4 +1444,308 @@ async fn an_undated_summary_prices_a_resolved_asset_from_its_provider_symbol() {
     let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
     assert_eq!(dec_at(&body, "/total_portfolio_value"), dec("1200"), "10 x 120, from VWCE.DE");
     assert_eq!(body["assets"][0]["symbol"], "VWCE", "the label is still the label");
+}
+
+// --------------------------------------------------------------------------------------
+// `?kinds=`: which row kinds a dated report answers with. The default is the realized pair,
+// because an open lot at the window end is not a closed position and a tax report is about
+// closed positions unless its caller says otherwise. The parameter filters **rows** and
+// nothing else: the module's rule that a figure comes from the replay rather than from
+// re-adding rendered cells is what makes these tests compare totals across selections.
+// --------------------------------------------------------------------------------------
+
+/// The window both kinds tests ask about, and the response body.
+async fn kinds_report(client: &Client, port_id: i64, kinds: Option<&str>) -> serde_json::Value {
+    let mut url = format!(
+        "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-06-30"
+    );
+    if let Some(kinds) = kinds {
+        url.push_str(&format!("&kinds={kinds}"));
+    }
+    let resp = client.get(url).dispatch().await;
+    assert_eq!(resp.status(), Status::Ok, "{kinds:?}");
+    serde_json::from_str(&resp.into_string().await.unwrap()).unwrap()
+}
+
+fn row_kinds(report: &serde_json::Value) -> Vec<String> {
+    report["rows"].as_array().unwrap().iter()
+        .map(|r| r["row_type"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unasked_report_is_the_realized_kinds() {
+    // HELDIT is bought 2024-02-01 and sold never, so it is open at the window end and its
+    // market value is non-zero: the missing `OPEN_LOT` row below is the selection, not a
+    // flat position. SOLDIT's June sell has an unmatched tail, so `UNMATCHED` stays in.
+    let (pool, user) = db_with_user("an_unasked_report_is_the_realized_kinds").await;
+    let (port_id, _, _) = fixture(&pool, user, "2024-06-28").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let report = kinds_report(&client, port_id, None).await;
+    assert_eq!(report["context"]["kinds"], serde_json::json!(["SOLD_LOT", "UNMATCHED"]));
+
+    let kinds = row_kinds(&report);
+    assert!(kinds.contains(&"SOLD_LOT".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"UNMATCHED".to_string()), "{kinds:?}");
+    assert!(!kinds.contains(&"OPEN_LOT".to_string()), "an open lot is not a closed position: {kinds:?}");
+
+    let held = report["asset_totals"].as_array().unwrap().iter()
+        .find(|t| t["symbol"] == "HELDIT").expect("HELDIT");
+    assert_eq!(held["market_value"], serde_json::Value::Null,
+        "the mark was not asked for, and a zero would be a fabricated one");
+    assert_eq!(held["unrealized_at_end"], serde_json::Value::Null);
+    assert_ne!(dec_at(held, "/cost_basis"), Decimal::ZERO,
+        "HELDIT is open at the window end: its basis needs no close and is still stated");
+}
+
+#[tokio::test]
+async fn kinds_selects_the_rows_and_echoes_a_canonical_selection() {
+    // Lowercase, duplicated and out of order on the wire; one selection, one echo, in
+    // `RowKind::ALL` order -- so two spellings cannot produce two different artifacts.
+    let (pool, user) = db_with_user("kinds_selects_the_rows_and_echoes_a_canonical_selection").await;
+    let (port_id, _, _) = fixture(&pool, user, "2024-06-28").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let report = kinds_report(&client, port_id, Some("open_lot,SOLD_LOT,OPEN_LOT")).await;
+    assert_eq!(report["context"]["kinds"], serde_json::json!(["SOLD_LOT", "OPEN_LOT"]));
+
+    let kinds = row_kinds(&report);
+    assert!(kinds.contains(&"OPEN_LOT".to_string()), "{kinds:?}");
+    assert!(!kinds.contains(&"UNMATCHED".to_string()), "not asked for: {kinds:?}");
+    assert!(kinds.iter().all(|k| k == "SOLD_LOT" || k == "OPEN_LOT"), "nothing else: {kinds:?}");
+
+    // One kind alone, because a selector that quietly answered everything would pass the
+    // test above.
+    let only_open = kinds_report(&client, port_id, Some("OPEN_LOT")).await;
+    assert!(only_open["rows"].as_array().unwrap().iter().all(|r| r["row_type"] == "OPEN_LOT"));
+    assert!(!only_open["rows"].as_array().unwrap().is_empty(), "HELDIT is open at the window end");
+}
+
+#[tokio::test]
+async fn selecting_kinds_moves_no_server_computed_total() {
+    // The row selection is a projection, not an input to the arithmetic: the same window
+    // answered with and without the open lots must report the same five figures. If a later
+    // change ever derives a total from the emitted rows, this fails on the selection that
+    // omits them.
+    let (pool, user) = db_with_user("selecting_kinds_moves_no_server_computed_total").await;
+    let (port_id, _, _) = fixture(&pool, user, "2024-06-28").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let realized_only = kinds_report(&client, port_id, None).await;
+    let with_open = kinds_report(&client, port_id, Some("SOLD_LOT,OPEN_LOT,UNMATCHED")).await;
+
+    // The three figures that need no mark are identical under both selections.
+    for field in ["realized_in_window", "realized_cumulative", "cost_basis"] {
+        assert_eq!(
+            dec_at(&with_open, &format!("/totals/{field}")),
+            dec_at(&realized_only, &format!("/totals/{field}")),
+            "{field} must not depend on the row selection",
+        );
+    }
+    assert_ne!(
+        dec_at(&realized_only, "/totals/realized_in_window"), Decimal::ZERO,
+        "the equality above must not be vacuous: something was realized in this window",
+    );
+    assert_ne!(
+        dec_at(&realized_only, "/totals/cost_basis"), Decimal::ZERO,
+        "and HELDIT is open, so the basis is a real figure",
+    );
+
+    // The two that need a mark are asked for or absent -- never zero, and never quietly
+    // dropped from a rollup that would then understate the portfolio.
+    for field in ["market_value", "unrealized_at_end"] {
+        assert_eq!(
+            realized_only["totals"][field], serde_json::Value::Null,
+            "{field} is a mark and no mark was requested",
+        );
+        assert!(
+            with_open["totals"][field].is_string(),
+            "{field} is a number once OPEN_LOT is asked for, got {}",
+            with_open["totals"][field],
+        );
+    }
+    assert_ne!(
+        dec_at(&with_open, "/totals/unrealized_at_end"), Decimal::ZERO,
+        "and the marked figure is real: HELDIT is open and its price moved",
+    );
+}
+
+#[tokio::test]
+async fn kinds_refuses_a_token_it_cannot_honour() {
+    // Refused, not repaired: a caller who typed `sold` and got a silently narrower file
+    // would file it. Every message names `kinds` and lists the three accepted values.
+    let (pool, user) = db_with_user("kinds_refuses_a_token_it_cannot_honour").await;
+    let (port_id, _, _) = fixture(&pool, user, "2024-06-28").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("unknown token", "kinds=sold", "sold"),
+        ("empty entry", "kinds=SOLD_LOT,,OPEN_LOT", "kinds"),
+        ("empty value", "kinds=", "kinds"),
+        ("only whitespace", "kinds=%20", "kinds"),
+    ];
+    for (label, query, expected) in cases {
+        let resp = client
+            .get(format!("/api/portfolios/{port_id}/tax-summary?from=2024-01-01&to=2024-06-30&{query}"))
+            .dispatch()
+            .await;
+        assert_eq!(resp.status(), Status::UnprocessableEntity, "{label}");
+        let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{label}: the body must name it, got {error}");
+        assert!(error.contains("kinds"), "{label}: the parameter is `kinds`, got {error}");
+        assert!(
+            error.contains("SOLD_LOT") && error.contains("OPEN_LOT") && error.contains("UNMATCHED"),
+            "{label}: the message lists the accepted values, got {error}",
+        );
+        assert_eq!(body["missing_prices"], serde_json::json!([]), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn kinds_without_a_window_is_a_422_that_names_kinds() {
+    // The undated answer is the legacy summary, which has no row kinds. Accepting the
+    // parameter there would promise a selection that does not exist -- the same reason
+    // `format=csv` needs a window.
+    let (pool, user) = db_with_user("kinds_without_a_window_is_a_422_that_names_kinds").await;
+    let (port_id, _, _) = fixture(&pool, user, "2024-06-28").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!("/api/portfolios/{port_id}/tax-summary?kinds=SOLD_LOT"))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity);
+    let body: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("kinds"), "{error}");
+    assert!(error.contains("from") && error.contains("to"), "it says what a window is: {error}");
+}
+
+#[tokio::test]
+async fn a_realized_only_report_over_an_open_position_needs_no_close() {
+    // The seam this closes. Before `?kinds=`, an open position with no close was a 422
+    // whatever the caller wanted, because the report always marked the position. A realized
+    // selection carries no mark, so it must not need the price that produces one: the same
+    // fixture and window as `a_window_ending_before_the_sale_still_refuses` answer 200 here.
+    //
+    // No prices are seeded at all, so a pass here cannot be the freshness cache answering.
+    let (pool, user) = db_with_user("a_realized_only_report_over_an_open_position_needs_no_close").await;
+    let port_id = common::seed_portfolio(&pool, user, "Half Sold", "USD").await;
+    let asset = common::seed_asset(&pool, port_id, "GONE", "Gone Corp").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2022-01-03T00:00:00Z").await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 150.0, 0.0, "2022-02-04T00:00:00Z").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-02-03"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "a realized selection asks for no mark, so it needs no close");
+    let report: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = &report["asset_totals"][0];
+    assert_eq!(totals["market_value"], serde_json::Value::Null);
+    assert_eq!(totals["unrealized_at_end"], serde_json::Value::Null);
+    assert_eq!(totals["price_date_used"], serde_json::Value::Null);
+    assert_eq!(totals["price_source"], serde_json::Value::Null);
+    // 10 bought, nothing sold by the window's end, so 10 units x 100 are open, and the basis
+    // is arithmetic over recorded transactions rather than a price.
+    assert_eq!(dec_at(totals, "/cost_basis"), dec("1000.0"));
+
+    // No sell is inside this window (the sale is dated after `to`), so the realized
+    // selection is a header-only report with the asset's figures beside it: exactly the
+    // shape that used to be unreachable.
+    assert!(report["rows"].as_array().unwrap().is_empty(), "{:?}", report["rows"]);
+
+    // And the CSV is the same payload: header-only like the JSON, and still declaring the
+    // mark columns even though this report carries no mark. The empty-cell contract itself
+    // is asserted in `report_csv_test.rs::the_default_file_is_the_realized_kinds`, where
+    // the fixture does emit a row.
+    let csv = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2022-01-01&to=2022-02-03&format=csv"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(csv.status(), Status::Ok);
+    let body = csv.into_string().await.unwrap();
+    let (header, rows) = parse_csv(&body);
+    assert!(rows.is_empty(), "header only, like the JSON");
+    // The header is still the full contract even with no data row, so the columns exist.
+    for column in ["asset_market_value", "asset_unrealized_at_end", "asset_cost_basis"] {
+        assert!(header.contains(&column), "{column} must still be declared");
+    }
+}
+
+#[tokio::test]
+async fn a_realized_only_foreign_holding_resolves_no_valuation_rate() {
+    // A realized-only selection asks for no mark, so it must not resolve the window-end
+    // (valuation-date) rate either: that rate converts the open lots' market value, and
+    // there is no market value in this report. A foreign holding's *realized* legs are
+    // still converted at their own transaction dates, so `fx_applied` stays true and the
+    // pair is still required -- only the window-end conversion is gone.
+    //
+    // No asset close is seeded at all. The first request proves the realized-only report
+    // answers without one; the second asks for `OPEN_LOT` and proves the price really is
+    // missing, so the 200 cannot be a defaulted or cached close.
+    let (pool, user) = db_with_user("a_realized_only_foreign_holding_resolves_no_valuation_rate").await;
+    let port_id = common::seed_portfolio(&pool, user, "FX Realized", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "AAPL", "Apple", "USD").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 130.0, 0.0, "2024-03-08T00:00:00Z").await;
+
+    // The buy- and sell-date rows convert the realized legs at their own dates; the
+    // 2024-03-28 row is the one a valuation-date lookup would have used for
+    // `to = 2024-03-31`. The response must not name that one: it belongs to a mark nobody
+    // asked for. Seeded close to the window end so the pair is fresh for the prefetch.
+    common::seed_rate(&pool, "USD", "EUR", day("2024-01-02"), "0.8700").await;
+    common::seed_rate(&pool, "USD", "EUR", day("2024-03-08"), "0.9125").await;
+    common::seed_rate(&pool, "USD", "EUR", day("2024-03-28"), "0.9000").await;
+    let client = Client::tracked(build_rocket(pool, user)).await.unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "a realized-only report needs no close");
+    let report: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+
+    let totals = &report["asset_totals"][0];
+    assert_eq!(totals["fx_applied"], true, "the realized legs are converted");
+    assert_eq!(totals["market_value"], serde_json::Value::Null);
+    assert_eq!(totals["unrealized_at_end"], serde_json::Value::Null);
+    assert_eq!(totals["price_date_used"], serde_json::Value::Null);
+    assert_eq!(totals["price_source"], serde_json::Value::Null);
+    assert_eq!(
+        totals["fx_rate_date_used"], serde_json::Value::Null,
+        "no mark was wanted, so no window-end rate date may be echoed",
+    );
+    assert_ne!(
+        dec_at(totals, "/cost_basis"), Decimal::ZERO,
+        "the open position's basis is arithmetic, and needs no price or valuation date",
+    );
+    assert_ne!(
+        dec_at(totals, "/realized_in_window"), Decimal::ZERO,
+        "the realized legs are still converted at their own transaction dates",
+    );
+    // The default selection answered the sale and nothing about the open position.
+    let kinds: Vec<&str> = report["rows"].as_array().unwrap().iter()
+        .map(|r| r["row_type"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"SOLD_LOT"), "{kinds:?}");
+    assert!(!kinds.contains(&"OPEN_LOT"), "{kinds:?}");
+
+    // The mark is what `OPEN_LOT` buys: asking for it asks for the close, and none exists.
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31&kinds=SOLD_LOT,OPEN_LOT,UNMATCHED"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::UnprocessableEntity, "OPEN_LOT asks for the missing close");
 }

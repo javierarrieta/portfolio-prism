@@ -14,7 +14,7 @@ use crate::engines::tax_engine::TaxLotEngine;
 use crate::report_csv;
 use crate::schemas::{
     AssetTotals, ErrorBody, MissingRate, PriceSource, ReportContext, ReportResponse, ReportRow,
-    ReportTotals, SellPnlResponse, SyncSplitFailure, SyncSplitsOut,
+    ReportTotals, RowKind, SellPnlResponse, SyncSplitFailure, SyncSplitsOut,
 };
 use crate::engines::stats_engine::StatsEngine;
 use rust_decimal::Decimal;
@@ -31,8 +31,15 @@ use crate::auth::guard::AuthedUser;
 /// With a window the response is `ReportResponse`.
 ///
 /// No `params(...)` block, deliberately: the parameters come from the handler's own
-/// arguments, which is why `strategy`, `threshold_days`, `from`, `to` and `format` are
-/// all in the committed document without one. `?format=csv` (dated requests only) answers
+/// arguments, which is why `strategy`, `threshold_days`, `from`, `to`, `kinds` and `format`
+/// are all in the committed document without one. `?kinds=` (dated requests only) selects
+/// which row kinds the report answers with, comma-separated, from `SOLD_LOT`, `OPEN_LOT`
+/// and `UNMATCHED`; absent means the realized kinds (`SOLD_LOT,UNMATCHED`), because an
+/// open lot is not a closed position and a tax report is about closed positions unless its
+/// caller says otherwise. The selection is echoed in `context.kinds`, and it moves no
+/// server-computed total — but the two figures that need a market mark (`market_value`,
+/// `unrealized_at_end`) are null unless `OPEN_LOT` was asked for, and a selection without it
+/// resolves no close at all. `?format=csv` (dated requests only) answers
 /// the same bytes the JSON payload carries, as a server-generated file: the CSV is a
 /// projection of `ReportResponse`, so no number in it is re-derived. It is described here
 /// rather than as a second content type for status 200, which utoipa's response map —
@@ -48,7 +55,7 @@ use crate::auth::guard::AuthedUser;
     )
 )]
 #[allow(clippy::too_many_arguments)]
-#[get("/<id>/tax-summary?<strategy>&<threshold_days>&<from>&<to>&<format>")]
+#[get("/<id>/tax-summary?<strategy>&<threshold_days>&<from>&<to>&<kinds>&<format>")]
 pub async fn get_portfolio_tax_summary(
     user: AuthedUser,
     id: i64,
@@ -58,6 +65,7 @@ pub async fn get_portfolio_tax_summary(
     threshold_days: Option<i64>,
     from: Option<String>,
     to: Option<String>,
+    kinds: Option<String>,
     format: Option<String>,
 ) -> Result<TaxSummaryResponse, ReportError> {
     // First statement in the body on purpose. Note that Rule B of `check_access_gate.sh`
@@ -73,6 +81,7 @@ pub async fn get_portfolio_tax_summary(
     let today = Utc::now().date_naive();
     let window = parse_window(from.as_deref(), to.as_deref(), today)?;
     let csv = parse_format(format.as_deref(), window.is_some())?;
+    let kinds = parse_kinds(kinds.as_deref(), window.is_some())?;
 
     // Strict on the dated path, permissive on the undated one (decision D6).
     let strategy_val = match &window {
@@ -91,7 +100,7 @@ pub async fn get_portfolio_tax_summary(
         Some(window) => {
             let report = build_tax_report(
                 pool, currency_service.inner(), &portfolio, &assets,
-                &strategy_val, threshold_val, &window, REPORT_DEADLINE,
+                &strategy_val, threshold_val, &window, &kinds, REPORT_DEADLINE,
             )
             .await?;
             if csv {
@@ -793,6 +802,59 @@ pub(crate) fn parse_window(
     Ok(Some(ReportWindow { from: Some(parsed_from), to: parsed_to }))
 }
 
+/// The row kinds a dated report answers with, in `RowKind::ALL` order.
+///
+/// Absent means `RowKind::DEFAULT`: the realized kinds. That default is the point of the
+/// parameter — a tax report is about closed positions, and an open lot at the window end is
+/// not one. Asking for `OPEN_LOT` by name is how a caller gets the unrealized rows; there is
+/// deliberately no boolean for it, because "include open lots" would then have to grow a
+/// second flag for every kind this enum gains.
+///
+/// Refused rather than repaired when a token is unknown or an entry is empty: a caller who
+/// asked for `sold` instead of `SOLD_LOT` and got a silent subset would read a complete-
+/// looking file that quietly omits the row kind they wanted. Deduplicated and reordered so
+/// two spellings of one selection cannot produce two different artifacts.
+///
+/// Undated requests are refused for the same reason `format=csv` is: without `from`/`to` the
+/// route answers the legacy summary, which has no row kinds at all, so accepting the
+/// parameter would promise a selection that does not exist.
+pub(crate) fn parse_kinds(raw: Option<&str>, dated: bool) -> Result<Vec<RowKind>, ReportError> {
+    let Some(raw) = raw else {
+        return Ok(RowKind::DEFAULT.to_vec());
+    };
+    if !dated {
+        return Err(ReportError::validation("kinds", "`kinds` needs `from` or `to`"));
+    }
+    let mut requested: Vec<RowKind> = Vec::new();
+    for token in raw.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(ReportError::validation(
+                "kinds",
+                "is a comma-separated list of row kinds, and an empty entry is not one; `SOLD_LOT`, `OPEN_LOT` and `UNMATCHED` are the accepted values",
+            ));
+        }
+        match RowKind::parse(token) {
+            Some(kind) => {
+                if !requested.contains(&kind) {
+                    requested.push(kind);
+                }
+            }
+            None => {
+                return Err(ReportError::validation(
+                    "kinds",
+                    &format!(
+                        "`{token}` is not a row kind; `SOLD_LOT`, `OPEN_LOT` and `UNMATCHED` are the accepted values"
+                    ),
+                ))
+            }
+        }
+    }
+    // Canonical order, not the caller's: `kinds=OPEN_LOT,SOLD_LOT` and `kinds=SOLD_LOT,OPEN_LOT`
+    // are one selection, so they must be one `context.kinds` and one byte-identical file.
+    Ok(RowKind::ALL.into_iter().filter(|k| requested.contains(k)).collect())
+}
+
 /// `csv` or nothing. The default is JSON, and JSON is the documented surface: the OpenAPI
 /// document describes the typed payload, and `?format=csv` is the same bytes in another
 /// envelope, described in the operation's summary rather than as a second content type for
@@ -942,6 +1004,19 @@ async fn resolve_close(
 /// `deadline` is a parameter rather than the constant alone so a test can pass
 /// `Duration::ZERO` and prove the fail-closed path without waiting 20 s.
 ///
+/// `kinds` filters **rows**, and it decides whether anything is **marked**. Every realized
+/// figure and every rollup is computed whatever the selection: a total is not a sum of the
+/// rows (the module's own rule — figures come from the replay, never from re-adding rendered
+/// cells), and the window's realized P&L must not change because the caller also wanted the
+/// lots still open at its end.
+///
+/// The one thing the selection does change is the price requirement. `market_value` and
+/// `unrealized_at_end` are marks, so they exist only when `OPEN_LOT` was asked for: a
+/// realized-only selection resolves no close, never calls the provider for one, and reports
+/// those two as `null` rather than as a zero the caller did not compute. `cost_basis` stays a
+/// number — remaining quantity times unit cost needs no price. A flat position is the one case
+/// that keeps a real zero, because there is nothing open to mark.
+///
 /// The deadline bounds **this function's own** outbound calls, and only those. Per asset the
 /// order is one pair prefetch, then one close, each preceded by a deadline check.
 ///
@@ -964,6 +1039,7 @@ pub async fn build_tax_report(
     strategy: &str,
     threshold_days: i64,
     window: &ReportWindow,
+    kinds: &[RowKind],
     deadline: Duration,
 ) -> Result<ReportResponse, ReportError> {
     let start = Instant::now();
@@ -1060,6 +1136,14 @@ pub async fn build_tax_report(
             }
         }
 
+        // Whether this selection wants the open position marked. `OPEN_LOT` is the only kind
+        // that carries a mark, so a selection without it never resolves a close: the sale legs
+        // are computed from recorded transaction prices, and `cost_basis` is quantity times
+        // unit cost, which is arithmetic rather than a price. That is what makes a realized-only
+        // report every bit as price-free as a report about a flat position -- and it is why the
+        // two marks below are `None` rather than a number the caller did not ask for.
+        let marks_requested = kinds.contains(&RowKind::OpenLot);
+
         if expired() {
             return Err(ReportError::deadline());
         }
@@ -1067,7 +1151,29 @@ pub async fn build_tax_report(
         // knows the instrument under. It is the only thing the spelling decides now — the
         // stored close is keyed by the asset, so `resolve_close` reads this asset's own
         // history whether the user's label or the provider's symbol filled the cache.
-        let (mut price_date_used, mut price_source, replay) =
+        let (mut price_date_used, mut price_source, replay) = if !marks_requested {
+            // One replay at a price nothing reads: `market_value` and `unrealized_gain_loss`
+            // are discarded below, and every other field the replay produces -- the sale
+            // legs, the lots' quantities and unit costs -- is price-free. Asking for a close
+            // here would be a provider call, a failure mode and a 422 for a figure this
+            // selection does not carry.
+            match TaxLotEngine::replay_at(
+                txs, window.to, window.to, Decimal::ZERO, &asset.currency,
+                &portfolio.base_currency, currency_service, strategy, threshold_days, pool,
+            )
+            .await
+            {
+                Ok(replay) => (None, None, replay),
+                Err(e) => match classify_replay_failure(&e) {
+                    ReplayFailure::Database(detail) => return Err(ReportError::internal(detail)),
+                    ReplayFailure::Provider(detail) => return Err(ReportError::provider(detail)),
+                    ReplayFailure::Rate => {
+                        missing.add_rate(&asset.currency, &portfolio.base_currency);
+                        continue;
+                    }
+                },
+            }
+        } else {
             match resolve_close(currency_service, pool, asset.id, price_symbol, window.to).await {
                 Ok((close, date_used, source)) => {
                     let replay = match TaxLotEngine::replay_at(
@@ -1142,7 +1248,8 @@ pub async fn build_tax_report(
                 }
                 Err(CloseFailure::Provider(detail)) => return Err(ReportError::provider(detail)),
                 Err(CloseFailure::Database(detail)) => return Err(ReportError::internal(detail)),
-            };
+            }
+        };
 
         // Provenance is nulled because the position is flat, not because the close failed:
         // a close that was resolved and then priced nothing is not information a tax file
@@ -1162,14 +1269,29 @@ pub async fn build_tax_report(
         let realized_cumulative: Decimal = replay.sell_breakdowns.iter()
             .map(|b| b.realized_pnl)
             .sum();
-        let market_value: Decimal = replay.open_lots.iter().map(|lot| lot.market_value).sum();
+        // The marks. `market_value` is `None` only when there are open lots and this selection
+        // did not ask for them to be priced: a flat position's mark is genuinely zero, and no
+        // close was needed to know it. `unrealized_at_end` follows the mark because it is that
+        // mark minus cost basis -- with no mark there is no gain to state, and `-cost_basis`
+        // would be a fabricated total loss.
         let cost_basis: Decimal = replay.open_lots.iter()
             .map(|lot| lot.remaining_qty * lot.unit_cost)
             .sum();
-        // Derived from the two sums rather than by adding the per-lot gains, so Goal 2's
-        // equality is a comparison of two independently computed figures.
-        let unrealized_at_end = market_value - cost_basis;
+        let market_value: Option<Decimal> = if replay.open_lots.is_empty() {
+            Some(Decimal::ZERO)
+        } else if marks_requested {
+            Some(replay.open_lots.iter().map(|lot| lot.market_value).sum())
+        } else {
+            None
+        };
+        // Derived from the two figures rather than by adding the per-lot gains, so Goal 2's
+        // equality is a comparison of two independently computed numbers.
+        let unrealized_at_end: Option<Decimal> = market_value.map(|market_value| market_value - cost_basis);
 
+        // Row kinds are a projection of the replay, applied here and nowhere else: the
+        // JSON, the CSV and the screen all render this one vector, so a selection cannot
+        // reach one artifact and miss another. `UNMATCHED` keeps its own quantity guard,
+        // because a sell with nothing unmatched has no row to filter out.
         for breakdown in &replay.sell_breakdowns {
             if !in_window(breakdown.sell_date.date_naive()) {
                 continue;
@@ -1177,30 +1299,33 @@ pub async fn build_tax_report(
             let sell = txs.iter()
                 .find(|tx| tx.id == breakdown.sell_transaction_id)
                 .expect("every breakdown came from this transaction set");
-            for matched in &breakdown.matches {
-                rows.push(ReportRow::sold_lot(
-                    asset, price_date_used, replay.fx_rate_date_used,
-                    price_source, sell, breakdown, matched,
-                ));
+            if kinds.contains(&RowKind::SoldLot) {
+                for matched in &breakdown.matches {
+                    rows.push(ReportRow::sold_lot(
+                        asset, price_date_used, replay.fx_rate_date_used,
+                        price_source, sell, breakdown, matched,
+                    ));
+                }
             }
-            if breakdown.unmatched_qty > Decimal::ZERO {
+            if kinds.contains(&RowKind::Unmatched) && breakdown.unmatched_qty > Decimal::ZERO {
                 rows.push(ReportRow::unmatched(
                     asset, price_date_used, replay.fx_rate_date_used,
                     price_source, sell, breakdown,
                 ));
             }
         }
-        for lot in &replay.open_lots {
-            rows.push(ReportRow::open_lot(
-                asset, price_date_used, replay.fx_rate_date_used,
-                price_source, lot,
-            ));
+        if kinds.contains(&RowKind::OpenLot) {
+            for lot in &replay.open_lots {
+                rows.push(ReportRow::open_lot(
+                    asset, price_date_used, replay.fx_rate_date_used,
+                    price_source, lot,
+                ));
+            }
         }
 
         totals.realized_in_window += realized_in_window;
         totals.realized_cumulative += realized_cumulative;
-        totals.unrealized_at_end += unrealized_at_end;
-        totals.market_value += market_value;
+        totals.add_marks(market_value, unrealized_at_end);
         totals.cost_basis += cost_basis;
 
         asset_totals.push(AssetTotals {
@@ -1237,6 +1362,7 @@ pub async fn build_tax_report(
             requested_from,
             requested_to: window.to,
             splits_note: SPLITS_NOTE.to_string(),
+            kinds: kinds.to_vec(),
         },
         asset_totals,
         totals,

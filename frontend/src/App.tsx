@@ -29,7 +29,7 @@ import ReportControls, { TaxReportTable } from './components/ReportControls';
 import AccessTokensPanel from './components/AccessTokensPanel';
 import BackupPanel from './components/BackupPanel';
 import StagedBatchesPanel from './components/StagedBatchesPanel';
-import { currentYearToDate, buildReportQuery } from './utils/reportWindow';
+import { currentYearToDate, buildReportQuery, REALIZED_KINDS, ALL_KINDS } from './utils/reportWindow';
 import type { ReportWindow } from './utils/reportWindow';
 import SellPnlModal from './components/SellPnlModal';
 import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, normalizeAssetList } from './utils/decimal';
@@ -44,6 +44,7 @@ import {
   Asset,
   TransactionType,
   ReportErrorBody,
+  ReportRowKind,
   TaxReport,
 } from './types';
 
@@ -114,7 +115,8 @@ const writeNavCollapsed = (collapsed: boolean): void => {
  */
 const reportRequestKey = (
   portfolioId: number, window: ReportWindow, strategy: string, thresholdDays: number,
-) => `${portfolioId}|${window.from}|${window.to}|${strategy}|${thresholdDays}`;
+  kinds: readonly string[],
+) => `${portfolioId}|${window.from}|${window.to}|${strategy}|${thresholdDays}|${kinds.join(',')}`;
 
 /**
  * Coerce whatever came back into the typed error shape.
@@ -165,6 +167,14 @@ export default function App() {
   // different questions and the report's money stays in the exact decimal strings the
   // server sent, so nothing here round-trips it through `number`.
   const [reportWindow, setReportWindow] = useState<ReportWindow>(() => currentYearToDate());
+  // The row kinds the report answers with. The realized pair is the default because the tab
+  // is a tax report and an open lot is not a closed position; the toggle adds `OPEN_LOT`.
+  // Kept as the wire tokens rather than three flags: the server owns the vocabulary, and a
+  // boolean per kind would have to grow one more member every time `RowKind` does.
+  const [reportKinds, setReportKinds] = useState<readonly ReportRowKind[]>(REALIZED_KINDS);
+  const includeOpenLots = reportKinds.includes('OPEN_LOT');
+  const setIncludeOpenLots = (include: boolean) =>
+    setReportKinds(include ? ALL_KINDS : REALIZED_KINDS);
   // Both the payload and the error are keyed by the request they describe, and rendered only
   // while the current selection still carries that key. Same guard, and the same reason, as
   // `taxMeta` above: a switch, a strategy change or an in-flight fetch must not leave the
@@ -337,8 +347,8 @@ export default function App() {
     // legacy summary, which is a different question from the one this tab asks.
     if (activeTab !== 'report' || selectedId === null) return;
     if (!reportWindow.from && !reportWindow.to) return;
-    const key = reportRequestKey(selectedId, reportWindow, strategy, thresholdDays);
-    const query = buildReportQuery(selectedId, reportWindow, strategy, thresholdDays);
+    const key = reportRequestKey(selectedId, reportWindow, strategy, thresholdDays, reportKinds);
+    const query = buildReportQuery(selectedId, reportWindow, strategy, thresholdDays, reportKinds);
     let cancelled = false;
     const load = async () => {
       setReportInFlight(key);
@@ -382,7 +392,7 @@ export default function App() {
     };
     load();
     return () => { cancelled = true; };
-  }, [activeTab, selectedId, reportWindow, strategy, thresholdDays, reportAttempt]);
+  }, [activeTab, selectedId, reportWindow, strategy, thresholdDays, reportKinds, reportAttempt]);
 
   const handleCreatePortfolio = async (e: FormEvent) => {
     e.preventDefault();
@@ -624,10 +634,10 @@ export default function App() {
   // cannot drift into two different identities.
   const reportKey = selectedId === null
     ? null
-    : reportRequestKey(selectedId, reportWindow, strategy, thresholdDays);
+    : reportRequestKey(selectedId, reportWindow, strategy, thresholdDays, reportKinds);
   const reportQuery = selectedId === null
     ? ''
-    : buildReportQuery(selectedId, reportWindow, strategy, thresholdDays);
+    : buildReportQuery(selectedId, reportWindow, strategy, thresholdDays, reportKinds);
   // `?format=csv` is only valid with `from` or `to`: without one the route answers 422 naming
   // `format`. The link is prefixed with `API_BASE` because `buildReportQuery` returns a server
   // path.
@@ -936,6 +946,8 @@ export default function App() {
                 <ReportControls
                   window={reportWindow}
                   onWindowChange={setReportWindow}
+                  includeOpenLots={includeOpenLots}
+                  onIncludeOpenLotsChange={setIncludeOpenLots}
                   csvHref={reportCsvHref}
                   onRetry={() => setReportAttempt((n) => n + 1)}
                   report={currentReport}
