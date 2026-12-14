@@ -174,6 +174,19 @@ try {
   const box = await statement.boundingBox()
   if (!box || box.height === 0) fail('statement has no box under print media')
 
+  // Issue #115: the shell's header row used to carry an <h1> as well, giving this tab two.
+  // Counted under print media because the sheet's outline is what the second one broke, and
+  // counted over the DOCUMENT rather than the statement because the shell's heading, if it
+  // came back, would still sit in the DOM here -- print.css hides its row, not its tag, and a
+  // child of a `display: none` parent still computes its own display. So this fails on the old
+  // markup however the hide rules are written: the fix is in the DOM, not a print-only patch.
+  const h1s = await page.locator('h1').evaluateAll((els) => els.map((el) => el.textContent))
+  if (h1s.length !== 1 || h1s[0] !== 'Portfolio Statement') {
+    fail(`printed sheet has ${h1s.length} h1(s) ${JSON.stringify(h1s)}, expected exactly ["Portfolio Statement"]`)
+  } else {
+    ok('printed sheet has exactly one h1, the document title')
+  }
+
   // Text colour only. Goal 6's premise is that background graphics are OFF,
   // emulateMedia does not enable background painting, and page.pdf() defaults
   // printBackground:false. #111111 is --text-primary from print.css.

@@ -839,7 +839,19 @@ export default function App() {
         {/* Header Row */}
         <div className="header-row">
           <div className="header-title">
-            <h1>{currentPortfolio ? currentPortfolio.name : 'Portfolio Prism'}</h1>
+            {/*
+              A plain element, not an `<h1>` (issue #115). This row is the shell's chrome --
+              the portfolio switcher's label, the same on all five tabs -- and the statement
+              tab renders the document's own `<h1>`. Two of them made that tab's outline read
+              h1 (portfolio) -> h1 (document), which is a broken outline to assistive
+              technology. Not an `h2` either: on the statement tab it would sit above the
+              statement's `h1` in DOM order, which is a level inversion rather than a
+              demotion. The sheet is unaffected -- print.css hides this whole row on paper,
+              so page 1's title was always the statement's own heading.
+            */}
+            <div className="header-title-name">
+              {currentPortfolio ? currentPortfolio.name : 'Portfolio Prism'}
+            </div>
             <p>{currentPortfolio ? `Holdings analytics in base currency: ${currentPortfolio.currency}` : 'Select or create a portfolio to begin.'}</p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
