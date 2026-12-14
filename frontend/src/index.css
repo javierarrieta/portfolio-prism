@@ -91,6 +91,47 @@ button, input, select, textarea {
   box-shadow: var(--shadow-lg);
 }
 
+/* A padded card.
+ *
+ * `.glass-card` is a surface and deliberately carries no padding — `.metric-card` and
+ * `.chart-card` above are the precedent: a companion class supplies the inset. A bare
+ * `<section className="glass-card">` therefore lays its first line of text flush against a
+ * 16px radius. The two Backup cards were the only two cards in the app with neither a
+ * companion class nor an inline padding; every other one writes `style={{ padding: '24px' }}`.
+ *
+ * 28px/32px rather than the 24px the others use: those cards hold a label and a number, this
+ * one holds paragraphs, a drop zone and a form, and the longer the text the more the side inset
+ * is what stops a wrapped line reading as clipped.
+ */
+.panel-card {
+  padding: 28px 32px;
+}
+
+/* The vertical rhythm the global reset took away.
+ *
+ * `* { margin: 0; padding: 0 }` at the top of this file is unscoped, so every heading,
+ * paragraph and list in the app starts at zero and each card puts back whatever it bothers
+ * to. The Backup cards put back nothing, so heading, description, caps note, checkbox list
+ * and button stacked into one solid block with no gap anywhere — the single largest
+ * contributor to how cramped that tab reads.
+ *
+ * One sibling-gap rule on the card replaces the eleven hand-placed `marginTop` inline styles
+ * the panel carried, and unlike them it also spaces the elements that had none.
+ */
+.panel-card > * + * {
+  margin-top: 16px;
+}
+
+.panel-card > h2 {
+  font-size: 1.25rem;
+}
+
+/* A subtitle belongs to its heading, not to the rhythm: at the sibling gap above it would
+   read as a third heading rather than as what the first one means. (0,1,2) beats (0,1,0). */
+.panel-card > h2 + p {
+  margin-top: 6px;
+}
+
 /* App Layout */
 .app-container {
   display: grid;
@@ -692,6 +733,52 @@ button, input, select, textarea {
   border: 0;
 }
 
+/* The Backup tab's own two cards, and the form controls inside them that the global reset
+   left with no spacing of their own. */
+.backup-panel {
+  display: grid;
+  gap: 24px;
+}
+
+/* The Mode fieldset. `line-height` rather than block-level labels: the two radios are inline
+   text separated by a `<br>`, so line-height spaces the two lines without the markup having
+   to change shape for it. */
+.backup-mode {
+  border: 0;
+  padding: 0;
+  line-height: 1.7;
+}
+
+.backup-mode legend {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  margin-bottom: 4px;
+}
+
+/* A checkbox label that owns its own line. Was `style={{ display: 'block' }}` at two call
+   sites, each of which also carried a hand-placed margin the card's rhythm rule now owns. */
+.backup-check {
+  display: block;
+}
+
+.backup-portfolio-list {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.backup-caps-note {
+  font-size: 0.8rem;
+}
+
+/* The preview plan block. It is one child of the card as far as the rhythm rule is concerned,
+   but inside it the counts panels, the price note and each warning are separate statements and
+   were printed with nothing between them. */
+.backup-plan > * + * {
+  margin-top: 8px;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -1128,5 +1215,45 @@ button, input, select, textarea {
   .statement-table tfoot td {
     border-top: 1px solid var(--border-color);
     font-weight: 600;
+  }
+
+  /* The masthead. On paper it is the document's title block and the three lines under it are
+     three facts an adviser checks separately — which run, when it was printed, when the data
+     was fetched. On screen the app header above already carries the portfolio name and the
+     base currency, so repeating them at the default zero margin (the global reset) stacked
+     four lines into one unbroken block directly under a second `<h1>`.
+
+     The metadata is one caption stack here rather than three paragraphs of body text, and it
+     is scoped to `@media screen` for the same reason everything in this block is: print.css
+     owns the sheet, and the smoke pins that this typography does not reach it. */
+  [data-print="statement"] > header {
+    margin: 20px 0 24px;
+  }
+
+  [data-print="statement"] > header h1 {
+    font-size: 1.5rem;
+  }
+
+  [data-print="statement"] > header p {
+    margin-top: 3px;
+    font-size: 0.8125rem;
+    color: var(--text-secondary);
+  }
+
+  [data-print="statement"] > footer {
+    margin-top: 20px;
+  }
+
+  [data-print="statement"] > footer p {
+    margin-top: 4px;
+    font-size: 0.8125rem;
+    color: var(--text-muted);
+  }
+
+  /* The Print control is a sibling of the statement inside `.main-content` — it has to be,
+     because print.css's hide rule keeps only `[data-print="statement"]` and a wrapper would
+     be hidden with it (see App.tsx). With no margin of its own it sat on the heading under it. */
+  .statement-print {
+    margin-bottom: 24px;
   }
 }
