@@ -102,12 +102,14 @@ describe('the collapsed rail in index.css', () => {
   });
 
   it('states both split points for the Backup preview, expanded and collapsed', () => {
-    // The 1198px figure is only true with a 260px sidebar. Once the rail can be 64px the
-    // same arithmetic has two answers, and a comment carrying one of them is a comment
-    // that is wrong half the time.
-    expect(indexCss).toContain('856 + 342');
-    expect(indexCss).toContain('856 + 146');
-    expect(indexCss).toMatch(/1198px viewport with the nav rail expanded/);
-    expect(indexCss).toMatch(/1002px viewport with it collapsed/);
+    // Issue #114: the 704px track floor needs 1424px of container, which the expanded
+    // 1400px `.main-content` cap can never give (grid max 1254px), so while the rail is
+    // expanded the comparison stacks at every viewport. Collapsed, the 1600px cap leaves
+    // a 1454px grid, so two-up starts around a 1634px viewport. Pinned because the
+    // comment is where a reader learns the split is no longer symmetrical.
+    expect(indexCss).toContain('1424px of container');
+    expect(indexCss).toContain('at most 1254px');
+    expect(indexCss).toContain('a 1454px grid');
+    expect(indexCss).toMatch(/1634px\s+viewport/);
   });
 });
