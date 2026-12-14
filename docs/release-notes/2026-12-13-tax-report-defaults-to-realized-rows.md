@@ -27,9 +27,11 @@ their own transaction dates.
 
 **The CSV and the JSON changed the same way, from one place.** The row selection and the
 price requirement are both decided in `build_tax_report`, so the table, the file and the API
-answer the same report. The file gained no column; on a realized-only report the two mark
-columns (`asset_market_value`, `asset_unrealized_at_end`) and the three provenance columns
-(`price_source`, `price_date_used`, `fx_rate_date_used`) are empty cells.
+answer the same report. The file gained no column; on a realized-only report the three
+provenance columns (`price_source`, `price_date_used`, `fx_rate_date_used`) are empty cells,
+and the two mark columns (`asset_market_value`, `asset_unrealized_at_end`) are empty for a
+position that holds something open. A flat position prints `0` there under every selection,
+because nothing was open to mark and no close was needed to know it.
 
 **The selected kinds are echoed.** `ReportContext.kinds` records the selection the report
 was answered under, and the OpenAPI schema says so. That matters because the default echo is
