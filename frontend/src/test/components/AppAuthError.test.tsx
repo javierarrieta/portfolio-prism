@@ -57,4 +57,13 @@ describe('sign-in failure banner', () => {
     expect(await screen.findByText(/Sign-in failed/i)).toBeInTheDocument()
     expect(window.location.search).toBe('')
   })
+
+  it('clears a saved return destination on a failed sign-in', async () => {
+    window.sessionStorage.setItem('portfolio-prism:return-to', '/?tab=report')
+    window.history.replaceState({}, '', '/?auth_error=auth_failed')
+    render(<App />)
+
+    expect(await screen.findByText(/Sign-in failed/i)).toBeInTheDocument()
+    expect(window.sessionStorage.getItem('portfolio-prism:return-to')).toBeNull()
+  })
 })

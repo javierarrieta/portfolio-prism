@@ -41,6 +41,7 @@ import {
   NAV_COLLAPSED_KEY, SELECTED_PORTFOLIO_KEY, readStorage, writeStorage,
   parsePortfolioId, writeStoredPortfolioId, removeStoredPortfolioId,
 } from './utils/storage';
+import { readReturnTo, clearReturnTo } from './utils/returnTo';
 import { 
   Portfolio, 
   PortfolioPerformance, 
@@ -127,10 +128,13 @@ type BootState = {
 function readBootState(): BootState {
   const pathname = window.location.pathname;
   const search = window.location.search;
-  const normalized = normalizeBootUrl(search);
+  const params = new URLSearchParams(search);
+  const arrivalAuthFailed = params.get('auth_error') === 'auth_failed';
+  const saved = !arrivalAuthFailed && !params.has('tab') ? readReturnTo() : null;
+  const normalized = normalizeBootUrl(saved ? saved.search : search);
   return {
     tab: normalized.tab,
-    effectivePathname: pathname,
+    effectivePathname: saved ? saved.pathname : pathname,
     effectiveSearch: normalized.search,
     authFailed: normalized.authFailed,
   };
@@ -687,6 +691,7 @@ export default function App() {
 
   useEffect(() => {
     const boot = readBootState();
+    clearReturnTo();
     const canonical = `${boot.effectivePathname}${boot.effectiveSearch}`;
     const current = `${window.location.pathname}${window.location.search}`;
     if (canonical !== current) window.history.replaceState({}, '', canonical);

@@ -68,6 +68,63 @@ describe('tab URL navigation', () => {
     expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('aria-current', 'page')
   })
 
+  it('restores a saved sign-in destination when the arrival URL has no tab', async () => {
+    window.sessionStorage.setItem('portfolio-prism:return-to', '/?tab=statement')
+    render(<App />)
+
+    await waitFor(() => expect(window.location.search).toBe('?tab=statement'))
+    expect(screen.getByRole('link', { name: 'Printable Statement' })).toHaveAttribute('aria-current', 'page')
+    expect(window.sessionStorage.getItem('portfolio-prism:return-to')).toBeNull()
+  })
+
+  it('lets an explicit tab in the arrival URL win and clears the saved destination', async () => {
+    window.sessionStorage.setItem('portfolio-prism:return-to', '/?tab=statement')
+    window.history.replaceState({}, '', '/?tab=report')
+    render(<App />)
+
+    await waitFor(() => expect(screen.getByRole('link', { name: 'Tax Report' })).toHaveAttribute('aria-current', 'page'))
+    expect(window.location.search).toBe('?tab=report')
+    expect(window.sessionStorage.getItem('portfolio-prism:return-to')).toBeNull()
+  })
+
+  it('treats an empty tab parameter as tab-present and does not restore', async () => {
+    window.sessionStorage.setItem('portfolio-prism:return-to', '/?tab=statement')
+    window.history.replaceState({}, '', '/?tab=')
+    render(<App />)
+
+    await waitFor(() => expect(window.location.search).toBe(''))
+    expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('aria-current', 'page')
+    expect(window.sessionStorage.getItem('portfolio-prism:return-to')).toBeNull()
+  })
+
+  it('replaces the effective URL with the saved destination without merging arrival params', async () => {
+    window.sessionStorage.setItem('portfolio-prism:return-to', '/?tab=report')
+    window.history.replaceState({}, '', '/?foo=1')
+    render(<App />)
+
+    await waitFor(() => expect(window.location.search).toBe('?tab=report'))
+    expect(window.location.search).not.toContain('foo')
+  })
+
+  it('applies a saved same-origin non-root pathname as an accepted residual', async () => {
+    window.sessionStorage.setItem('portfolio-prism:return-to', '/other?tab=report')
+    render(<App />)
+
+    await waitFor(() => expect(window.location.pathname).toBe('/other'))
+    expect(window.location.search).toBe('?tab=report')
+    expect(screen.getByRole('link', { name: 'Tax Report' })).toHaveAttribute('aria-current', 'page')
+  })
+
+  it('accepts a saved destination that carries auth_error as an accepted residual', async () => {
+    window.sessionStorage.setItem('portfolio-prism:return-to', '/?tab=report&auth_error=auth_failed')
+    render(<App />)
+
+    expect(await screen.findByText(/Sign-in failed/i)).toBeInTheDocument()
+    await waitFor(() => expect(window.location.search).toBe('?tab=report'))
+    expect(screen.getByRole('link', { name: 'Tax Report' })).toHaveAttribute('aria-current', 'page')
+    expect(window.sessionStorage.getItem('portfolio-prism:return-to')).toBeNull()
+  })
+
   it('closes an open sell P&L modal when popstate changes the tab', async () => {
     server.use(http.get('/api/portfolios/1/transactions', () => HttpResponse.json([
       { id: 10, asset_id: 1, type: 'SELL', quantity: '80.0', price: '130.0', fee: '0.0', date: '2024-12-01T00:00:00Z' },
