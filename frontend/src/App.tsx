@@ -37,7 +37,10 @@ import { apiFetch, API_BASE } from './utils/apiFetch';
 import { deleteAsset } from './utils/assetDelete';
 import { mergeLoadedAssets } from './utils/portfolioMerge';
 import { TAB_IDS, type TabId, readTab, hrefForTab, normalizeBootUrl } from './utils/urlState';
-import { NAV_COLLAPSED_KEY, readStorage, writeStorage } from './utils/storage';
+import {
+  NAV_COLLAPSED_KEY, SELECTED_PORTFOLIO_KEY, readStorage, writeStorage,
+  parsePortfolioId, writeStoredPortfolioId, removeStoredPortfolioId,
+} from './utils/storage';
 import { 
   Portfolio, 
   PortfolioPerformance, 
@@ -213,6 +216,8 @@ export default function App() {
   // notice the request, and the consumer is the DOM, not the tree.
   const pendingPortfolioFocus = useRef(false);
   const portfolioSelectRef = useRef<HTMLSelectElement>(null);
+  const selectionRef = useRef<number | null>(null);
+  const requestGenRef = useRef(0);
 
   const [showNewPortfolioModal, setShowNewPortfolioModal] = useState(false);
   // Which sell's breakdown is open, and which portfolio it belonged to. The modal
@@ -250,27 +255,43 @@ export default function App() {
   const [newPortfolioDesc, setNewPortfolioDesc] = useState('');
   const [newPortfolioCurrency, setNewPortfolioCurrency] = useState('USD');
 
-  // Fetch initial portfolios list
+  const selectPortfolio = useCallback((id: number) => {
+    selectionRef.current = id;
+    setSelectedId(id);
+    writeStoredPortfolioId(id);
+  }, []);
+
+  // Fetch the portfolio list once on mount and explicitly after create/delete/demo.
+  // A monotonic generation ref discards a superseded response (mount fetch vs explicit
+  // refetch); the merge keeps detail-loaded transaction rows and incoming-only semantics.
   const fetchPortfolios = useCallback(async () => {
+    const gen = ++requestGenRef.current;
     try {
       setLoading(true);
       const res = await apiFetch(`${API_BASE}/portfolios/`);
       if (!res.ok) throw new Error('Failed to fetch portfolios');
-      const data = await res.json();
-      // Not `setPortfolios(data)`. This list carries no transaction rows and this fetch
-      // re-runs on every portfolio switch, so it can land after the detail load whose rows
-      // it would erase -- and the asset-delete confirm quotes those rows back to the human.
-      // See `utils/portfolioMerge.ts`.
+      const data: Portfolio[] = await res.json();
+      if (gen !== requestGenRef.current) return;
       setPortfolios(prev => mergeLoadedAssets(prev, data));
-      if (data.length > 0 && !selectedId) {
-        setSelectedId(data[0].id);
+      if (selectionRef.current === null) {
+        const raw = readStorage(() => window.localStorage, SELECTED_PORTFOLIO_KEY);
+        const storedId = parsePortfolioId(raw);
+        const storedPresent = storedId !== null && data.some(p => p.id === storedId);
+        if (storedPresent) {
+          selectionRef.current = storedId;
+          setSelectedId(storedId);
+        } else if (data.length > 0) {
+          selectionRef.current = data[0].id;
+          setSelectedId(data[0].id);
+        }
+        if (raw !== null && !storedPresent) removeStoredPortfolioId();
       }
       setLoading(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setLoading(false);
     }
-  }, [selectedId]);
+  }, []);
 
   const fetchPortfolioData = useCallback(async (id: number) => {
     try {
@@ -405,12 +426,13 @@ export default function App() {
       });
       if (!res.ok) throw new Error('Failed to create portfolio');
       const newP = await res.json();
-      setPortfolios([...portfolios, newP]);
-      setSelectedId(newP.id);
+      setPortfolios(prev => [...prev.filter(p => p.id !== newP.id), newP]);
+      selectPortfolio(newP.id);
       setNewPortfolioName('');
       setNewPortfolioDesc('');
       setNewPortfolioCurrency('USD');
       setShowNewPortfolioModal(false);
+      await fetchPortfolios();
       setLoading(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -515,6 +537,8 @@ export default function App() {
         return;
       }
       if (!res.ok) throw new Error('Failed to delete portfolio');
+      removeStoredPortfolioId();
+      selectionRef.current = null;
       setSelectedId(null);
       await fetchPortfolios();
       setLoading(false);
@@ -618,8 +642,9 @@ export default function App() {
       }
 
       // Reload portfolios list and set active
+      setPortfolios(prev => [...prev.filter(existing => existing.id !== p.id), p]);
+      selectPortfolio(p.id);
       await fetchPortfolios();
-      setSelectedId(p.id);
     } catch (err) {
       setError(`Failed to create demo portfolio: ${err instanceof Error ? err.message : String(err)}`);
       setLoading(false);
@@ -768,7 +793,7 @@ export default function App() {
                 <select 
                   ref={portfolioSelectRef}
                   value={selectedId || ''} 
-                   onChange={(e: ChangeEvent<HTMLSelectElement>) => setSelectedId(parseInt(e.target.value))}
+                   onChange={(e: ChangeEvent<HTMLSelectElement>) => selectPortfolio(parseInt(e.target.value))}
                   className="form-control"
                   style={{ marginBottom: '12px' }}
                 >

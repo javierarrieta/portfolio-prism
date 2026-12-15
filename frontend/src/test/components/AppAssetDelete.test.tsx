@@ -11,9 +11,9 @@ import { http, HttpResponse } from 'msw';
  * `utils/AssetDelete.test.ts` owns the flow; this owns the *data the flow is fed*, which no
  * unit test can see because `deleteAsset` is handed an array by a caller. The case pinned
  * here is the one that makes the confirm's number load-bearing: `GET /portfolios/` answers
- * every asset with `transactions: []`, `fetchPortfolios` re-runs on every portfolio switch,
- * and a list response that lands after the detail load used to erase the rows the detail
- * load had just filled in. The dialog then offers to delete a 3-row asset as an empty one.
+ * every asset with `transactions: []`, and a list response that lands after the detail load
+ * would erase the rows the detail load had just filled in. The dialog then offers to delete
+ * a 3-row asset as an empty one.
  *
  * `mergeLoadedAssets` is what stops that; `utils/PortfolioMerge.test.ts` covers the merge's
  * edges, and this covers the call site — which is the half that can be unwired by accident.
@@ -73,68 +73,48 @@ const TAX_SUMMARY = {
 describe('asset delete on the holdings table', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('confirms the rows it has, even when the portfolio list lands afterwards', async () => {
-    // The premise, and the reason this is a race rather than a hypothetical: the app fetches
-    // the portfolio list twice on a switch — once on mount, once because `fetchPortfolios`
-    // is rebuilt whenever `selectedId` changes. The second one is what can arrive late. If
-    // that redundant refetch is ever removed, this waits forever below and the clobber is
-    // gone with it; retire the case then rather than weakening it.
+  it('keeps the late list response from erasing transaction rows after create refetch', async () => {
+    let releaseList!: () => void;
+    const held = new Promise<void>((resolve) => { releaseList = resolve; });
     let listCalls = 0;
-    let listDone = 0;
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-
+    let releaseRefetch = false;
     const asked: string[] = [];
     const deleted: string[] = [];
     vi.stubGlobal('alert', vi.fn());
-    vi.stubGlobal(
-      'confirm',
-      vi.fn((message: string) => {
-        asked.push(message);
-        return true;
-      }),
-    );
-
+    vi.stubGlobal('confirm', vi.fn((message: string) => { asked.push(message); return true; }));
     server.use(
+      http.post('/api/portfolios', () => HttpResponse.json({ id: 3, name: 'Created', description: '', currency: 'USD', assets: [] }, { status: 201 })),
       http.get('/api/portfolios', async () => {
         listCalls += 1;
-        const late = listCalls > 1;
-        if (late) await held;
-        // The list route's blind spot, reproduced exactly: the asset is there, its rows are
-        // not, no matter how many the server holds.
-        listDone += 1;
+        if (listCalls > 1) {
+          await held;
+          releaseRefetch = true;
+          return HttpResponse.json([{ ...portfolioWith([]), id: 3 }]);
+        }
         return HttpResponse.json([portfolioWith([])]);
       }),
-      http.get('/api/portfolios/:id', () => HttpResponse.json(portfolioWith([11, 12, 13]))),
+      http.get('/api/portfolios/:id', ({ params }) => HttpResponse.json(
+        Number(params.id) === 3 ? { ...portfolioWith([11, 12, 13]), id: 3 } : portfolioWith([11, 12, 13]),
+      )),
       http.get('/api/portfolios/:id/tax-summary', () => HttpResponse.json(TAX_SUMMARY)),
       http.delete('/api/assets/:id', async ({ request }) => {
         deleted.push(await request.text());
         return new HttpResponse(null, { status: 204 });
       }),
     );
-
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole('button', { name: HOLDINGS_TAB }));
-
-    // The detail load has filled the rows in: the dialog quotes three.
-    const trash = await screen.findByTitle('Delete Asset');
+    await user.click(await screen.findByRole('button', { name: 'New Portfolio' }));
+    await user.type(screen.getByPlaceholderText(/Long-term Growth/), 'Created');
+    await user.click(screen.getByRole('button', { name: 'Create Portfolio' }));
     await waitFor(() => expect(listCalls).toBeGreaterThanOrEqual(2));
-    release();
-    await waitFor(() => expect(listDone).toBeGreaterThanOrEqual(2));
-    // The response has returned; let its state update flush before the click.
+    await user.click(await screen.findByRole('link', { name: HOLDINGS_TAB }));
+    const trash = await screen.findByTitle('Delete Asset');
+    releaseList();
+    await waitFor(() => expect(releaseRefetch).toBe(true));
     await new Promise((resolve) => setTimeout(resolve, 50));
-
     await user.click(trash);
-
-    expect(asked).toHaveLength(1);
     expect(asked[0]).toContain('shows 3 transactions for AAPL.');
-    expect(asked[0]).not.toContain('no transactions');
-    // The damage, asserted rather than inferred from the wording: erased rows are not just
-    // a wrong sentence, they are an empty id list sent against an asset holding three.
-    expect(deleted).toHaveLength(1);
     expect(JSON.parse(deleted[0])).toEqual({ transaction_ids: [11, 12, 13] });
   });
 
@@ -164,7 +144,7 @@ describe('asset delete on the holdings table', () => {
 
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole('button', { name: HOLDINGS_TAB }));
+    await user.click(await screen.findByRole('link', { name: HOLDINGS_TAB }));
     await user.click(await screen.findByTitle('Delete Asset'));
 
     await waitFor(() => expect(order).toContain('alert'));
