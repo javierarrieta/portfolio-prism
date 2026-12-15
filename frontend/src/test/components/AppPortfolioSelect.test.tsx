@@ -142,4 +142,38 @@ describe('remembered portfolio selection', () => {
     ).toHaveValue('1'))
     expect(window.localStorage.getItem(KEY)).toBeNull()
   })
+
+  it('discards a superseded list-fetch failure after a newer refetch succeeds', async () => {
+    let listCalls = 0
+    let releaseInitial!: (response: Response) => void
+    const initial = new Promise<Response>((resolve) => { releaseInitial = resolve })
+    server.use(
+      http.post('/api/portfolios', () => HttpResponse.json(
+        { id: 3, name: 'Created', description: '', currency: 'USD', assets: [] },
+        { status: 201 },
+      )),
+      http.get('/api/portfolios', async () => {
+        listCalls += 1
+        if (listCalls === 1) return initial
+        return HttpResponse.json([
+          { id: 1, name: 'Test Portfolio', description: '', currency: 'USD', assets: [] },
+          { id: 3, name: 'Created', description: '', currency: 'USD', assets: [] },
+        ])
+      }),
+    )
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('button', { name: 'New Portfolio' }))
+    await user.type(screen.getByPlaceholderText(/Long-term Growth/), 'Created')
+    await user.click(screen.getByRole('button', { name: 'Create Portfolio' }))
+    await waitFor(() => expect(listCalls).toBeGreaterThanOrEqual(2))
+    await waitFor(() => expect(screen.getByRole('combobox')).toHaveValue('3'))
+
+    releaseInitial(new HttpResponse(null, { status: 500 }))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    expect(screen.queryByText(/Failed to fetch portfolios/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('combobox')).toHaveValue('3')
+    expect(window.localStorage.getItem(KEY)).toBe('3')
+  })
 })

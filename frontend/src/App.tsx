@@ -292,6 +292,7 @@ export default function App() {
       }
       setLoading(false);
     } catch (err) {
+      if (gen !== requestGenRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
       setLoading(false);
     }
