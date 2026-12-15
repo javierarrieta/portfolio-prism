@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect, ChangeEvent, FormEvent, useCallback } from 'react';
+import { useRef, useState, useEffect, ChangeEvent, FormEvent, useCallback } from 'react';
 import { 
   LayoutDashboard, 
   Briefcase, 
@@ -36,6 +36,8 @@ import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, no
 import { apiFetch, API_BASE } from './utils/apiFetch';
 import { deleteAsset } from './utils/assetDelete';
 import { mergeLoadedAssets } from './utils/portfolioMerge';
+import { TAB_IDS, type TabId, readTab, hrefForTab, normalizeBootUrl } from './utils/urlState';
+import { NAV_COLLAPSED_KEY, readStorage, writeStorage } from './utils/storage';
 import { 
   Portfolio, 
   PortfolioPerformance, 
@@ -48,62 +50,35 @@ import {
   TaxReport,
 } from './types';
 
-// dashboard, portfolios, analytics, ledger, statement, report
-const DEFAULT_TAB = 'dashboard';
-
 /**
- * The rail, in the order it renders. One list rather than seven hand-written `<li>`s
- * because the collapsed state adds three things to every item -- the clipped label, the
- * `title` that explains the icon once the label is clipped, and the keyboard handler --
- * and seven copies of those is seven chances to give one of them a different spelling.
+ * The rail metadata, keyed by the tab id so `TAB_IDS` is the single source of ids and
+ * order; a missing or extra key is a type error.
  */
-const NAV_ITEMS: { id: string; label: string; Icon: LucideIcon }[] = [
-  { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
-  { id: 'portfolios', label: 'Holdings & Tax lots', Icon: Briefcase },
-  { id: 'analytics', label: 'Risk & Correlation', Icon: BarChart3 },
-  { id: 'ledger', label: 'Transaction Ledger', Icon: History },
-  { id: 'statement', label: 'Printable Statement', Icon: Printer },
-  { id: 'report', label: 'Tax Report', Icon: Receipt },
-  { id: 'backup', label: 'Backup', Icon: FolderSync },
-  // Outside the portfolio branch like Backup: a staged batch may create the portfolio it
-  // is going to fill, so there may be no portfolio to select yet when there is something
-  // to approve.
-  { id: 'staged', label: 'Agent staging', Icon: Bot },
-  // Account-level, like Backup: neither is about the selected portfolio, which is why
-  // both sit outside the `currentPortfolio` branch below rather than inside it.
-  { id: 'access', label: 'Access tokens', Icon: KeyRound },
-];
+type NavMeta = { label: string; Icon: LucideIcon };
 
-/**
- * Namespaced because `localStorage` is one flat bag shared by everything on the origin; a
- * bare `collapsed` key is a collision waiting for the next app on the port.
- */
-const NAV_COLLAPSED_KEY = 'portfolio-prism:nav-collapsed';
+const NAV_META: Record<TabId, NavMeta> = {
+  dashboard: { label: 'Dashboard', Icon: LayoutDashboard },
+  portfolios: { label: 'Holdings & Tax lots', Icon: Briefcase },
+  analytics: { label: 'Risk & Correlation', Icon: BarChart3 },
+  ledger: { label: 'Transaction Ledger', Icon: History },
+  statement: { label: 'Printable Statement', Icon: Printer },
+  report: { label: 'Tax Report', Icon: Receipt },
+  backup: { label: 'Backup', Icon: FolderSync },
+  staged: { label: 'Agent staging', Icon: Bot },
+  access: { label: 'Access tokens', Icon: KeyRound },
+};
+
+const NAV_ITEMS = TAB_IDS.map((id) => ({ id, ...NAV_META[id] }));
 
 /**
  * The stored rail preference, read once at startup. Only the exact string `"true"` means
- * collapsed -- absent, garbage, or a value some other build wrote all mean expanded, which
- * is the only state this app had before the rail existed.
- *
- * The read is wrapped because `localStorage` does not merely return nothing when it is
- * unavailable, it throws (Safari private mode, a blocked third-party origin). A preference
- * store that is broken is a reason to show the wide sidebar, not a reason to render nothing.
+ * collapsed -- absent, garbage, or a value some other build wrote all mean expanded.
  */
-const readNavCollapsed = (): boolean => {
-  try {
-    return window.localStorage.getItem(NAV_COLLAPSED_KEY) === 'true';
-  } catch {
-    return false;
-  }
-};
+const readNavCollapsed = (): boolean =>
+  readStorage(() => window.localStorage, NAV_COLLAPSED_KEY) === 'true';
 
-/** The same rule on the way out: some browsers throw on write, and forgetting is survivable. */
 const writeNavCollapsed = (collapsed: boolean): void => {
-  try {
-    window.localStorage.setItem(NAV_COLLAPSED_KEY, String(collapsed));
-  } catch {
-    // Nothing to do. The next load falls back to expanded, which is the default anyway.
-  }
+  writeStorage(() => window.localStorage, NAV_COLLAPSED_KEY, String(collapsed));
 };
 
 /**
@@ -139,10 +114,35 @@ const normaliseErrorBody = (body: unknown): ReportErrorBody => {
   };
 };
 
+type BootState = {
+  tab: TabId;
+  effectivePathname: string;
+  effectiveSearch: string;
+  authFailed: boolean;
+};
+
+function readBootState(): BootState {
+  const pathname = window.location.pathname;
+  const search = window.location.search;
+  const normalized = normalizeBootUrl(search);
+  return {
+    tab: normalized.tab,
+    effectivePathname: pathname,
+    effectiveSearch: normalized.search,
+    authFailed: normalized.authFailed,
+  };
+}
+
+function isPlainLeftClick(event: {
+  button: number; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean;
+}): boolean {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+}
+
 export default function App() {
   const [portfolios, setPortfolios] = useState<Portfolio[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [activeTab, setActiveTab] = useState(DEFAULT_TAB);
+  const [activeTab, setActiveTab] = useState<TabId>(() => readBootState().tab);
   
   // Tax state
   const [strategy, setStrategy] = useState('FIFO');
@@ -201,9 +201,7 @@ export default function App() {
   // Read once during initialisation rather than set from an effect: the URL is
   // already the whole input, and a state update in an effect would repaint the page
   // for a fact that was true before the first render.
-  const [authFailed] = useState(
-    () => new URLSearchParams(window.location.search).get('auth_error') === 'auth_failed',
-  );
+  const [authFailed] = useState(() => readBootState().authFailed);
   // The nav rail: expanded (icons and labels) or collapsed to an icon rail. Read once
   // during initialisation for the reason `authFailed` above gives -- the answer is known
   // before the first paint, and setting it from an effect would flash the wide sidebar and
@@ -224,20 +222,21 @@ export default function App() {
   // Derived rather than cleared from an effect: five places change selectedId, and
   // a reset that has to be remembered in each one is a reset that gets forgotten.
   const [sellPnl, setSellPnl] = useState<{ txId: number; portfolioId: number } | null>(null);
-  // The breakdown is opened from the ledger and is about a ledger row, so leaving
-  // the ledger closes it. Left rendered, it would float over Dashboard or Analytics
-  // -- a modal about a transaction on a screen that shows no transactions.
-  const selectTab = (tab: string) => {
+  // The tab-change path: sets state, closes the sell P&L modal, and pushes history only
+  // when the requested tab differs and this was a push request.
+  const applyTab = useCallback((tab: TabId, options: { push: boolean }) => {
     setActiveTab(tab);
     setSellPnl(null);
-  };
-  // `role="button"` on a nav item means Space activates it as well as Enter, and Space has
-  // to keep its no-scroll promise while it is doing so -- hence the preventDefault.
-  const activateNavItem = (tab: string, event: React.KeyboardEvent) => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    selectTab(tab);
-  };
+    if (options.push && tab !== activeTab) {
+      window.history.pushState({}, '', hrefForTab(tab, window.location.pathname, window.location.search));
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    const onPopState = () => applyTab(readTab(window.location.search), { push: false });
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [applyTab]);
   const setRailCollapsed = (collapsed: boolean) => {
     setNavCollapsed(collapsed);
     writeNavCollapsed(collapsed);
@@ -662,14 +661,10 @@ export default function App() {
     : 'No active portfolio — expand to change';
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('auth_error') === 'auth_failed') {
-      params.delete('auth_error');
-      // Strip it so a refresh, a bookmark, or a shared URL does not resurrect a
-      // sign-in failure that has already been resolved.
-      const query = params.toString();
-      window.history.replaceState({}, '', `${window.location.pathname}${query ? `?${query}` : ''}`);
-    }
+    const boot = readBootState();
+    const canonical = `${boot.effectivePathname}${boot.effectiveSearch}`;
+    const current = `${window.location.pathname}${window.location.search}`;
+    if (canonical !== current) window.history.replaceState({}, '', canonical);
   }, []);
 
   return (
@@ -724,25 +719,29 @@ export default function App() {
         </div>
 
         {/*
-          The items are <li role="button" tabIndex={0}>: they were already clickable, and a
-          control that only a mouse can reach is not a control. The label is a clipped span,
-          never a conditional render and never `display: none`, so collapsing the rail hides
-          the words and keeps the accessible name -- and the `title` is what explains the
-          icon to a pointer once the words are out of the way.
+          The items are real anchor links carrying aria-current="page" on the active one.
+          The label is a clipped span, never a conditional render and never `display: none`,
+          so collapsing the rail hides the words and keeps the accessible name -- and the
+          `title` explains the icon to a pointer. Plain left clicks are intercepted; modified,
+          middle and right clicks are left to the browser.
         */}
         <ul className="nav-menu" id="app-nav">
           {NAV_ITEMS.map(({ id, label, Icon }) => (
-            <li
-              key={id}
-              className={`nav-item ${activeTab === id ? 'active' : ''}`}
-              role="button"
-              tabIndex={0}
-              title={label}
-              onClick={() => selectTab(id)}
-              onKeyDown={(event) => activateNavItem(id, event)}
-            >
-              <Icon size={18} />
-              <span className="nav-label">{label}</span>
+            <li key={id}>
+              <a
+                className="nav-item"
+                href={hrefForTab(id, window.location.pathname, window.location.search)}
+                aria-current={id === activeTab ? 'page' : undefined}
+                title={label}
+                onClick={(event) => {
+                  if (!isPlainLeftClick(event)) return;
+                  event.preventDefault();
+                  applyTab(id, { push: true });
+                }}
+              >
+                <Icon size={18} />
+                <span className="nav-label">{label}</span>
+              </a>
             </li>
           ))}
         </ul>

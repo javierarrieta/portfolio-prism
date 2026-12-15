@@ -189,12 +189,13 @@ button, input, select, textarea {
   transition: var(--transition-fast);
 }
 
-.nav-item:hover, .nav-item.active {
+.nav-item:hover, .nav-item[aria-current="page"] {
   background: rgba(255, 255, 255, 0.05);
   color: var(--text-primary);
+  filter: none;
 }
 
-.nav-item.active {
+.nav-item[aria-current="page"] {
   background: var(--color-primary-glow);
   color: var(--color-primary);
   border: 1px solid rgba(99, 102, 241, 0.2);
@@ -1032,9 +1033,9 @@ button, input, select, textarea {
 
 /* ==== Collapsible nav rail ==== */
 
-/* A nav item is a control now (role="button", tabIndex 0), so it needs a focus ring the
-   browser will not have to guess at: the item's own background is a 5% white wash and the
-   active item's is a 15% indigo one, neither of which reads as "focused". */
+/* A nav item is an anchor link now, so it needs a focus ring the browser will not have to
+   guess at: the item's own background is a 5% white wash and the active item's is a 15% indigo
+   one, neither of which reads as "focused". */
 .nav-item:focus-visible,
 .nav-toggle:focus-visible,
 .switcher-rail-btn:focus-visible {

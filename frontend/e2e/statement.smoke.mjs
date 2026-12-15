@@ -111,7 +111,7 @@ const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
 
 try {
   await page.goto(BASE_URL, { waitUntil: 'networkidle' })
-  // The nav items carry role="button" and an accessible name now, but the click still
+  // The nav items are anchor links with an accessible name, but the click still
   // goes by text because that is what a person on the screen is looking at.
   await page.getByText('Printable Statement').click()
   const statement = page.locator('[data-print="statement"]')
