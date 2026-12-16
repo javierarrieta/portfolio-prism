@@ -15,9 +15,10 @@ import type { Asset, Portfolio } from '../types';
  * reads as empty is an asset the dialog offers to delete as empty. The durable form of that
  * bad state is closed at the source in `App.tsx` (step 4 of `fetchPortfolioData` throws
  * rather than leaving the list payload standing); this closes the racing form, where step 4
- * *succeeded* and a later list response overwrote it. `fetchPortfolios` is rebuilt on every
- * `selectedId` change, so switching portfolios fires a second list request whose response
- * has nothing to order itself against.
+ * *succeeded* and a later list response overwrote it. `fetchPortfolios` runs once on mount
+ * and explicitly after create, delete and demo load; a superseded mount-time response (or
+ * an explicit refetch) can still land after a detail load and has nothing to order itself
+ * against.
  *
  * The rule is deliberately narrow, and it is per asset rather than per portfolio: an
  * incoming asset keeps its own rows whenever it has any, and only an asset arriving with

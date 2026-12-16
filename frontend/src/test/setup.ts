@@ -6,5 +6,14 @@ import { afterAll, afterEach, beforeAll } from 'vitest'
 import { server } from './mocks/server'
 
 beforeAll(() => server.listen({ onUnhandledRequest: 'bypass' }))
-afterEach(() => server.resetHandlers())
+afterEach(() => {
+  server.resetHandlers()
+  window.history.replaceState({}, '', '/')
+  try {
+    window.localStorage.clear()
+    window.sessionStorage.clear()
+  } catch {
+    // Environments without working storage still run the rest of the suite.
+  }
+})
 afterAll(() => server.close())

@@ -112,4 +112,9 @@ describe('the collapsed rail in index.css', () => {
     expect(indexCss).toContain('a 1454px grid');
     expect(indexCss).toMatch(/1634px\s+viewport/);
   });
+
+  it('styles the active anchor through aria-current and neutralizes global hover brightening', () => {
+    expect(declarations).toMatch(/\.nav-item\[aria-current="page"\]\s*\{[^}]*var\(--color-primary-glow\)/);
+    expect(ruleBody('.nav-item:hover, .nav-item[aria-current="page"]')).toMatch(/filter:\s*none/);
+  });
 });

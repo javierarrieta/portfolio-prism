@@ -1,4 +1,5 @@
 import { API_BASE } from './api';
+import { saveReturnTo } from './returnTo';
 
 /**
  * The single place the browser talks to the backend.
@@ -20,6 +21,9 @@ import { API_BASE } from './api';
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const response = await fetch(input, init);
   if (response.status === 401) {
+    // Remember where the user was so the boot after sign-in can return there.
+    // Guarded inside saveReturnTo: unavailable storage must not stop the redirect.
+    saveReturnTo(window.location.pathname, window.location.search);
     // Return the response as well: callers that check `res.ok` still see a
     // consistent failure, and the redirect is already in flight.
     window.location.assign('/auth/login');

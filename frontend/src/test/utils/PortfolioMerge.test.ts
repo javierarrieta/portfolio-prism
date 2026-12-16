@@ -12,9 +12,9 @@ import type { Asset, Portfolio } from '../../types';
  * asset the dialog offers to delete as empty.
  *
  * The racing form of that is what this file pins: step 4 of `fetchPortfolioData` succeeds,
- * and a later list response (the one `fetchPortfolios` fires on every portfolio switch)
- * overwrites it. `AppAssetDelete.test.tsx` holds the call site to it; these cases hold the
- * rule to its edges.
+ * and a later list response (for example an explicit post-create/demo refetch, or a late
+ * mount-time response) overwrites it. `AppAssetDelete.test.tsx` holds the call site to it;
+ * these cases hold the rule to its edges.
  */
 
 const asset = (id: number, transactions: number[]): Asset => ({

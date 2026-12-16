@@ -74,35 +74,30 @@ describe('the nav rail toggle', () => {
     for (const label of NAV_LABELS) {
       // The accessible name, not a class: the label text is still in the tree, which is
       // the whole difference between a clipped span and a `display: none` one.
-      const item = screen.getByRole('button', { name: label })
+      const item = screen.getByRole('link', { name: label })
       expect(item).toBeInTheDocument()
       expect(item).toHaveAttribute('title', label)
       expect(item).toHaveTextContent(label)
+      expect(item.getAttribute('href')).toMatch(label === 'Dashboard' ? /^\/$/ : /^\/\?tab=/)
     }
   })
 
-  it('reaches the nav items from the keyboard and activates them with Enter and Space', async () => {
+  it('reaches the nav items from the keyboard and activates them with Enter', async () => {
     const user = userEvent.setup()
     await renderApp()
 
     await user.tab()
     expect(screen.getByRole('button', { name: 'Collapse navigation' })).toHaveFocus()
     await user.tab()
-    expect(screen.getByRole('button', { name: 'Dashboard' })).toHaveFocus()
+    expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveFocus()
     await user.tab()
-    expect(screen.getByRole('button', { name: 'Holdings & Tax lots' })).toHaveFocus()
+    expect(screen.getByRole('link', { name: 'Holdings & Tax lots' })).toHaveFocus()
 
     await user.keyboard('{Enter}')
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Holdings & Tax lots' })).toHaveClass('active'),
+      expect(screen.getByRole('link', { name: 'Holdings & Tax lots' })).toHaveAttribute('aria-current', 'page'),
     )
-    expect(screen.getByRole('button', { name: 'Dashboard' })).not.toHaveClass('active')
-
-    const ledger = screen.getByRole('button', { name: 'Transaction Ledger' })
-    ledger.focus()
-    await user.keyboard(' ')
-    await waitFor(() => screen.getAllByText('SPLIT'))
-    expect(ledger).toHaveClass('active')
+    expect(screen.getByRole('link', { name: 'Dashboard' })).not.toHaveAttribute('aria-current')
   })
 })
 
