@@ -89,7 +89,7 @@ describe('tab vocabulary and URL helpers', () => {
     expect(normalizeBootUrl('?tab=report&auth_error=auth_failed')).toEqual({ search: '?tab=report', tab: 'report', authFailed: true })
     expect(normalizeBootUrl('?tab=dashboard&auth_error=auth_failed')).toEqual({ search: '', tab: 'dashboard', authFailed: true })
     expect(normalizeBootUrl('?auth_error=something_else&tab=report')).toEqual({ search: '?auth_error=something_else&tab=report', tab: 'report', authFailed: false })
-    expect(normalizeBootUrl('?auth_error=other&auth_error=auth_failed')).toEqual({ search: '?auth_error=other', tab: 'dashboard', authFailed: false })
+    expect(normalizeBootUrl('?auth_error=other&auth_error=auth_failed')).toEqual({ search: '?auth_error=other&auth_error=auth_failed', tab: 'dashboard', authFailed: false })
   })
 })
 ```
