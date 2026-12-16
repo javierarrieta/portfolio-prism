@@ -34,9 +34,5 @@ export function normalizeBootUrl(search: string): { search: string; tab: TabId; 
   if (authFailed) params.delete('auth_error')
   const clean = params.toString()
   const tab = readTab(clean)
-  const canonicalParams = new URLSearchParams(clean)
-  canonicalParams.delete('tab')
-  if (tab !== DEFAULT_TAB && isTabId(tab)) canonicalParams.set('tab', tab)
-  const query = canonicalParams.toString()
-  return { search: query ? `?${query}` : '', tab, authFailed }
+  return { search: searchWithTab(clean, tab), tab, authFailed }
 }

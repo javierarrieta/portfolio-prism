@@ -77,6 +77,8 @@ const NAV_ITEMS = TAB_IDS.map((id) => ({ id, ...NAV_META[id] }));
 /**
  * The stored rail preference, read once at startup. Only the exact string `"true"` means
  * collapsed -- absent, garbage, or a value some other build wrote all mean expanded.
+ * `storage.ts` swallows storage failures; a broken preference store costs the memory,
+ * not the page.
  */
 const readNavCollapsed = (): boolean =>
   readStorage(() => window.localStorage, NAV_COLLAPSED_KEY) === 'true';
@@ -140,6 +142,11 @@ function readBootState(): BootState {
   };
 }
 
+/**
+ * The plain-left-click predicate is intentionally duplicated from
+ * `components/BackupPanel.tsx:290-292` (`isPlainLeftClick`), which gates the backup
+ * download's own `<a href>` the same way. No shared util: keep the two in step.
+ */
 function isPlainLeftClick(event: {
   button: number; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean;
 }): boolean {
