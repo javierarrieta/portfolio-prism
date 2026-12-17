@@ -186,6 +186,13 @@ describe('formatQuantity', () => {
     expect(formatQuantity('1234567890123456.123456789012', 12))
       .toBe('1,234,567,890,123,456.123456789012')
   })
+
+  it('does not expose binary representation artifacts in quantity columns', () => {
+    expect(formatQuantity(97408.265472, columnScale([97408.265472])))
+      .toBe('97,408.265472')
+    expect(formatQuantity(12345.678901, columnScale([12345.678901])))
+      .toBe('12,345.678901')
+  })
 })
 
 /**
@@ -225,6 +232,13 @@ describe('fractionDigits', () => {
     expect(fractionDigits(0.000000000001)).toBe(12)
     expect(fractionDigits(1e-9, 18)).toBe(9)
     expect(fractionDigits(1e-10, 18)).toBe(10)
+  })
+
+  it('does not expose binary representation artifacts at the decimal scale', () => {
+    expect(fractionDigits(97408.265472)).toBe(6)
+    expect(fractionDigits(12345.678901)).toBe(6)
+    expect(fractionDigits(123.456 * 789.012)).toBe(6)
+    expect(fractionDigits(7.000000000000001, 18)).toBe(0)
   })
 
   it('counts a missing or unparseable value as no digits', () => {
@@ -289,6 +303,7 @@ describe('moneyDigits', () => {
     expect(moneyDigits('SOL', [0.000000001])).toBe(9)
     expect(moneyDigits('ETH', [0.0000000001])).toBe(10)
     expect(moneyDigits('SOL', ['0.000000000001'])).toBe(9)
+    expect(moneyDigits('ETH', [97408.265472])).toBe(6)
   })
 })
 
@@ -318,5 +333,18 @@ describe('a column scale handed to the money formatters', () => {
       .toBe('SOL 0.000000001')
     expect(formatCurrency(0.0000000001, 'ETH', moneyDigits('ETH', [0.0000000001])))
       .toBe('Ξ 0.0000000001')
+  })
+
+  it('does not expose binary artifacts in ETH money columns', () => {
+    expect(formatCurrency(97408.265472, 'ETH', moneyDigits('ETH', [97408.265472])))
+      .toBe('Ξ 97,408.265472')
+  })
+
+  it('keeps exact crypto money strings when a column scale is supplied', () => {
+    const value = '123456.123456789012'
+    expect(formatCurrency(value, 'ETH', moneyDigits('ETH', [value])))
+      .toBe('Ξ 123,456.123456789012')
+    expect(formatAmount(value, 'ETH', moneyDigits('ETH', [value])))
+      .toBe('123,456.123456789012')
   })
 })

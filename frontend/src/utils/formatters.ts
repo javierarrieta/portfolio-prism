@@ -45,15 +45,61 @@ const cryptoUnit = (code: string): { symbol: string | null; decimals: number } |
   CRYPTO_UNITS[code.trim().toUpperCase()];
 
 /**
+ * Turn `Number.prototype.toPrecision()` output into a plain decimal string. The precision
+ * string already carries the rounded significant digits; keeping it as text avoids converting
+ * back through a binary float, which would re-introduce representation error at the scale we
+ * are trying to measure.
+ */
+function precisionToPlainDecimal(text: string): string {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(text);
+  if (!m) return text;
+  const sign = m[1];
+  const int = m[2];
+  const frac = m[3] ?? '';
+  const exp = m[4] ? Number(m[4]) : 0;
+  const digits = int + frac;
+  const point = int.length + exp;
+  if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${sign}${digits}${'0'.repeat(point - digits.length)}`;
+  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
+/**
+ * Round `int.frac` to `limit` fractional digits in decimal-string space. Returns the rounded
+ * integer and fractional parts; the integer may gain a digit when the fraction carries.
+ */
+function roundDecimalParts(intPart: string, fracPart: string, limit: number): [string, string] {
+  if (fracPart.length <= limit) return [intPart, fracPart];
+  const kept = fracPart.slice(0, limit);
+  if (fracPart.charCodeAt(limit) - 48 < 5) return [intPart, kept];
+  let digits = intPart + kept;
+  let i = digits.length - 1;
+  while (i >= 0) {
+    const d = digits.charCodeAt(i) - 48 + 1;
+    if (d < 10) {
+      digits = digits.slice(0, i) + String(d) + digits.slice(i + 1);
+      break;
+    }
+    digits = digits.slice(0, i) + '0' + digits.slice(i + 1);
+    i -= 1;
+  }
+  if (i < 0) digits = `1${digits}`;
+  return limit === 0 ? [digits, ''] : [digits.slice(0, digits.length - limit), digits.slice(-limit)];
+}
+
+/**
  * The fraction digits a value actually carries.
  *
  * Strings are counted as written -- the report payload sends exact decimal strings, and those
- * are the authoritative case. Numbers are first rounded to 16 significant digits, because the
- * frontend does arithmetic on parsed JSON (`TransactionLedger` computes `quantity * price`),
- * and `0.1 + 0.2` is `0.30000000000000004` while `10400.000000000002` is a computed cost with
- * float noise in its last digits. Counting those noise digits would force every computed
- * column out to its maximum scale. Rounding to 16 significant digits removes that noise while
- * keeping the 9-18 decimal places that SOL/ETH and the 12-place API contract can carry.
+ * are the authoritative case. Numbers are first rounded to 16 significant digits, then to the
+ * decimal precision the API accepts, because the frontend does arithmetic on parsed JSON
+ * (`TransactionLedger` computes `quantity * price`), and `0.1 + 0.2` is `0.30000000000000004`
+ * while `10400.000000000002` is a computed cost with float noise in its last digits. Counting
+ * those noise digits would force every computed column out to its maximum scale. The decimal
+ * arithmetic stays in strings: running the rounded value back through `toFixed()` would expose
+ * binary representation error again (for example `97408.265472` becoming
+ * `97408.265471999999`). Numeric values are capped at the API's 12-place contract; exact
+ * report strings can still carry a crypto unit's full precision.
  */
 export function fractionDigits(
   value: string | number | null | undefined,
@@ -66,9 +112,12 @@ export function fractionDigits(
   }
   const v = toNumber(value);
   if (!Number.isFinite(v)) return 0;
-  const limit = Math.min(Math.max(Math.trunc(maxDecimals), 0), 100);
-  const rounded = Number(v.toPrecision(16));
-  return rounded.toFixed(limit).replace(/0+$/, '').split('.')[1]?.length ?? 0;
+  const limit = Math.min(Math.max(Math.trunc(maxDecimals), 0), MAX_DECIMAL_SCALE);
+  const plain = precisionToPlainDecimal(v.toPrecision(16));
+  const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(plain);
+  if (!m) return 0;
+  const [, roundedFrac] = roundDecimalParts(m[2], m[3] ?? '', limit);
+  return roundedFrac.replace(/0+$/, '').length;
 }
 
 /**
@@ -132,6 +181,10 @@ export const formatCurrency = (
     // differently in every window. The non-crypto path below already names it.
     const scale = digits === undefined ? undefined : Math.min(Math.max(digits, 0), unit.decimals);
     const prefix = unit.symbol ?? code.trim().toUpperCase();
+    const exact = typeof value === 'string'
+      ? formatExactDecimal(value, scale ?? 2, scale ?? unit.decimals)
+      : null;
+    if (exact !== null) return `${prefix} ${exact}`;
     const figure = v.toLocaleString('en-US', {
       minimumFractionDigits: scale ?? 2,
       maximumFractionDigits: scale ?? unit.decimals,
@@ -209,7 +262,7 @@ export const formatCurrencyCompact = (value: string | number | null | undefined,
  * symbol in five columns on every row was width pressure behind the silent-clipping defect on
  * A4. The digits, grouping and minor units stay those of `formatCurrency`: the currency
  * formatter's resolved fraction digits drive an `en-US` decimal format, so JPY still prints
- * 0 dp, EUR 2 dp, and BTC/ETH up to 8. Use this only where the currency is stated nearby; a
+ * 0 dp, EUR 2 dp, and crypto up to its unit precision. Use this only where the currency is stated nearby; a
  * figure on its own screen still needs `formatCurrency`. `digits` behaves as it does there:
  * a column scale for crypto, ignored for an ISO currency whose minor units are a fact.
  */
@@ -226,6 +279,10 @@ export const formatAmount = (
     // Up to the unit's precision, no fixed minimum -- see `formatCurrency`. A fixed scale
     // here would pad a whole-number holding out to eight zeros.
     const scale = digits === undefined ? undefined : Math.min(Math.max(digits, 0), unit.decimals);
+    const exact = typeof value === 'string'
+      ? formatExactDecimal(value, scale ?? 2, scale ?? unit.decimals)
+      : null;
+    if (exact !== null) return exact;
     return new Intl.NumberFormat('en-US', {
       minimumFractionDigits: scale ?? 2,
       maximumFractionDigits: scale ?? unit.decimals,
@@ -254,18 +311,26 @@ export const formatPercent = (value: string | number | null | undefined): string
 };
 
 /**
- * A canonical decimal string formatted without passing through a binary float. Used when a
- * report quantity is wider than a JS number can carry exactly; the caller only asks for this
- * after `columnScale` has already chosen a scale at least as wide as the value.
+ * A canonical decimal string formatted without passing through a binary float. Keeps every
+ * digit the payload carried, pads to the requested minimum, and rounds only when the payload
+ * has more fraction digits than the scale allows.
  */
-function exactQuantity(value: string, scale: number): string | null {
-  if (!Number.isInteger(scale) || scale < 0) return null;
+function formatExactDecimal(
+  value: string,
+  minFractionDigits: number,
+  maxFractionDigits: number,
+): string | null {
+  if (!Number.isInteger(minFractionDigits) || !Number.isInteger(maxFractionDigits)) return null;
+  if (minFractionDigits < 0 || maxFractionDigits < minFractionDigits) return null;
   const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(value.trim());
   if (!m) return null;
-  const frac = m[3] ?? '';
-  if (frac.length > scale) return null;
-  const integer = m[2].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  return `${m[1]}${integer}${scale > 0 ? `.${frac.padEnd(scale, '0')}` : ''}`;
+  let integer = m[2].replace(/^0+(?=\d)/, '');
+  let frac = m[3] ?? '';
+  [integer, frac] = roundDecimalParts(integer, frac, maxFractionDigits);
+  if (frac.length > minFractionDigits) frac = frac.replace(/0+$/, '');
+  if (frac.length < minFractionDigits) frac = frac.padEnd(minFractionDigits, '0');
+  const grouped = integer.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${m[1]}${grouped}${frac.length > 0 ? `.${frac}` : ''}`;
 }
 
 /**
@@ -289,7 +354,7 @@ export const formatQuantity = (
   scale?: number,
 ): string => {
   if (typeof value === 'string' && scale !== undefined) {
-    const exact = exactQuantity(value, scale);
+    const exact = formatExactDecimal(value, scale, scale);
     if (exact !== null) return exact;
   }
   const v = toNumber(value);

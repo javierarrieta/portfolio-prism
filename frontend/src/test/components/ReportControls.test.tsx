@@ -360,6 +360,25 @@ describe('TaxReportTable', () => {
     expect(cellUnder(row, 'Quantity')).toHaveTextContent('0.000000001')
   })
 
+  it('keeps twelve-decimal crypto money strings exact in the report table', () => {
+    const lot = (over: object) => ({ ...REPORT_FIXTURE.rows[0], ...over })
+    render(
+      <TaxReportTable
+        report={{
+          ...REPORT_FIXTURE,
+          context: { ...REPORT_FIXTURE.context, base_currency: 'ETH' },
+          rows: [lot({
+            lot_proceeds: '123456.123456789012',
+            lot_pnl: '0.000000000001',
+          })],
+        } as typeof REPORT_FIXTURE}
+      />,
+    )
+    const row = screen.getAllByRole('row')[1]
+    expect(cellUnder(row, 'Value')).toHaveTextContent('Ξ 123,456.123456789012')
+    expect(cellUnder(row, 'Gain/Loss')).toHaveTextContent('Ξ 0.000000000001')
+  })
+
   it('shows the lot purchase date beside the sale date, without a time part', () => {
     render(<TaxReportTable report={REPORT_FIXTURE} />)
     expect(screen.getByRole('columnheader', { name: 'Sell Date' })).toBeInTheDocument()
