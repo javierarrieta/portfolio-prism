@@ -1,10 +1,12 @@
 import React, { useState, useRef } from 'react';
 import { Plus, Trash2, ChevronDown, ChevronUp, Upload, RefreshCw } from 'lucide-react';
-import { formatCurrency, formatPercent } from '../utils/formatters';
+import { formatCurrency, formatPercent, formatQuantity, columnScale, moneyDigits } from '../utils/formatters';
 import { 
   Portfolio, 
   TaxSummary, 
   Asset, 
+  AssetTaxSummary,
+  TaxLot,
   TransactionType, 
   AssetType
 } from '../types';
@@ -271,6 +273,20 @@ export default function PortfolioDetail({
   const selectedTxAsset = assets.find(a => a.id === Number(txForm.asset_id));
   const txCurrency = selectedTxAsset?.currency || portfolio.currency || 'USD';
 
+  // Figure-column scales for the holdings table, settled from every holding before any of
+  // them prints. A column's scale is a property of the column, so it cannot be decided cell
+  // by cell -- see `columnScale` in formatters.ts.
+  const holdingCurrency = portfolio?.currency || 'USD';
+  const holdings = taxSummary?.assets ?? [];
+  const holdingMoney = (pick: (a: AssetTaxSummary) => number | null | undefined) =>
+    moneyDigits(holdingCurrency, holdings.map(pick));
+  const holdingsScale = columnScale(holdings.map((a) => a.current_shares));
+  const avgCostDigits = holdingMoney((a) => a.average_cost);
+  const priceDigits = holdingMoney((a) => a.current_price);
+  const marketValueDigits = holdingMoney((a) => a.market_value);
+  const realizedDigits = holdingMoney((a) => a.realized_pnl);
+  const unrealizedDigits = holdingMoney((a) => a.unrealized_pnl);
+
   return (
     <div className="portfolio-detail-container">
       {/* Portfolio Info / Tax Selector */}
@@ -405,6 +421,15 @@ export default function PortfolioDetail({
                 const isExpanded = expandedAsset === a.symbol;
                 const assetModel = assets.find(am => am.symbol === a.symbol);
                 const displayCurrency = portfolio?.currency || 'USD';
+                // The lots table is one per asset, so its columns are that asset's lots and
+                // its scales are computed here, for the same reason every other table
+                // computes them: a column's scale comes from all of its rows.
+                const lots = a.tax_lots ?? [];
+                const lotMoney = (pick: (l: TaxLot) => number) => moneyDigits(displayCurrency, lots.map(pick));
+                const lotBuyPriceDigits = lotMoney((l) => l.buy_price);
+                const lotLatentDigits = lotMoney((l) => l.latent_gain_loss);
+                const lotRemainingScale = columnScale(lots.map((l) => l.remaining_qty));
+                const lotOriginalScale = columnScale(lots.map((l) => l.original_qty));
                 return (
                   <React.Fragment key={a.symbol}>
                     <tr>
@@ -425,15 +450,15 @@ export default function PortfolioDetail({
                           {a.asset_type}
                         </span>
                       </td>
-                      <td className="num">{a.current_shares.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
-                      <td className="num">{formatCurrency(a.average_cost, displayCurrency)}</td>
-                      <td className="num">{formatCurrency(a.current_price, displayCurrency)}</td>
-                      <td className="num" style={{ fontWeight: 600 }}>{formatCurrency(a.market_value, displayCurrency)}</td>
+                      <td className="num">{formatQuantity(a.current_shares, holdingsScale)}</td>
+                      <td className="num">{formatCurrency(a.average_cost, displayCurrency, avgCostDigits)}</td>
+                      <td className="num">{formatCurrency(a.current_price, displayCurrency, priceDigits)}</td>
+                      <td className="num" style={{ fontWeight: 600 }}>{formatCurrency(a.market_value, displayCurrency, marketValueDigits)}</td>
                       <td className="num" style={{ color: a.realized_pnl >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
-                        {formatCurrency(a.realized_pnl, displayCurrency)}
+                        {formatCurrency(a.realized_pnl, displayCurrency, realizedDigits)}
                       </td>
                       <td className="num" style={{ color: a.unrealized_pnl >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
-                        {formatCurrency(a.unrealized_pnl, displayCurrency)}
+                        {formatCurrency(a.unrealized_pnl, displayCurrency, unrealizedDigits)}
                       </td>
                       <td className="num" style={{ fontWeight: 600, color: a.unrealized_roi >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
                         {formatPercent(a.unrealized_roi)}
@@ -483,11 +508,11 @@ export default function PortfolioDetail({
                                   {a.tax_lots.map((lot, index) => (
                                     <tr key={index}>
                                       <td>{formatDate(lot.buy_date)}</td>
-                                      <td className="num">{formatCurrency(lot.buy_price, displayCurrency)}</td>
-                                      <td className="num">{lot.remaining_qty.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
-                                      <td className="num">{lot.original_qty.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
+                                      <td className="num">{formatCurrency(lot.buy_price, displayCurrency, lotBuyPriceDigits)}</td>
+                                      <td className="num">{formatQuantity(lot.remaining_qty, lotRemainingScale)}</td>
+                                      <td className="num">{formatQuantity(lot.original_qty, lotOriginalScale)}</td>
                                       <td className="num" style={{ color: lot.latent_gain_loss >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
-                                        {formatCurrency(lot.latent_gain_loss, displayCurrency)}
+                                        {formatCurrency(lot.latent_gain_loss, displayCurrency, lotLatentDigits)}
                                       </td>
                                       <td className="num" style={{ color: lot.latent_roi >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
                                         {formatPercent(lot.latent_roi)}

@@ -1,5 +1,5 @@
 import { formatDate } from '../utils/dates';
-import { formatCurrency } from '../utils/formatters';
+import { columnScale, formatCurrency, formatQuantity, moneyDigits } from '../utils/formatters';
 import { quarterPresets, isoDate } from '../utils/reportWindow';
 import type { ReportWindow } from '../utils/reportWindow';
 import type { ReportErrorBody, ReportRow, TaxReport } from '../types';
@@ -203,6 +203,14 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
   // resolves no close, so every cell would be an em dash and the column would be a heading
   // over nothing.
   const showsOpenLots = context.kinds.includes('OPEN_LOT');
+  // The cells are built once for every row, then the figure columns are measured over all of
+  // them, before any row is printed. A column cannot decide its own scale cell by cell: the
+  // scale is a property of the column, and it has to be settled from every row at once. See
+  // `columnScale` for why a fixed constant is wrong in both directions.
+  const cellRows = rows.map(cells);
+  const qtyScale = columnScale(cellRows.map((c) => c.qty));
+  const valueDigits = moneyDigits(context.base_currency, cellRows.map((c) => c.value));
+  const gainDigits = moneyDigits(context.base_currency, cellRows.map((c) => c.gain));
   // `requested_from` is null when the portfolio holds no transaction on or before `to`
   // (`api_routes/analytics.rs:839`, `schemas.rs:318-323`); the route's own CSV prints
   // "inception" for that case (`analytics.rs:102`), so the screen says the same word.
@@ -251,8 +259,8 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, i) => {
-              const c = cells(row);
+            {cellRows.map((c, i) => {
+              const row = rows[i];
               return (
                 <tr key={`${row.row_type}-${row.symbol}-${i}`}>
                   <td>{row.symbol}</td>
@@ -269,11 +277,11 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
                       it in the browser's zone. */}
                   <td>{formatDate(c.sellDate)}</td>
                   <td>{formatDate(c.buyDate)}</td>
-                  <td className="num">{c.qty ?? '—'}</td>
+                  <td className="num">{c.qty == null ? '—' : formatQuantity(c.qty, qtyScale)}</td>
                   {/* A null money cell is an em dash, never a formatted zero. */}
                   {/* `== null`, not `=== null`: a key that is absent entirely must read as unknown, not as a formatted zero. */}
-                  <td className="num">{c.value == null ? '—' : formatCurrency(c.value, currency)}</td>
-                  <td className="num">{c.gain == null ? '—' : formatCurrency(c.gain, currency)}</td>
+                  <td className="num">{c.value == null ? '—' : formatCurrency(c.value, currency, valueDigits)}</td>
+                  <td className="num">{c.gain == null ? '—' : formatCurrency(c.gain, currency, gainDigits)}</td>
                   {showsOpenLots && (
                     <td data-testid={`row-${i}-price-date`}>{row.price_date_used ?? '—'}</td>
                   )}

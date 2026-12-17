@@ -1,6 +1,6 @@
 import { Trash2, TrendingUp } from 'lucide-react';
 import type { Asset, Transaction } from '../types';
-import { formatCurrency } from '../utils/formatters';
+import { formatCurrency, formatQuantity, columnScale, moneyDigits } from '../utils/formatters';
 import { formatDateTime } from '../utils/dates';
 
 interface Props {
@@ -11,6 +11,42 @@ interface Props {
 }
 
 export default function TransactionLedger({ transactions, assets, onDeleteTransaction, onSelectSell }: Props) {
+  // Built once, then measured, then printed. Two things come out of that: the figure columns
+  // get a scale settled from all of their rows (see `columnScale`), and `total` exists in one
+  // place instead of being recomputed where it is displayed.
+  //
+  // The scales are keyed by currency because this table's money is priced in each row's
+  // *asset* currency, not one portfolio currency: a portfolio holding both USD and BTC
+  // assets must not let a BTC lot's eight decimals decide how a USD fee prints.
+  const rows = transactions.map((tx) => {
+    const asset = assets.find(a => a.id === tx.asset_id);
+    const isSplit = tx.type === 'SPLIT';
+    const currency = asset?.currency || 'USD';
+    const cost = tx.quantity * tx.price;
+    return {
+      tx,
+      asset,
+      isSplit,
+      currency,
+      price: isSplit ? null : tx.price,
+      fee: isSplit ? null : tx.fee,
+      total: isSplit ? null : (tx.type === 'BUY' ? cost + tx.fee : cost - tx.fee),
+    };
+  });
+  const digitsByCurrency = (pick: (r: (typeof rows)[number]) => number | null) => {
+    const grouped = new Map<string, (number | null)[]>();
+    for (const r of rows) {
+      const list = grouped.get(r.currency) ?? [];
+      list.push(pick(r));
+      grouped.set(r.currency, list);
+    }
+    return new Map([...grouped].map(([c, vs]) => [c, moneyDigits(c, vs)]));
+  };
+  const priceDigits = digitsByCurrency((r) => r.price);
+  const feeDigits = digitsByCurrency((r) => r.fee);
+  const totalDigits = digitsByCurrency((r) => r.total);
+  const quantityScale = columnScale(rows.map((r) => r.tx.quantity));
+
   return (
     <div className="glass-card" style={{ padding: '24px' }}>
       <h3 style={{ marginBottom: '20px' }}>Transaction History</h3>
@@ -32,12 +68,8 @@ export default function TransactionLedger({ transactions, assets, onDeleteTransa
             </tr>
           </thead>
           <tbody>
-            {transactions.map((tx) => {
-              const asset = assets.find(a => a.id === tx.asset_id);
-              const isSplit = tx.type === 'SPLIT';
+            {rows.map(({ tx, asset, isSplit, currency, price, fee, total }) => {
               const isSell = tx.type === 'SELL';
-              const cost = tx.quantity * tx.price;
-              const total = isSplit ? null : (tx.type === 'BUY' ? (cost + tx.fee) : (cost - tx.fee));
               return (
                 // The row click is a mouse convenience. The TrendingUp button below is
                 // the keyboard and screen-reader affordance -- it is a real button with an
@@ -56,10 +88,10 @@ export default function TransactionLedger({ transactions, assets, onDeleteTransa
                       {tx.type}
                     </span>
                   </td>
-                  <td className="num">{isSplit ? `${tx.quantity} : ${tx.price}` : tx.quantity.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
-                  <td className="num">{isSplit ? '—' : formatCurrency(tx.price, asset?.currency || 'USD')}</td>
-                  <td className="num">{isSplit ? '—' : formatCurrency(tx.fee, asset?.currency || 'USD')}</td>
-                  <td className="num" style={{ fontWeight: 600 }}>{isSplit ? '—' : formatCurrency(total as number, asset?.currency || 'USD')}</td>
+                  <td className="num">{isSplit ? `${tx.quantity} : ${tx.price}` : formatQuantity(tx.quantity, quantityScale)}</td>
+                  <td className="num">{isSplit ? '—' : formatCurrency(price, currency, priceDigits.get(currency))}</td>
+                  <td className="num">{isSplit ? '—' : formatCurrency(fee, currency, feeDigits.get(currency))}</td>
+                  <td className="num" style={{ fontWeight: 600 }}>{isSplit ? '—' : formatCurrency(total as number, currency, totalDigits.get(currency))}</td>
                   <td>
                     {isSell && (
                       <button
