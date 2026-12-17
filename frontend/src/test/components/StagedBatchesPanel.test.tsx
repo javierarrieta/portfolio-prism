@@ -347,6 +347,8 @@ describe('StagedBatchesPanel', () => {
     expect(map()).toEqual([
       'Staged=left', 'Status=left', 'Assets=right', 'Rows=right', 'Expires=left', '=left',
     ])
+    expect(within(row).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, false, true, true, false, false])
 
     fireEvent.click(row.querySelector('button')!)
     await waitFor(() => expect(screen.getByTestId('staged-assets')).toBeTruthy())
@@ -354,5 +356,8 @@ describe('StagedBatchesPanel', () => {
       'Asset=left', 'ISIN=left', 'Type=left', 'Currency=left', 'Rows=right', 'Price=right',
       'Quantity=right', 'Max fee=right', 'First / last=left',
     ])
+    const assetRow = screen.getByTestId('staged-asset-0')
+    expect(within(assetRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, false, false, false, true, true, true, true, false])
   })
 })

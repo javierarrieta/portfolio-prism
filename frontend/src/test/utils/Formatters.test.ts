@@ -103,6 +103,12 @@ describe('formatCurrency', () => {
     expect(formatCurrency(0.0012, 'BTC')).toBe('₿ 0.0012')
     expect(formatCurrency(1234.5, 'ETH')).toBe('Ξ 1,234.50')
   })
+
+  it('does not expose binary float noise in a numeric ETH figure', () => {
+    // A number may be a computed sum (`0.1 + 0.2` is `0.30000000000000004`); the numeric
+    // path is capped at the API's 12-place contract instead of ETH's 18 decimals.
+    expect(formatCurrency(0.1 + 0.2, 'ETH')).toBe('Ξ 0.30')
+  })
 })
 
 describe('formatAmount', () => {
@@ -119,6 +125,10 @@ describe('formatAmount', () => {
   it('keeps the crypto precision and drops the crypto symbol', () => {
     expect(formatAmount(1.23456789, 'BTC')).toBe('1.23456789')
     expect(formatAmount(1234.5, 'ETH')).toBe('1,234.50')
+  })
+
+  it('does not expose binary float noise in a numeric ETH figure', () => {
+    expect(formatAmount(0.1 + 0.2, 'ETH')).toBe('0.30')
   })
 
   it('does not leave a separator gap after the minus sign on space-separated currencies', () => {
@@ -316,6 +326,13 @@ describe('a column scale handed to the money formatters', () => {
 
   it('never prints past the unit, whatever the caller asks for', () => {
     expect(formatCurrency(1, 'BTC', 12)).toBe('₿ 1.00000000')
+  })
+
+  it('caps numeric crypto precision at the API scale without throwing on a wider column', () => {
+    // ETH's unit precision is 18, but a number is capped at 12 places. The minimum must be
+    // capped with it: `Intl` throws `RangeError` when minimum exceeds maximum.
+    expect(formatCurrency(1, 'ETH', 18)).toBe('Ξ 1.000000000000')
+    expect(formatAmount(1, 'ETH', 18)).toBe('1.000000000000')
   })
 
   it('leaves an ISO currency alone, because its minor units are a fact', () => {

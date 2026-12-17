@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import PortfolioDetail from '../../components/PortfolioDetail'
 import type { Portfolio, TaxSummary } from '../../types'
@@ -819,6 +819,9 @@ describe('PortfolioDetail', () => {
       'Price=right', 'Market Value=right', 'Realized P&L=right', 'Unrealized P&L=right',
       'Latent ROI=right', 'Actions=left',
     ])
+    const holdingsRow = within(screen.getAllByRole('table')[0]).getAllByRole('row')[1]
+    expect(within(holdingsRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, false, false, true, true, true, true, true, true, true, false])
 
     // The tax-lot table exists only under an expanded row, and its Buy Date is a date while
     // everything else in it is a figure.
@@ -827,5 +830,9 @@ describe('PortfolioDetail', () => {
       'Buy Date=left', 'Buy Price=right', 'Remaining Qty=right', 'Original Qty=right',
       'Latent Profit/Loss=right', 'Latent ROI=right',
     ])
+    const lotsTable = screen.getAllByRole('table')[1]
+    const lotRow = within(lotsTable).getAllByRole('row')[1]
+    expect(within(lotRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, true, true, true, true, true])
   })
 })

@@ -150,7 +150,7 @@ export function columnScale(
  *
  * `undefined` for an ISO currency on purpose: its minor units are a fact (USD 2, JPY 0, KWD
  * 3), and widening a USD column to four decimals would contradict both ISO 4217 and the
- * screen-versus-file contract `types.ts:159-168` states -- the screen quantises, the CSV
+ * screen-versus-file contract `types.ts:160-170` states -- the screen quantises, the CSV
  * carries the exact figure. ISO money is never ragged, so there is nothing here for it to
  * fix. Crypto is the case with no ISO answer, and that is what this returns a scale for.
  */
@@ -160,6 +160,24 @@ export function moneyDigits(
 ): number | undefined {
   const unit = cryptoUnit(orUsd(currencyCode));
   return unit ? columnScale(values, { min: 2, max: unit.decimals }) : undefined;
+}
+
+/**
+ * Numeric crypto formatting options for `Intl`: cap the maximum at the API's 12-place
+ * contract rather than the unit's full precision (ETH's 18 decimals), because a number may
+ * carry float noise -- `0.1 + 0.2` is `0.30000000000000004`. Exact decimal strings still use
+ * `formatExactDecimal` up to the unit's own precision. `minimumFractionDigits` follows the
+ * same cap because `Intl` throws `RangeError` when it exceeds `maximumFractionDigits`.
+ */
+function numericCryptoDigits(
+  unit: { decimals: number },
+  scale: number | undefined,
+): { minimumFractionDigits: number; maximumFractionDigits: number } {
+  const maximumFractionDigits = Math.min(scale ?? unit.decimals, MAX_DECIMAL_SCALE);
+  return {
+    minimumFractionDigits: Math.min(scale ?? 2, maximumFractionDigits),
+    maximumFractionDigits,
+  };
 }
 
 export const formatCurrency = (
@@ -172,8 +190,9 @@ export const formatCurrency = (
 
   const unit = cryptoUnit(code);
   if (unit) {
-    // `digits` is the column's own scale (see `moneyDigits`). Without it: up to the unit's
-    // precision, minimum 2. A fixed minimum was tried and rejected -- it is one asset's unit
+    // `digits` is the column's own scale (see `moneyDigits`). Without it: minimum 2 and at
+    // most the unit's precision, capped at `MAX_DECIMAL_SCALE` for numeric inputs -- see
+    // `numericCryptoDigits`. A fixed minimum was tried and rejected -- it is one asset's unit
     // and nobody else's, and it printed a plain `1,234.5` as `1,234.50000000`.
     //
     // 'en-US' is named rather than inherited, for the reason `formatQuantity` gives: left to
@@ -185,10 +204,7 @@ export const formatCurrency = (
       ? formatExactDecimal(value, scale ?? 2, scale ?? unit.decimals)
       : null;
     if (exact !== null) return `${prefix} ${exact}`;
-    const figure = v.toLocaleString('en-US', {
-      minimumFractionDigits: scale ?? 2,
-      maximumFractionDigits: scale ?? unit.decimals,
-    });
+    const figure = v.toLocaleString('en-US', numericCryptoDigits(unit, scale));
     return `${prefix} ${figure}`;
   }
 
@@ -276,17 +292,15 @@ export const formatAmount = (
 
   const unit = cryptoUnit(code);
   if (unit) {
-    // Up to the unit's precision, no fixed minimum -- see `formatCurrency`. A fixed scale
-    // here would pad a whole-number holding out to eight zeros.
+    // Up to the unit's precision (capped at `MAX_DECIMAL_SCALE` for numeric inputs -- see
+    // `numericCryptoDigits`), no fixed minimum -- see `formatCurrency`. A fixed scale here
+    // would pad a whole-number holding out to eight zeros.
     const scale = digits === undefined ? undefined : Math.min(Math.max(digits, 0), unit.decimals);
     const exact = typeof value === 'string'
       ? formatExactDecimal(value, scale ?? 2, scale ?? unit.decimals)
       : null;
     if (exact !== null) return exact;
-    return new Intl.NumberFormat('en-US', {
-      minimumFractionDigits: scale ?? 2,
-      maximumFractionDigits: scale ?? unit.decimals,
-    }).format(v);
+    return new Intl.NumberFormat('en-US', numericCryptoDigits(unit, scale)).format(v);
   }
 
   try {

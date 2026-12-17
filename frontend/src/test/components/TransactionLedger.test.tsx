@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, within } from '@testing-library/react'
 import TransactionLedger from '../../components/TransactionLedger'
 import type { Asset, Transaction } from '../../types'
 
@@ -72,6 +72,15 @@ describe('TransactionLedger', () => {
     ).toEqual([
       'Date & Time=left', 'Asset Symbol=left', 'Type=left',
       'Quantity=right', 'Price=right', 'Fee=right', 'Total Cost/Proceeds=right', 'Action=left',
+    ])
+    expect(
+      screen.getAllByRole('row').slice(1).map((row) =>
+        within(row).getAllByRole('cell').map((td) => td.classList.contains('num')),
+      ),
+    ).toEqual([
+      [false, false, false, true, true, true, true, false],
+      [false, false, false, true, true, true, true, false],
+      [false, false, false, true, true, true, true, false],
     ])
   })
 })

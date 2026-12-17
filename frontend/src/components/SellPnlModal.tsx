@@ -16,9 +16,6 @@ interface Props {
 }
 
 const pnlColor = (v: number) => (v >= 0 ? 'var(--color-success)' : 'var(--color-danger)');
-// `formatQuantity`, not `toLocaleString(undefined, …)`: an inherited locale prints `1.234,5`
-// for a German reader and `1,234.5` here, on a figure the same user reconciles against the
-// CSV. `formatters.ts` states the reason; this file had drifted from it.
 // A request that neither resolves nor fails would otherwise leave the spinner up
 // forever, with the retry button unreachable behind it. Exported so the test cannot
 // drift from the value it is meant to pin.
