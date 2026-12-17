@@ -91,7 +91,7 @@ export default function AnalyticsView({ performance, currency = 'USD' }: { perfo
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '24px' }}>
+      <div className="analytics-grid">
         {/* Correlation Heatmap */}
         <div className="glass-card" style={{ padding: '24px' }}>
           <h3 style={{ marginBottom: '8px' }}>Asset Correlation Matrix</h3>

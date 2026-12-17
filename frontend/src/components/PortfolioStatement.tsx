@@ -81,6 +81,7 @@ export default function PortfolioStatement(
           {/* Money cells print bare amounts: the run-context line above already names the
             * currency, and repeating its symbol in five columns on every row was width pressure
             * behind the statement's silent-clipping ceiling. Headline cards keep the symbol. */}
+          <div className="statement-table-container">
           <table className="data-table statement-table" data-testid="holdings">
             <thead>
               <tr>
@@ -129,6 +130,7 @@ export default function PortfolioStatement(
               </tr>
             </tfoot>
           </table>
+          </div>
 
           <footer>
             <p data-testid="rounding-note">

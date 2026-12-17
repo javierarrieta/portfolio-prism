@@ -109,7 +109,7 @@ export default function Dashboard({
       </div>
 
       {/* Charts Row */}
-      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '24px', marginBottom: '32px' }}>
+      <div className="dashboard-charts">
         {/* Performance Chart */}
         <div className="glass-card chart-card" style={{ height: '420px' }}>
           <h3 style={{ marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '8px' }}>

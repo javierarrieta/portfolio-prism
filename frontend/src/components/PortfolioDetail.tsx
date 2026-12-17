@@ -282,7 +282,7 @@ export default function PortfolioDetail({
           </div>
 
           {/* Tax Strategy Selector */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', background: 'rgba(255,255,255,0.03)', padding: '12px 20px', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
+          <div className="tax-strategy-box">
             <div style={{ display: 'flex', flexDirection: 'column' }}>
               <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginBottom: '4px', fontWeight: 600 }}>TAX ACCOUNTING METHOD</label>
               <select 
@@ -317,7 +317,7 @@ export default function PortfolioDetail({
       </div>
 
       {/* Action Buttons Row */}
-      <div style={{ display: 'flex', gap: '12px', marginBottom: '24px' }}>
+      <div className="detail-actions">
         <button onClick={() => setShowAssetModal(true)} className="btn btn-primary">
           <Plus size={16} /> Add Asset Symbol
         </button>
@@ -364,7 +364,7 @@ export default function PortfolioDetail({
             </button>
             {showDeleteConfirm && (
               <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 100 }}>
-                <div className="glass-card" style={{ padding: '32px', width: '450px', background: '#121929' }}>
+                <div className="glass-card modal-card" style={{ width: '450px', background: '#121929' }}>
                   <h3 style={{ marginBottom: '12px', color: 'var(--color-danger)' }}>Delete Portfolio</h3>
                   <p style={{ color: 'var(--text-secondary)', marginBottom: '24px' }}>Are you sure you want to delete this portfolio? This action cannot be undone.</p>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px' }}>
@@ -512,7 +512,7 @@ export default function PortfolioDetail({
       {/* ADD ASSET MODAL */}
       {showAssetModal && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 100 }}>
-          <div className="glass-card" style={{ padding: '32px', width: '450px', background: '#121929' }}>
+          <div className="glass-card modal-card" style={{ width: '450px', background: '#121929' }}>
              <h3 style={{ marginBottom: '20px' }}>Register New Asset Symbol</h3>
              <form onSubmit={handleAssetSubmit}>
                <div className="form-group">
@@ -626,7 +626,7 @@ export default function PortfolioDetail({
         )}
         {showTxModal && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 100 }}>
-          <div className="glass-card" style={{ padding: '32px', width: '450px', background: '#121929' }}>
+          <div className="glass-card modal-card" style={{ width: '450px', background: '#121929' }}>
             <h3 style={{ marginBottom: '20px' }}>Log Buy/Sell/Split Transaction</h3>
             <form onSubmit={handleTxSubmit}>
               <div className="form-group">
@@ -658,7 +658,7 @@ export default function PortfolioDetail({
               {txForm.type === 'SPLIT' ? (
                 <div className="form-group">
                   <label>Split Ratio (Shares after : Shares before)</label>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+                  <div className="modal-form-grid">
                     <div className="form-group">
                       <label>Shares After</label>
                       <input 
@@ -690,7 +690,7 @@ export default function PortfolioDetail({
                 </div>
               ) : (
                 <>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+                  <div className="modal-form-grid">
                     <div className="form-group">
                       <label>Quantity</label>
                       <input 

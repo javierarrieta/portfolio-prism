@@ -237,6 +237,7 @@ export default function AccessTokensPanel() {
         {tokens === null && <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>}
         {tokens?.length === 0 && <p style={{ color: 'var(--text-secondary)' }}>No tokens yet.</p>}
         {tokens && tokens.length > 0 && (
+          <div className="data-table-container" style={{ marginBottom: 0 }}>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               <tr style={{ textAlign: 'left', color: 'var(--text-secondary)', fontSize: '13px' }}>
@@ -284,6 +285,7 @@ export default function AccessTokensPanel() {
               })}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 
@@ -297,7 +299,7 @@ export default function AccessTokensPanel() {
             display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100,
           }}
         >
-          <div className="glass-card" style={{ padding: '28px', maxWidth: '560px' }}>
+          <div className="glass-card modal-card" style={{ width: 'min(560px, calc(100vw - 32px))' }}>
             <h3 style={{ marginTop: 0 }}>Copy this token now</h3>
             <p style={{ color: 'var(--color-warning)', fontWeight: 600 }}>
               This is the only time it will be shown. There is no way to retrieve it.

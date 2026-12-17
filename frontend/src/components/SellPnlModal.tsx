@@ -130,8 +130,8 @@ export default function SellPnlModal({ transactionId, strategy, thresholdDays, o
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
       style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 100 }}
     >
-      <div className="glass-card" data-testid="sell-pnl-dialog" role="dialog" aria-modal="true" aria-label="Sell realized P&L breakdown" tabIndex={-1} ref={cardRef} style={{ padding: '32px', width: 'min(1040px, 94vw)', maxHeight: '86vh', overflowY: 'auto', background: '#121929' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '16px' }}>
+      <div className="glass-card modal-card" data-testid="sell-pnl-dialog" role="dialog" aria-modal="true" aria-label="Sell realized P&L breakdown" tabIndex={-1} ref={cardRef} style={{ width: 'min(1040px, 94vw)', background: '#121929' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' }}>
           {data ? (
             <div>
               <h3 style={{ marginBottom: '4px' }}>Sell P&L — {data.symbol}</h3>
