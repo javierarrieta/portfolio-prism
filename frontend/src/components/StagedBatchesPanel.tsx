@@ -295,7 +295,7 @@ export default function StagedBatchesPanel() {
           <Inbox size={14} /> Nothing is waiting.
         </p>
       ) : (
-        <div className="data-table-container">
+        <div className="data-table-container" style={{ marginBottom: 0 }}>
           <table className="data-table">
           <thead>
             <tr>
@@ -355,7 +355,7 @@ export default function StagedBatchesPanel() {
                 </ul>
               )}
 
-              <div className="data-table-container">
+              <div className="data-table-container" style={{ marginBottom: 0 }}>
                 <table className="data-table" data-testid="staged-assets">
                   <thead>
                     <tr>

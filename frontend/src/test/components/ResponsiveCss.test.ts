@@ -6,10 +6,12 @@ import { describe, it, expect } from 'vitest';
  * The responsive half of index.css.
  *
  * vitest does not load the stylesheet into jsdom, so no component test can see which media
- * query applies at 375px. This reads the file as text and pins the two decisions the rest of
- * the layout depends on: there is exactly one narrow and one wide breakpoint, both are
- * screen-only (print.css keeps owning paper), and the rules that stop the shell, the grids,
- * the dialogs and the long tables from widening the page are all inside the narrow query.
+ * query applies at 375px. This reads the file as text and pins the decisions the layout
+ * depends on: there is exactly one narrow and one wide breakpoint, both are screen-only
+ * (print.css keeps owning paper), and the shell rules that stop the narrow layout from
+ * widening the page are inside the narrow query. The unscoped base grid, dialog and
+ * form-grid rules are asserted against the comment-stripped file, and the statement table
+ * scroller against the `@media screen` block so print keeps its wrapper unscrolled.
  */
 const css = readFileSync(resolve(__dirname, '../../index.css'), 'utf8');
 const declarations = css.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -89,10 +91,15 @@ describe('responsive breakpoints in index.css', () => {
     expect(declarations).toMatch(
       /\.modal-card\s*\{[^}]*max-width:\s*calc\(100vw - 32px\)/,
     );
-    expect(declarations).toMatch(
+    expect(declarations).toMatch(/\.modal-card\s*\{[^}]*max-height:\s*90vh/);
+    expect(declarations).toMatch(/\.modal-card\s*\{[^}]*overflow-y:\s*auto/);
+    expect(mediaBlock('screen')).toMatch(
       /\.statement-table-container\s*\{[^}]*overflow-x:\s*auto/,
     );
     const narrow = mediaBlock('screen and (max-width: 767px)');
+    expect(narrow).toMatch(
+      /\.modal-form-grid\s*\{[^}]*grid-template-columns:\s*1fr/,
+    );
     expect(narrow).toMatch(
       /\.form-control\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%/,
     );

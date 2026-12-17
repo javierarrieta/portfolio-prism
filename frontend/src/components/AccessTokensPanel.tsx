@@ -237,7 +237,7 @@ export default function AccessTokensPanel() {
         {tokens === null && <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>}
         {tokens?.length === 0 && <p style={{ color: 'var(--text-secondary)' }}>No tokens yet.</p>}
         {tokens && tokens.length > 0 && (
-          <div className="data-table-container">
+          <div className="data-table-container" style={{ marginBottom: 0 }}>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               <tr style={{ textAlign: 'left', color: 'var(--text-secondary)', fontSize: '13px' }}>

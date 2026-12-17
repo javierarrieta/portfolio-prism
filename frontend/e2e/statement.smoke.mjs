@@ -169,6 +169,49 @@ try {
     ok('.main-content keeps its 40px on-screen padding, so the print collapse is inside @media print')
   }
 
+  // The narrow half of index.css (max-width: 767px) has no rendered gate anywhere else:
+  // ResponsiveCss.test.ts reads the stylesheet as text, so it cannot see which media query
+  // applies at 375px. This is the one real browser pass at the screenshot target width.
+  // Restore the desktop viewport immediately after, so the print measurements below keep
+  // their 1400x1000 box and none of the existing desktop assertions change.
+  await page.setViewportSize({ width: 375, height: 800 })
+  const pageOverflow = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }))
+  if (pageOverflow.scrollWidth > pageOverflow.innerWidth) {
+    fail(`page overflows horizontally at 375px: scrollWidth ${pageOverflow.scrollWidth} > innerWidth ${pageOverflow.innerWidth}`)
+  } else {
+    ok(`page has no horizontal overflow at 375px (scrollWidth ${pageOverflow.scrollWidth} <= ${pageOverflow.innerWidth})`)
+  }
+  const narrowSidebarPosition = await page.locator('.sidebar')
+    .evaluate((el) => getComputedStyle(el).position)
+  if (narrowSidebarPosition !== 'static') {
+    fail(`.sidebar computes position ${narrowSidebarPosition} at 375px, expected static: the narrow media query did not apply`)
+  } else {
+    ok('.sidebar is static at 375px, so the narrow breakpoint applied')
+  }
+  const narrowToggleDisplay = await page.locator('.nav-toggle')
+    .evaluate((el) => getComputedStyle(el).display)
+  if (narrowToggleDisplay !== 'none') {
+    fail(`.nav-toggle computes display ${narrowToggleDisplay} at 375px, expected none`)
+  } else {
+    ok('.nav-toggle is hidden at 375px')
+  }
+  const scroller = page.locator('.statement-table-container')
+  const scrollerCount = await scroller.count()
+  if (scrollerCount !== 1) {
+    fail(`statement table container count is ${scrollerCount} at 375px, expected 1`)
+  } else {
+    const overflowX = await scroller.evaluate((el) => getComputedStyle(el).overflowX)
+    if (overflowX !== 'auto') {
+      fail(`.statement-table-container computes overflowX ${overflowX} at 375px, expected auto`)
+    } else {
+      ok('.statement-table-container scrolls horizontally at 375px')
+    }
+  }
+  await page.setViewportSize({ width: 1400, height: 1000 })
+
   await page.emulateMedia({ media: 'print' })
 
   const box = await statement.boundingBox()

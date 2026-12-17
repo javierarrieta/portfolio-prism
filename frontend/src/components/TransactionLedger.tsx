@@ -17,7 +17,7 @@ export default function TransactionLedger({ transactions, assets, onDeleteTransa
       {transactions.length === 0 ? (
         <p style={{ color: 'var(--text-secondary)', textAlign: 'center', padding: '24px 0' }}>No transactions logged. Go to the "Holdings & Tax lots" tab to log buy/sell transactions.</p>
       ) : (
-        <div className="data-table-container">
+        <div className="data-table-container" style={{ marginBottom: 0 }}>
           <table className="data-table">
           <thead>
             <tr>
