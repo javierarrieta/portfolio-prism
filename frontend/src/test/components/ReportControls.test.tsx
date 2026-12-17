@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ReportControls, { TaxReportTable } from '../../components/ReportControls'
 import { currentYearToDate, buildReportQuery, isoDate } from '../../utils/reportWindow'
@@ -278,6 +278,24 @@ describe('TaxReportTable', () => {
     expect(screen.getByTestId('report-context')).toHaveTextContent('2024-01-01')
     expect(screen.getByTestId('report-context')).toHaveTextContent('2024-06-30')
     expect(screen.getByTestId('row-0-price-date')).toHaveTextContent('2024-06-28')
+  })
+
+  it('shows the lot purchase date beside the sale date, without a time part', () => {
+    render(<TaxReportTable report={REPORT_FIXTURE} />)
+    expect(screen.getByRole('columnheader', { name: 'Sell Date' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Buy Date' })).toBeInTheDocument()
+    const soldLotRow = screen.getAllByRole('row')[1]
+    expect(within(soldLotRow).getAllByRole('cell')[2]).toHaveTextContent('2024-05-01')
+    expect(within(soldLotRow).getAllByRole('cell')[3]).toHaveTextContent('2024-01-01')
+    expect(soldLotRow).not.toHaveTextContent('T00:00:00Z')
+  })
+
+  it('leaves the sale date empty on an open lot and keeps its buy date date-only', () => {
+    render(<TaxReportTable report={REPORT_WITH_OPEN_LOTS_FIXTURE} />)
+    const openLotRow = screen.getAllByRole('row')[2]
+    expect(within(openLotRow).getAllByRole('cell')[2]).toHaveTextContent('—')
+    expect(within(openLotRow).getAllByRole('cell')[3]).toHaveTextContent('2024-01-01')
+    expect(openLotRow).not.toHaveTextContent('T00:00:00Z')
   })
 })
 
