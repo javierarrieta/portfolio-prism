@@ -94,6 +94,42 @@ export const formatCurrencyCompact = (value: string | number | null | undefined,
   }
 };
 
+/**
+ * The same money as `formatCurrency`, without the currency symbol.
+ *
+ * The printable statement prints the currency once in its run-context line, and repeating the
+ * symbol in five columns on every row was width pressure behind the silent-clipping defect on
+ * A4. The digits, grouping and minor units stay exactly those of `formatCurrency`: it is the
+ * same `Intl` currency format with the `currency` part dropped, so JPY still prints 0 dp, EUR
+ * 2 dp, and BTC/ETH up to 8. Use this only where the currency is stated nearby; a figure on
+ * its own screen still needs `formatCurrency`.
+ */
+export const formatAmount = (value: string | number | null | undefined, currencyCode: string = 'USD'): string => {
+  const v = toNumber(value);
+  const code = orUsd(currencyCode);
+
+  if (CRYPTO_SYMBOLS[code]) {
+    return new Intl.NumberFormat('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 8,
+    }).format(v);
+  }
+
+  try {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: code })
+      .formatToParts(v)
+      .filter((part) => part.type !== 'currency')
+      .map((part) => part.value)
+      .join('')
+      .trim();
+  } catch {
+    return new Intl.NumberFormat('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(v);
+  }
+};
+
 export const formatPercent = (value: string | number | null | undefined): string => {
   const v = toNumber(value);
   return `${v >= 0 ? '+' : ''}${(v * 100).toFixed(2)}%`;

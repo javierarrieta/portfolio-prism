@@ -298,6 +298,17 @@ try {
     ok(`no statement body cell wraps to more than one line (worst cell ${Math.max(1, ...cells.map((c) => c.lines))} line(s) across ${cells.length} cells)`)
   }
 
+  // The statement names its currency once in the run context, so no holding cell may repeat
+  // the symbol. Five money columns x every row carrying `$` was width pressure behind the
+  // silent-clipping ceiling (issue #109). Structural, not a figure assertion.
+  const symbolCells = await page.locator('[data-print="statement"] tbody td, [data-print="statement"] tfoot td')
+    .evaluateAll((tds) => tds.map((td) => td.textContent ?? '').filter((t) => t.includes('$')))
+  if (symbolCells.length) {
+    fail(`${symbolCells.length} statement table cell(s) repeat the currency symbol: ${JSON.stringify(symbolCells)}`)
+  } else {
+    ok('statement table cells print bare amounts, with the currency named once in the run context')
+  }
+
   // A non-empty PDF. No page-count assertion: that needs a PDF parser and
   // frontend/package.json has none. preferCSSPageSize:true so the A4 @page rule is
   // what gets measured -- Playwright's defaults are Letter with false.

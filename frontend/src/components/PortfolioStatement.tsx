@@ -1,4 +1,4 @@
-import { formatCurrency, formatPercent, formatQuantity } from '../utils/formatters';
+import { formatAmount, formatCurrency, formatPercent, formatQuantity } from '../utils/formatters';
 import type { Portfolio, TaxSummary } from '../types';
 import { formatDate, formatDateTime } from '../utils/dates';
 
@@ -71,6 +71,9 @@ export default function PortfolioStatement(
             </div>
           </div>
 
+          {/* Money cells print bare amounts: the run-context line above already names the
+            * currency, and repeating its symbol in five columns on every row was width pressure
+            * behind the statement's silent-clipping ceiling. Headline cards keep the symbol. */}
           <table className="data-table statement-table" data-testid="holdings">
             <thead>
               <tr>
@@ -86,11 +89,11 @@ export default function PortfolioStatement(
                   <td>{a.symbol}</td>
                   <td>{ASSET_TYPE_LABEL[a.asset_type] ?? a.asset_type}</td>
                   <td>{formatQuantity(a.current_shares)}</td>
-                  <td>{formatCurrency(a.average_cost, currency)}</td>
-                  <td>{formatCurrency(a.current_price, currency)}</td>
-                  <td>{formatCurrency(a.market_value, currency)}</td>
-                  <td>{formatCurrency(a.realized_pnl, currency)}</td>
-                  <td>{formatCurrency(a.unrealized_pnl, currency)}</td>
+                  <td>{formatAmount(a.average_cost, currency)}</td>
+                  <td>{formatAmount(a.current_price, currency)}</td>
+                  <td>{formatAmount(a.market_value, currency)}</td>
+                  <td>{formatAmount(a.realized_pnl, currency)}</td>
+                  <td>{formatAmount(a.unrealized_pnl, currency)}</td>
                   <td>{formatPercent(a.unrealized_roi)}</td>
                 </tr>
               ))}
@@ -107,13 +110,13 @@ export default function PortfolioStatement(
                 <td />
                 <td />
                 <td data-testid="total-market-value">
-                  {formatCurrency(taxSummary.total_portfolio_value, currency)}
+                  {formatAmount(taxSummary.total_portfolio_value, currency)}
                 </td>
                 <td data-testid="total-realized">
-                  {formatCurrency(taxSummary.total_realized_pnl, currency)}
+                  {formatAmount(taxSummary.total_realized_pnl, currency)}
                 </td>
                 <td data-testid="total-unrealized">
-                  {formatCurrency(taxSummary.total_unrealized_pnl, currency)}
+                  {formatAmount(taxSummary.total_unrealized_pnl, currency)}
                 </td>
                 <td />
               </tr>
