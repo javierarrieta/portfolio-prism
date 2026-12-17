@@ -111,7 +111,7 @@ const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
 
 try {
   await page.goto(BASE_URL, { waitUntil: 'networkidle' })
-  // The nav items carry role="button" and an accessible name now, but the click still
+  // The nav items are anchor links with an accessible name, but the click still
   // goes by text because that is what a person on the screen is looking at.
   await page.getByText('Printable Statement').click()
   const statement = page.locator('[data-print="statement"]')
@@ -339,6 +339,17 @@ try {
       + ' -- the table has been squeezed below what it needs, which the overflow check above cannot see')
   } else {
     ok(`no statement body cell wraps to more than one line (worst cell ${Math.max(1, ...cells.map((c) => c.lines))} line(s) across ${cells.length} cells)`)
+  }
+
+  // The statement names its currency once in the run context, so no holding cell may repeat
+  // the symbol. Five money columns x every row carrying `$` was width pressure behind the
+  // silent-clipping ceiling (issue #109). Structural, not a figure assertion.
+  const symbolCells = await page.locator('[data-print="statement"] tbody td, [data-print="statement"] tfoot td')
+    .evaluateAll((tds) => tds.map((td) => td.textContent ?? '').filter((t) => t.includes('$')))
+  if (symbolCells.length) {
+    fail(`${symbolCells.length} statement table cell(s) repeat the currency symbol: ${JSON.stringify(symbolCells)}`)
+  } else {
+    ok('statement table cells print bare amounts, with the currency named once in the run context')
   }
 
   // A non-empty PDF. No page-count assertion: that needs a PDF parser and

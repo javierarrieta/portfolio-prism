@@ -1749,3 +1749,47 @@ async fn a_realized_only_foreign_holding_resolves_no_valuation_rate() {
         .await;
     assert_eq!(resp.status(), Status::UnprocessableEntity, "OPEN_LOT asks for the missing close");
 }
+
+#[tokio::test]
+async fn a_realized_only_foreign_holding_needs_no_fresh_window_end_rate() {
+    // A realized-only selection resolves no mark, so only transaction-date FX rates are
+    // needed. The prefetch must not demand a fresh rate near `window.to`: this fixture
+    // stores rates exactly on the buy and sell dates, but the window ends 23 days after
+    // the latest one. Prefetching through `window.to` saw the pair as stale and asked the
+    // unavailable provider, turning a fully-cached holding into a 503.
+    let (pool, user) = db_with_user("a_realized_only_foreign_holding_needs_no_fresh_window_end_rate").await;
+    let port_id = common::seed_portfolio(&pool, user, "FX Realized Tail", "EUR").await;
+    let asset = common::seed_asset_currency(&pool, port_id, "AAPL", "Apple", "USD").await;
+    common::seed_transaction_at(&pool, asset, "BUY", 10.0, 100.0, 0.0, "2024-01-02T00:00:00Z").await;
+    common::seed_transaction_at(&pool, asset, "SELL", 4.0, 130.0, 0.0, "2024-03-08T00:00:00Z").await;
+    common::seed_rate(&pool, "USD", "EUR", day("2024-01-02"), "0.8700").await;
+    common::seed_rate(&pool, "USD", "EUR", day("2024-03-08"), "0.9125").await;
+
+    let yahoo = MockYahoo::unavailable();
+    let client = Client::tracked(build_rocket_pricing(pool, user, yahoo.base_url()))
+        .await
+        .unwrap();
+
+    let resp = client
+        .get(format!(
+            "/api/portfolios/{port_id}/tax-summary?strategy=FIFO&threshold_days=30&from=2024-01-01&to=2024-03-31"
+        ))
+        .dispatch()
+        .await;
+    assert_eq!(resp.status(), Status::Ok, "cached transaction-date rates answer without the provider");
+    assert!(yahoo.paths().is_empty(), "no provider call for a valuation-date rate nobody asked for");
+
+    let report: serde_json::Value = serde_json::from_str(&resp.into_string().await.unwrap()).unwrap();
+    let totals = &report["asset_totals"][0];
+    assert_eq!(totals["fx_applied"], true, "the realized legs are converted");
+    assert_eq!(totals["fx_rate_date_used"], serde_json::Value::Null);
+    assert_eq!(totals["market_value"], serde_json::Value::Null);
+    assert_eq!(
+        dec_at(totals, "/cost_basis"), dec("522.0000"),
+        "6 open units at 100 * 0.8700 are 522 in EUR",
+    );
+    assert_eq!(
+        dec_at(totals, "/realized_in_window"), dec("126.5000"),
+        "4 units sold at 130 * 0.9125 minus 4 * 87.0000 is 126.5 in EUR",
+    );
+}

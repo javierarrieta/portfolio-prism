@@ -12,8 +12,8 @@ describe('statement tab', () => {
   it('navigates by the nav item a person can actually see', async () => {
     const user = userEvent.setup()
     const { container } = render(<App />)
-    // The nav items are `<li role="button" tabIndex={0}>` now, so they do have accessible
-    // names; getByText is kept because it is the idiom the smoke uses too
+    // The nav items are `<a href>` anchors now, so they have accessible names and link
+    // roles; getByText is kept because it is the idiom the smoke uses too
     // (sell-pnl.smoke.mjs:107) and this test is about where the statement lands, not about
     // how the tab was reached.
     await user.click(await screen.findByText('Printable Statement'))

@@ -1102,6 +1102,14 @@ pub async fn build_tax_report(
             continue;
         }
 
+        // Whether this selection wants the open position marked. `OPEN_LOT` is the only kind
+        // that carries a mark, so a selection without it never resolves a close: the sale legs
+        // are computed from recorded transaction prices, and `cost_basis` is quantity times
+        // unit cost, which is arithmetic rather than a price. That is what makes a realized-only
+        // report every bit as price-free as a report about a flat position -- and it is why the
+        // two marks below are `None` rather than a number the caller did not ask for.
+        let marks_requested = kinds.contains(&RowKind::OpenLot);
+
         if fx_applied {
             if expired() {
                 return Err(ReportError::deadline());
@@ -1115,12 +1123,25 @@ pub async fn build_tax_report(
                 .min()
                 .expect("the asset has at least one transaction");
             let warm_start = earliest - chrono::Duration::days(FX_LOOKBACK_DAYS);
+            // A realized-only selection needs rates only at transaction dates. End the
+            // prefetch there rather than at `window.to`, which would demand a fresh
+            // valuation-date tail for a mark nobody asked for and turn cached
+            // transaction-date rates into an unnecessary provider call or outage.
+            let prefetch_end = if marks_requested {
+                window.to
+            } else {
+                txs.iter()
+                    .map(|tx| tx.date.date_naive())
+                    .filter(|date| *date <= window.to)
+                    .max()
+                    .expect("the asset has at least one transaction at or before the window end")
+            };
             match currency_service
                 .get_historical_rates(
                     &asset.currency,
                     &portfolio.base_currency,
                     warm_start,
-                    window.to,
+                    prefetch_end,
                     pool,
                 )
                 .await
@@ -1135,14 +1156,6 @@ pub async fn build_tax_report(
                 }
             }
         }
-
-        // Whether this selection wants the open position marked. `OPEN_LOT` is the only kind
-        // that carries a mark, so a selection without it never resolves a close: the sale legs
-        // are computed from recorded transaction prices, and `cost_basis` is quantity times
-        // unit cost, which is arithmetic rather than a price. That is what makes a realized-only
-        // report every bit as price-free as a report about a flat position -- and it is why the
-        // two marks below are `None` rather than a number the caller did not ask for.
-        let marks_requested = kinds.contains(&RowKind::OpenLot);
 
         if expired() {
             return Err(ReportError::deadline());

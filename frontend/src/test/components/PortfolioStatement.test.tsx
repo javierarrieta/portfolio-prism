@@ -98,6 +98,27 @@ describe('PortfolioStatement, populated', () => {
     expect(screen.getByTestId('run-context').textContent).toBe('Long-Term · EUR · HYBRID');
   });
 
+  it('names the summary currency the table was formatted in, even when the portfolio label disagrees', () => {
+    render(
+      <PortfolioStatement
+        taxSummary={summary({ strategy: 'FIFO' })}
+        portfolio={{ ...portfolio, currency: 'USD' }}
+        fetchedAt={fetchedAt}
+      />
+    );
+    expect(screen.getByTestId('run-context').textContent).toBe('Long-Term · EUR · FIFO');
+  });
+
+  it('still names the currency when a populated summary carries no strategy', () => {
+    render(
+      <PortfolioStatement
+        taxSummary={summary({ strategy: undefined, threshold_days: undefined })}
+        portfolio={portfolio} fetchedAt={fetchedAt}
+      />
+    );
+    expect(screen.getByTestId('run-context').textContent).toBe('Long-Term · EUR');
+  });
+
   it('renders nine columns and one row per holding', () => {
     renderIt();
     const headers = Array.from(
@@ -124,14 +145,29 @@ describe('PortfolioStatement, populated', () => {
     expect(foot).not.toBeNull();
     // The payload totals, not a sum of the rows: the row cannot then disagree with the
     // headline above it, which prints the same three figures.
-    expect(screen.getByTestId('total-market-value').textContent).toBe('€10,400.00');
-    expect(screen.getByTestId('total-realized').textContent).toBe('€1,234.57');
-    expect(screen.getByTestId('total-unrealized').textContent).toBe('-€800.00');
+    expect(screen.getByTestId('total-market-value').textContent).toBe('10,400.00');
+    expect(screen.getByTestId('total-realized').textContent).toBe('1,234.57');
+    expect(screen.getByTestId('total-unrealized').textContent).toBe('-800.00');
     const cells = Array.from(foot!.querySelectorAll('td')).map((td) => td.textContent);
     expect(cells[0]).toBe('Total');
     // Quantity, average cost, price and ROI are not additive; a figure there would invite the
     // reader to add them up.
     for (const i of [1, 2, 3, 4, 8]) expect(cells[i]).toBe('');
+  });
+
+  it('states the currency once in the run context and never repeats its symbol in the table', () => {
+    renderIt();
+    expect(screen.getByTestId('run-context').textContent).toContain('EUR');
+    // Five money columns x every row used to carry the symbol. At A4 width that repetition
+    // is width pressure behind the silent-clipping defect, and the currency is already in the
+    // run context line. Every money cell is a bare amount now.
+    const table = document.querySelector('[data-testid="holdings"]')!;
+    expect(table.textContent).not.toContain('€');
+    const moneyCells = Array.from(
+      table.querySelectorAll('tbody tr td:nth-child(n + 4):nth-child(-n + 8)')
+    ).map((td) => td.textContent);
+    // Avg cost, Price, Market value, Realized and Unrealized — columns 4 through 8.
+    expect(moneyCells).toEqual(['100.00', '120.00', '1,200.00', '1,234.57', '200.00']);
   });
 
   it('prints the quantity the same way in every browser', () => {

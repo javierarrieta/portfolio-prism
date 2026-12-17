@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest'
-import { formatCurrency, formatCurrencyCompact, formatPercent, formatQuantity } from '../../utils/formatters'
+import {
+  formatAmount, formatCurrency, formatCurrencyCompact, formatPercent, formatQuantity,
+} from '../../utils/formatters'
 
 /**
  * Money as the app prints it.
@@ -91,6 +93,38 @@ describe('formatCurrency', () => {
 
   it('falls back to dollars on a blank code, same as the compact form', () => {
     expect(formatCurrency(1234.5, '')).toBe('$1,234.50')
+  })
+})
+
+describe('formatAmount', () => {
+  it('prints the figure without a currency symbol, because the statement states it once', () => {
+    expect(formatAmount(1234.5, 'EUR')).toBe('1,234.50')
+    expect(formatAmount(-800, 'USD')).toBe('-800.00')
+  })
+
+  it('uses the currency minor units Intl decides, including zero-decimal currencies', () => {
+    expect(formatAmount(1234.565, 'JPY')).toBe('1,235')
+    expect(formatAmount(1234.565, 'EUR')).toBe('1,234.57')
+  })
+
+  it('keeps the crypto precision and drops the crypto symbol', () => {
+    expect(formatAmount(1.23456789, 'BTC')).toBe('1.23456789')
+    expect(formatAmount(1234.5, 'ETH')).toBe('1,234.50')
+  })
+
+  it('does not leave a separator gap after the minus sign on space-separated currencies', () => {
+    expect(formatAmount(1234.5, 'CHF')).toBe('1,234.50')
+    expect(formatAmount(-1234.5, 'CHF')).toBe('-1,234.50')
+  })
+
+  it('survives a junk code and falls back to dollars for a blank one', () => {
+    expect(formatAmount(1234.5, 'EURO')).toBe('1,234.50')
+    expect(formatAmount(1234.5, '')).toBe('1,234.50')
+  })
+
+  it('treats a missing value as zero rather than NaN', () => {
+    expect(formatAmount(null, 'EUR')).toBe('0.00')
+    expect(formatAmount(undefined, 'USD')).toBe('0.00')
   })
 })
 

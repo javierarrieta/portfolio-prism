@@ -1,4 +1,4 @@
-import { formatCurrency, formatPercent, formatQuantity } from '../utils/formatters';
+import { formatAmount, formatCurrency, formatPercent, formatQuantity } from '../utils/formatters';
 import type { Portfolio, TaxSummary } from '../types';
 import { formatDate, formatDateTime } from '../utils/dates';
 
@@ -25,13 +25,20 @@ export default function PortfolioStatement(
   const printDate = formatDate(new Date());
   const empty = taxSummary.assets.length === 0;
 
-  // The empty-portfolio response carries no strategy, so run-context is absent rather
-  // than rendered with a dangling separator.
+  // The run context names the summary currency because that is the currency every figure in
+  // the statement is formatted in; `portfolio.currency` is a separate stored field and can
+  // disagree after a restore. A populated statement keeps this line even without a strategy,
+  // so the table's bare amounts are never left without a currency label. The empty-portfolio
+  // response carries no strategy and no figures, so run-context is absent rather than
+  // rendered with a dangling separator.
   let runContext: string | null = null;
-  if (!empty && taxSummary.strategy) {
-    runContext = `${portfolio.name} · ${portfolio.currency} · ${taxSummary.strategy}`;
-    if (taxSummary.strategy === 'HYBRID' && taxSummary.threshold_days !== undefined) {
-      runContext += ` (threshold ${taxSummary.threshold_days}d)`;
+  if (!empty) {
+    runContext = `${portfolio.name} · ${currency}`;
+    if (taxSummary.strategy) {
+      runContext += ` · ${taxSummary.strategy}`;
+      if (taxSummary.strategy === 'HYBRID' && taxSummary.threshold_days !== undefined) {
+        runContext += ` (threshold ${taxSummary.threshold_days}d)`;
+      }
     }
   }
 
@@ -71,6 +78,9 @@ export default function PortfolioStatement(
             </div>
           </div>
 
+          {/* Money cells print bare amounts: the run-context line above already names the
+            * currency, and repeating its symbol in five columns on every row was width pressure
+            * behind the statement's silent-clipping ceiling. Headline cards keep the symbol. */}
           <div className="statement-table-container">
           <table className="data-table statement-table" data-testid="holdings">
             <thead>
@@ -87,11 +97,11 @@ export default function PortfolioStatement(
                   <td>{a.symbol}</td>
                   <td>{ASSET_TYPE_LABEL[a.asset_type] ?? a.asset_type}</td>
                   <td>{formatQuantity(a.current_shares)}</td>
-                  <td>{formatCurrency(a.average_cost, currency)}</td>
-                  <td>{formatCurrency(a.current_price, currency)}</td>
-                  <td>{formatCurrency(a.market_value, currency)}</td>
-                  <td>{formatCurrency(a.realized_pnl, currency)}</td>
-                  <td>{formatCurrency(a.unrealized_pnl, currency)}</td>
+                  <td>{formatAmount(a.average_cost, currency)}</td>
+                  <td>{formatAmount(a.current_price, currency)}</td>
+                  <td>{formatAmount(a.market_value, currency)}</td>
+                  <td>{formatAmount(a.realized_pnl, currency)}</td>
+                  <td>{formatAmount(a.unrealized_pnl, currency)}</td>
                   <td>{formatPercent(a.unrealized_roi)}</td>
                 </tr>
               ))}
@@ -108,13 +118,13 @@ export default function PortfolioStatement(
                 <td />
                 <td />
                 <td data-testid="total-market-value">
-                  {formatCurrency(taxSummary.total_portfolio_value, currency)}
+                  {formatAmount(taxSummary.total_portfolio_value, currency)}
                 </td>
                 <td data-testid="total-realized">
-                  {formatCurrency(taxSummary.total_realized_pnl, currency)}
+                  {formatAmount(taxSummary.total_realized_pnl, currency)}
                 </td>
                 <td data-testid="total-unrealized">
-                  {formatCurrency(taxSummary.total_unrealized_pnl, currency)}
+                  {formatAmount(taxSummary.total_unrealized_pnl, currency)}
                 </td>
                 <td />
               </tr>
