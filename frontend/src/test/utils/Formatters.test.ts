@@ -180,6 +180,12 @@ describe('formatQuantity', () => {
     expect(formatQuantity(100.5, 1)).toBe('100.5')
     expect(formatQuantity(100, 0)).toBe('100')
   })
+
+  it('keeps exact string quantities when a column scale is supplied', () => {
+    expect(formatQuantity('0.000000001', 9)).toBe('0.000000001')
+    expect(formatQuantity('1234567890123456.123456789012', 12))
+      .toBe('1,234,567,890,123,456.123456789012')
+  })
 })
 
 /**
@@ -207,9 +213,18 @@ describe('fractionDigits', () => {
     // quantity * price -- and an f64 does not hold a decimal exactly: 0.1 + 0.2 is
     // 0.30000000000000004. Counting those seventeen digits would push every column that
     // touches a computed figure out to its maximum scale, which is the noise this exists to
-    // avoid. Eight decimals is finer than any unit in the registry, so nothing real is lost.
+    // avoid. Rounding to 16 significant digits suppresses that noise without throwing away
+    // the 9-18 decimal places SOL/ETH and the 12-place API contract can carry.
     expect(fractionDigits(0.1 + 0.2)).toBe(1)
     expect(fractionDigits(10400.000000000002)).toBe(0)
+  })
+
+  it('keeps real precision past eight decimals for SOL and ETH', () => {
+    expect(fractionDigits(0.000000001)).toBe(9)
+    expect(fractionDigits(0.0000000001)).toBe(10)
+    expect(fractionDigits(0.000000000001)).toBe(12)
+    expect(fractionDigits(1e-9, 18)).toBe(9)
+    expect(fractionDigits(1e-10, 18)).toBe(10)
   })
 
   it('counts a missing or unparseable value as no digits', () => {
@@ -231,6 +246,12 @@ describe('columnScale', () => {
     // precision however silly the stored data is.
     expect(columnScale([100, 80], { min: 2 })).toBe(2)
     expect(columnScale(['0.0000000000001'], { min: 2, max: 8 })).toBe(8)
+  })
+
+  it("lets a quantity column use the API's full 12-place scale by default", () => {
+    expect(columnScale([0.000000001])).toBe(9)
+    expect(columnScale([0.000000000001])).toBe(12)
+    expect(columnScale(['0.000000000001'])).toBe(12)
   })
 
   it('answers the minimum for an empty column, not zero', () => {
@@ -263,6 +284,12 @@ describe('moneyDigits', () => {
     expect(moneyDigits('SOL', ['0.0012'])).toBe(4)
     expect(moneyDigits('DOGE', ['0.0012'])).toBe(4)
   })
+
+  it('takes the scale past the old 8-digit cap and still clamps to the unit', () => {
+    expect(moneyDigits('SOL', [0.000000001])).toBe(9)
+    expect(moneyDigits('ETH', [0.0000000001])).toBe(10)
+    expect(moneyDigits('SOL', ['0.000000000001'])).toBe(9)
+  })
 })
 
 describe('a column scale handed to the money formatters', () => {
@@ -284,5 +311,12 @@ describe('a column scale handed to the money formatters', () => {
   it('prints a small balance for a code Intl has never heard of', () => {
     expect(formatCurrency(0.0012, 'SOL')).toBe('SOL 0.0012')
     expect(formatCurrency(0.0012, 'DOGE')).toBe('DOGE 0.0012')
+  })
+
+  it('does not render a sub-1e-8 SOL/ETH balance as zero', () => {
+    expect(formatCurrency(0.000000001, 'SOL', moneyDigits('SOL', [0.000000001])))
+      .toBe('SOL 0.000000001')
+    expect(formatCurrency(0.0000000001, 'ETH', moneyDigits('ETH', [0.0000000001])))
+      .toBe('Ξ 0.0000000001')
   })
 })

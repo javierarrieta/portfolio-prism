@@ -309,6 +309,32 @@ describe('StagedBatchesPanel', () => {
     expect(cells[7].textContent).toBe('n/a')
   })
 
+  it('pads max fee in both the summary line and the asset table', async () => {
+    const money = {
+      quantity_min: '1.5', quantity_max: '4.0',
+      price_min: '82.34', price_max: '91.00', fee_max: '1.5',
+    }
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/staged-batches')) return jsonResponse([STAGED])
+      if (url.includes('/staged-batches/')) {
+        return jsonResponse({
+          ...PREVIEW,
+          assets: [{ ...PREVIEW.assets[0], money }],
+          totals: { ...PREVIEW.totals, money },
+        })
+      }
+      return jsonResponse({})
+    })
+    render(<StagedBatchesPanel />)
+    const row = await screen.findByTestId(`staged-row-${HANDLE}`)
+    fireEvent.click(row.querySelector('button')!)
+    const summary = await screen.findByTestId('staged-summary')
+    expect(summary.textContent).toContain('max fee 1.50')
+    const asset = await screen.findByTestId('staged-asset-0')
+    expect(within(asset).getAllByRole('cell')[7].textContent).toBe('1.50')
+  })
+
   it('right-aligns the counts and the money ranges, and leaves the text alone', async () => {
     // The queue table and the per-asset table both carry figures a reviewer scans downward
     // before approving a batch: counts, the price and quantity ranges, the fee ceiling. The

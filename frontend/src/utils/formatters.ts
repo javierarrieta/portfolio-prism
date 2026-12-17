@@ -1,4 +1,5 @@
 import { toNumber } from './decimal';
+import { MAX_DECIMAL_SCALE } from './csvValidator';
 
 /**
  * The crypto base currencies this app knows, with the precision of each unit.
@@ -47,21 +48,27 @@ const cryptoUnit = (code: string): { symbol: string | null; decimals: number } |
  * The fraction digits a value actually carries.
  *
  * Strings are counted as written -- the report payload sends exact decimal strings, and those
- * are the authoritative case. Numbers go through `toFixed(8)` first, which is not laziness:
- * the frontend does arithmetic on parsed JSON (`TransactionLedger` computes `quantity *
- * price`), and `0.1 + 0.2` is `0.30000000000000004`. Counting those 17 digits would force
- * every column that touches a computed figure out to its maximum scale. Eight decimals is
- * below the smallest unit any currency in `CRYPTO_UNITS` has, so nothing real is lost.
+ * are the authoritative case. Numbers are first rounded to 16 significant digits, because the
+ * frontend does arithmetic on parsed JSON (`TransactionLedger` computes `quantity * price`),
+ * and `0.1 + 0.2` is `0.30000000000000004` while `10400.000000000002` is a computed cost with
+ * float noise in its last digits. Counting those noise digits would force every computed
+ * column out to its maximum scale. Rounding to 16 significant digits removes that noise while
+ * keeping the 9-18 decimal places that SOL/ETH and the 12-place API contract can carry.
  */
-export function fractionDigits(value: string | number | null | undefined): number {
+export function fractionDigits(
+  value: string | number | null | undefined,
+  maxDecimals: number = MAX_DECIMAL_SCALE,
+): number {
   if (value === null || value === undefined || value === '') return 0;
   if (typeof value === 'string') {
     const m = /^-?\d+(?:\.(\d+))?$/.exec(value.trim());
     return m?.[1] ? m[1].length : 0;
   }
   const v = toNumber(value);
-  // `toFixed` always emits a '.' at this range, so there is no no-decimal-point branch here.
-  return Number.isFinite(v) ? v.toFixed(8).replace(/0+$/, '').split('.')[1]?.length ?? 0 : 0;
+  if (!Number.isFinite(v)) return 0;
+  const limit = Math.min(Math.max(Math.trunc(maxDecimals), 0), 100);
+  const rounded = Number(v.toPrecision(16));
+  return rounded.toFixed(limit).replace(/0+$/, '').split('.')[1]?.length ?? 0;
 }
 
 /**
@@ -79,11 +86,11 @@ export function fractionDigits(value: string | number | null | undefined): numbe
  */
 export function columnScale(
   values: (string | number | null | undefined)[],
-  { min = 0, max = 8 }: { min?: number; max?: number } = {},
+  { min = 0, max = MAX_DECIMAL_SCALE }: { min?: number; max?: number } = {},
 ): number {
   let scale = min;
   for (const v of values) {
-    const d = fractionDigits(v);
+    const d = fractionDigits(v, max);
     if (d > scale) scale = d;
   }
   return Math.min(Math.max(scale, min), max);
@@ -247,6 +254,21 @@ export const formatPercent = (value: string | number | null | undefined): string
 };
 
 /**
+ * A canonical decimal string formatted without passing through a binary float. Used when a
+ * report quantity is wider than a JS number can carry exactly; the caller only asks for this
+ * after `columnScale` has already chosen a scale at least as wide as the value.
+ */
+function exactQuantity(value: string, scale: number): string | null {
+  if (!Number.isInteger(scale) || scale < 0) return null;
+  const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(value.trim());
+  if (!m) return null;
+  const frac = m[3] ?? '';
+  if (frac.length > scale) return null;
+  const integer = m[2].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${m[1]}${integer}${scale > 0 ? `.${frac.padEnd(scale, '0')}` : ''}`;
+}
+
+/**
  * A share count, printed the same way in every browser.
  *
  * `toLocaleString(undefined, …)` takes the *browser's* locale, so `1000` printed `1,000` in
@@ -266,6 +288,10 @@ export const formatQuantity = (
   value: string | number | null | undefined,
   scale?: number,
 ): string => {
+  if (typeof value === 'string' && scale !== undefined) {
+    const exact = exactQuantity(value, scale);
+    if (exact !== null) return exact;
+  }
   const v = toNumber(value);
   return new Intl.NumberFormat('en-US', {
     minimumFractionDigits: scale ?? 0,

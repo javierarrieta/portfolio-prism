@@ -346,6 +346,20 @@ describe('TaxReportTable', () => {
     expect(cellUnder(first, 'Gain/Loss')).toHaveTextContent('$2,400.00')
   })
 
+  it('keeps a nine-decimal report quantity exact instead of rounding it to zero', () => {
+    const lot = (over: object) => ({ ...REPORT_FIXTURE.rows[0], ...over })
+    render(
+      <TaxReportTable
+        report={{
+          ...REPORT_FIXTURE,
+          rows: [lot({ lot_matched_qty: '0.000000001' })],
+        } as typeof REPORT_FIXTURE}
+      />,
+    )
+    const row = screen.getAllByRole('row')[1]
+    expect(cellUnder(row, 'Quantity')).toHaveTextContent('0.000000001')
+  })
+
   it('shows the lot purchase date beside the sale date, without a time part', () => {
     render(<TaxReportTable report={REPORT_FIXTURE} />)
     expect(screen.getByRole('columnheader', { name: 'Sell Date' })).toBeInTheDocument()

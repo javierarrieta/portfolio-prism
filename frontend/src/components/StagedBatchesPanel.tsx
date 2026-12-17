@@ -165,7 +165,7 @@ function totalsLine(totals: unknown): string {
       : null,
     `price ${range(money, 'price_min', 'price_max')}`,
     `quantity ${range(money, 'quantity_min', 'quantity_max')}`,
-    `max fee ${text(money.fee_max) ?? '—'}`,
+    `max fee ${padTwo(text(money.fee_max)) ?? '—'}`,
   ]
     .filter(Boolean)
     .join(' · ');
