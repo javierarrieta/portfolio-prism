@@ -116,10 +116,31 @@ function rowCount(a: Record<string, unknown>): string {
   return '—';
 }
 
+/**
+ * Pad a payload decimal to two fraction digits -- and never truncate one.
+ *
+ * This preview shows the strings the broker sent, and that is its whole purpose: what is on
+ * screen is what the batch will store. So the ragged `1.5` beside `91.00` cannot be fixed by
+ * rounding -- only by padding -- and a value carrying more precision than two digits
+ * (`82.3456`) keeps every one of them.
+ *
+ * Done on the string rather than through a number, because `f64` in a money path is exactly
+ * what `TransactionCreate` keeps `strict_decimal_json` out for (`schemas.rs:18-24`). And
+ * anything that is not a plain decimal -- an em dash, a ticker, a scientific-notation
+ * payload -- comes back untouched: a preview that cannot parse a value still has to show it.
+ */
+function padTwo(raw: string | null): string | null {
+  if (raw === null) return null;
+  const m = /^(-?\d+)(?:\.(\d+))?$/.exec(raw.trim());
+  if (!m) return raw;
+  const frac = m[2] ?? '';
+  return `${m[1]}.${(frac + '00').slice(0, Math.max(2, frac.length))}`;
+}
+
 function range(money: unknown, lo: string, hi: string): string {
   const m = (money ?? {}) as Record<string, unknown>;
-  const a = text(m[lo]);
-  const b = text(m[hi]);
+  const a = padTwo(text(m[lo]));
+  const b = padTwo(text(m[hi]));
   if (a && b) return a === b ? a : `${a} – ${b}`;
   return a ?? b ?? '—';
 }
@@ -144,7 +165,7 @@ function totalsLine(totals: unknown): string {
       : null,
     `price ${range(money, 'price_min', 'price_max')}`,
     `quantity ${range(money, 'quantity_min', 'quantity_max')}`,
-    `max fee ${text(money.fee_max) ?? '—'}`,
+    `max fee ${padTwo(text(money.fee_max)) ?? '—'}`,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -301,8 +322,8 @@ export default function StagedBatchesPanel() {
             <tr>
               <th>Staged</th>
               <th>Status</th>
-              <th>Assets</th>
-              <th>Rows</th>
+              <th className="num">Assets</th>
+              <th className="num">Rows</th>
               <th>Expires</th>
               <th />
             </tr>
@@ -322,8 +343,8 @@ export default function StagedBatchesPanel() {
                     </span>
                   )}
                 </td>
-                <td>{b.asset_count}</td>
-                <td>{b.transaction_count}</td>
+                <td className="num">{b.asset_count}</td>
+                <td className="num">{b.transaction_count}</td>
                 <td>{fmtTime(b.expires_at)}</td>
                 <td>
                   <button type="button" className="btn btn-secondary" onClick={() => open(b.handle)}>
@@ -363,10 +384,10 @@ export default function StagedBatchesPanel() {
                       <th>ISIN</th>
                       <th>Type</th>
                       <th>Currency</th>
-                      <th>Rows</th>
-                      <th>Price</th>
-                      <th>Quantity</th>
-                      <th>Max fee</th>
+                      <th className="num">Rows</th>
+                      <th className="num">Price</th>
+                      <th className="num">Quantity</th>
+                      <th className="num">Max fee</th>
                       <th>First / last</th>
                     </tr>
                   </thead>
@@ -394,10 +415,10 @@ export default function StagedBatchesPanel() {
                             text(a.currency) ?? '—'
                           )}
                         </td>
-                        <td>{rowCount(a)}</td>
-                        <td>{range(moneyOf(a), 'price_min', 'price_max')}</td>
-                        <td>{range(moneyOf(a), 'quantity_min', 'quantity_max')}</td>
-                        <td>{text(moneyOf(a).fee_max) ?? '—'}</td>
+                        <td className="num">{rowCount(a)}</td>
+                        <td className="num">{range(moneyOf(a), 'price_min', 'price_max')}</td>
+                        <td className="num">{range(moneyOf(a), 'quantity_min', 'quantity_max')}</td>
+                        <td className="num">{padTwo(text(moneyOf(a).fee_max)) ?? '—'}</td>
                         <td>
                           {text(a.first_date) ?? '—'} / {text(a.last_date) ?? '—'}
                         </td>

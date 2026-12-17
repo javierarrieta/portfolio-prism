@@ -148,6 +148,9 @@ describe('StagedBatchesPanel', () => {
     expect(cells[3].textContent).toBe('assumed')
     expect(cells[4].textContent).toBe('3')
     expect(cells[5].textContent).toBe('82.34 – 91.00')
+    // The payload sent '1.5' and '4.0'; the column shows '1.50 – 4.00'. Padded, not rounded
+    // -- see the test below for the case padding must not touch.
+    expect(cells[6].textContent).toBe('1.50 – 4.00')
     expect(cells[7].textContent).toBe('1.20')
     expect(cells[8].textContent).toBe('2024-03-01 / 2024-06-11')
 
@@ -272,5 +275,89 @@ describe('StagedBatchesPanel', () => {
     const notice = await screen.findByTestId('staged-notice')
     expect(notice.textContent).toContain('expired')
     expect(notice.textContent).not.toContain('Someone else acted on it first')
+  })
+
+  it('pads the payload decimals to two digits and never rounds one that carries more', async () => {
+    // This preview shows the broker's own strings, and what is on screen is what the batch
+    // will store. So a ragged column can only be padded, never rounded: `82.3456` keeps all
+    // four digits, `4.000` keeps its own trailing precision, and a value the helper cannot
+    // parse is shown exactly as it arrived rather than turned into a dash.
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/staged-batches')) return jsonResponse([STAGED])
+      if (url.includes('/staged-batches/')) {
+        return jsonResponse({
+          ...PREVIEW,
+          assets: [{
+            ...PREVIEW.assets[0],
+            money: {
+              quantity_min: '1', quantity_max: '4.000',
+              price_min: '82.3456', price_max: '91', fee_max: 'n/a',
+            },
+          }],
+        })
+      }
+      return jsonResponse({})
+    })
+    render(<StagedBatchesPanel />)
+    const row = await screen.findByTestId(`staged-row-${HANDLE}`)
+    fireEvent.click(row.querySelector('button')!)
+    const asset = await screen.findByTestId('staged-asset-0')
+    const cells = within(asset).getAllByRole('cell')
+    expect(cells[5].textContent).toBe('82.3456 – 91.00')
+    expect(cells[6].textContent).toBe('1.00 – 4.000')
+    expect(cells[7].textContent).toBe('n/a')
+  })
+
+  it('pads max fee in both the summary line and the asset table', async () => {
+    const money = {
+      quantity_min: '1.5', quantity_max: '4.0',
+      price_min: '82.34', price_max: '91.00', fee_max: '1.5',
+    }
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/staged-batches')) return jsonResponse([STAGED])
+      if (url.includes('/staged-batches/')) {
+        return jsonResponse({
+          ...PREVIEW,
+          assets: [{ ...PREVIEW.assets[0], money }],
+          totals: { ...PREVIEW.totals, money },
+        })
+      }
+      return jsonResponse({})
+    })
+    render(<StagedBatchesPanel />)
+    const row = await screen.findByTestId(`staged-row-${HANDLE}`)
+    fireEvent.click(row.querySelector('button')!)
+    const summary = await screen.findByTestId('staged-summary')
+    expect(summary.textContent).toContain('max fee 1.50')
+    const asset = await screen.findByTestId('staged-asset-0')
+    expect(within(asset).getAllByRole('cell')[7].textContent).toBe('1.50')
+  })
+
+  it('right-aligns the counts and the money ranges, and leaves the text alone', async () => {
+    // The queue table and the per-asset table both carry figures a reviewer scans downward
+    // before approving a batch: counts, the price and quantity ranges, the fee ceiling. The
+    // timestamps, status and identifiers stay on the left edge -- they are read by eye for
+    // their first characters, not compared digit by digit.
+    render(<StagedBatchesPanel />)
+    const row = await screen.findByTestId(`staged-row-${HANDLE}`)
+    const map = () => screen.getAllByRole('columnheader')
+      .map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`)
+    expect(map()).toEqual([
+      'Staged=left', 'Status=left', 'Assets=right', 'Rows=right', 'Expires=left', '=left',
+    ])
+    expect(within(row).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, false, true, true, false, false])
+
+    fireEvent.click(row.querySelector('button')!)
+    await waitFor(() => expect(screen.getByTestId('staged-assets')).toBeTruthy())
+    expect(map().slice(6)).toEqual([
+      'Asset=left', 'ISIN=left', 'Type=left', 'Currency=left', 'Rows=right', 'Price=right',
+      'Quantity=right', 'Max fee=right', 'First / last=left',
+    ])
+    const assetRow = screen.getByTestId('staged-asset-0')
+    expect(within(assetRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, false, false, false, true, true, true, true, false])
   })
 })

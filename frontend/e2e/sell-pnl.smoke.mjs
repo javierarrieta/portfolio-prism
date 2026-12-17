@@ -135,6 +135,12 @@ try {
       roi: modal.querySelector('[data-testid="roi"]')?.textContent.trim(),
       strategyNote: modal.querySelector('[data-testid="strategy-note"]')?.textContent.trim(),
       rows: [...modal.querySelectorAll('tbody tr')].map((r) => [...r.querySelectorAll('td')].map((td) => td.textContent.trim())),
+      // Computed alignment, not the class name. jsdom never loads index.css, so the vitest
+      // suite can only prove which cells carry `.num`; this proves the stylesheet reaches them.
+      moneyAlign: headers.map((_, i) => {
+        const td = modal.querySelector('tbody tr')?.querySelectorAll('td')[i]
+        return td ? getComputedStyle(td).textAlign : null
+      }),
       // Wrapping is invisible to textContent -- "2024-01-01" reads the same whether
       // it sits on one line or three. A Range's client rects are per line-box, so
       // more than one means the text is broken across lines. Only a browser can
@@ -180,6 +186,18 @@ try {
   }
   await page.setViewportSize({ width: 1400, height: 1000 })
   dom = await readModal()
+
+  // 4b. The money columns right-align in a real style engine. A column of figures the reader
+  //     adds up by eye is read down its right edge; left-aligned it is a ragged left margin
+  //     and every number has to be parsed separately.
+  const moneyCols = dom.headers
+    .map((h, i) => ({ h, i }))
+    .filter(({ h }) => /Buy price|Cost basis|Proceeds|P&L/i.test(h))
+  const ragged = moneyCols.filter(({ i }) => dom.moneyAlign[i] !== 'right')
+  if (!moneyCols.length) fail(`no money columns among ${JSON.stringify(dom.headers)}`)
+  else if (ragged.length) {
+    fail(`money columns not right-aligned: ${ragged.map((r) => `${r.h}=${dom.moneyAlign[r.i]}`).join(', ')}`)
+  } else ok(`${moneyCols.length} money columns right-aligned (computed)`)
 
   // 5. Escape closes the modal, and a reopened one reflects the current strategy.
   //    The backdrop covers the strategy select, so changing strategy with the modal

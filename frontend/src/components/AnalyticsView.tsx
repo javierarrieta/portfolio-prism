@@ -2,6 +2,7 @@ import React from 'react';
 import { ShieldAlert, Info, TrendingUp, Flame } from 'lucide-react';
 import { PortfolioPerformance } from '../types';
 import { toNumber, DecimalLike } from '../utils/decimal';
+import { formatCurrency } from '../utils/formatters';
 
 export default function AnalyticsView({ performance, currency = 'USD' }: { performance: PortfolioPerformance | null; currency?: string }) {
   if (!performance || !performance.metrics || performance.history.length === 0) {
@@ -24,11 +25,6 @@ export default function AnalyticsView({ performance, currency = 'USD' }: { perfo
 
   const formatPercent = (val: number) => {
     return `${(val * 100).toFixed(2)}%`;
-  };
-
-  const formatCurrency = (val: number) => {
-    const code = currency && currency.length > 0 ? currency : 'USD';
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: code }).format(val);
   };
 
   // Get color for correlation cells
@@ -84,7 +80,7 @@ export default function AnalyticsView({ performance, currency = 'USD' }: { perfo
           <div className="metric-label" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             Beta-Adjusted Net Exposure <span title="Equivalent exposure of the portfolio compared to SPY. Formula: Portfolio Value * Portfolio Beta."><Info size={14} /></span>
           </div>
-          <div className="metric-value">{formatCurrency(betaAdjustedExposure)}</div>
+          <div className="metric-value">{formatCurrency(betaAdjustedExposure, currency)}</div>
           <div className="metric-change positive">
             Benchmark Equivalent Risk
           </div>

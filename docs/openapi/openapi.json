@@ -2268,7 +2268,7 @@
           },
           "buy_price": {
             "type": "string",
-            "description": "Split-adjusted, in the portfolio's **base** currency — converted at the buy's own\ndate. NOT `asset_currency`: `DatedLot.buy_price` and `LotMatch.buy_price` are both\n`tx_price * get_rate(asset, base, buy_date)`, and the frontend already renders\n`LotMatch.buy_price` with the base currency (`SellPnlModal.tsx:255`). The sell-side\nprice on the same row IS asset currency, so the two columns must not share a label.",
+            "description": "Split-adjusted, in the portfolio's **base** currency — converted at the buy's own\ndate. NOT `asset_currency`: `DatedLot.buy_price` and `LotMatch.buy_price` are both\n`tx_price * get_rate(asset, base, buy_date)`, and the frontend already renders\n`LotMatch.buy_price` with the base currency (`SellPnlModal.tsx:272`). The sell-side\nprice on the same row IS asset currency, so the two columns must not share a label.",
             "nullable": true
           },
           "buy_transaction_id": {

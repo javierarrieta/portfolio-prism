@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import SellPnlModal, { REQUEST_TIMEOUT_MS } from '../../components/SellPnlModal'
 import { server } from '../mocks/server'
 import { http, HttpResponse } from 'msw'
@@ -296,5 +296,58 @@ describe('SellPnlModal', () => {
 
     fireEvent.keyDown(close, { key: 'Tab' })
     expect(dialog).toContainElement(document.activeElement as HTMLElement | null)
+  })
+
+  it('right-aligns the money and quantity columns of the lot table', async () => {
+    // This is the one table a user adds up by eye, so the figures sit on the right edge. The
+    // date stays left, and so do `Held` (a duration with a unit suffix) and `Term` (a word):
+    // right-aligning those is how a blanket rule goes wrong.
+    renderModal()
+    await waitFor(() => expect(screen.getByText(/AAPL/)).toBeInTheDocument())
+    expect(
+      screen.getAllByRole('columnheader').map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`),
+    ).toEqual([
+      'Buy date=left', 'Buy price=right', 'Qty from lot=right', 'Cost basis=right',
+      'Proceeds=right', 'P&L=right', 'Held=left',
+    ])
+    const cells = within(screen.getByRole('table')).getAllByRole('row')[1].querySelectorAll('td')
+    expect(Array.from(cells).map((td) => td.classList.contains('num')))
+      .toEqual([false, true, true, true, true, true, false])
+  })
+
+  it('places every lot figure under its own heading', async () => {
+    // Alignment alone is not enough: swapping two right-aligned cells passes every class
+    // assertion while putting the buy price under Qty from lot and vice versa. Read each
+    // cell through its heading so a reorder cannot pass on styling alone.
+    renderModal()
+    await waitFor(() => expect(screen.getByText(/AAPL/)).toBeInTheDocument())
+    const table = screen.getByRole('table')
+    const headers = within(table).getAllByRole('columnheader').map((th) => th.textContent)
+    const cells = within(table).getAllByRole('row')[1].querySelectorAll('td')
+    const cellUnder = (name: string) => cells[headers.indexOf(name)]?.textContent?.trim()
+    expect(cellUnder('Buy date')).toBe('2024-01-01')
+    expect(cellUnder('Buy price')).toBe('$100.00')
+    expect(cellUnder('Qty from lot')).toBe('60 of 60')
+    expect(cellUnder('Cost basis')).toBe('$6,000.00')
+    expect(cellUnder('Proceeds')).toBe('$7,800.00')
+    expect(cellUnder('P&L')).toBe('$1,800.00')
+  })
+
+  it('keeps small crypto quantities in the summary and unmatched banner', async () => {
+    server.use(http.get('/api/transactions/42/pnl', () => HttpResponse.json({
+      ...base,
+      symbol: 'SOL', currency: 'SOL', asset_currency: 'SOL',
+      sold_qty: '0.000000001', price: '0.000000001', fee: '0',
+      proceeds: '0.000000000001', cost_basis: '0', realized_pnl: '0', roi: null,
+      matched_qty: '0', unmatched_qty: '0.000000001', matches: [],
+    })))
+    renderModal()
+    await waitFor(() => expect(screen.getByTestId('strategy-note')).toBeInTheDocument())
+    const summary = screen.getByText(/sold @/)
+    expect(summary).toHaveTextContent('0.000000001 sold @ SOL 0.000000001')
+    expect(summary).not.toHaveTextContent('· 0 sold')
+    const banner = screen.getByTestId('unmatched-banner')
+    expect(banner).toHaveTextContent('0.000000001 of 0.000000001 units')
+    expect(banner).not.toHaveTextContent('0 of 0')
   })
 })

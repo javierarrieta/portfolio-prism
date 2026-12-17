@@ -1,5 +1,5 @@
 import { formatDate } from '../utils/dates';
-import { formatCurrency } from '../utils/formatters';
+import { columnScale, formatCurrency, formatQuantity, moneyDigits } from '../utils/formatters';
 import { quarterPresets, isoDate } from '../utils/reportWindow';
 import type { ReportWindow } from '../utils/reportWindow';
 import type { ReportErrorBody, ReportRow, TaxReport } from '../types';
@@ -203,6 +203,14 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
   // resolves no close, so every cell would be an em dash and the column would be a heading
   // over nothing.
   const showsOpenLots = context.kinds.includes('OPEN_LOT');
+  // The cells are built once for every row, then the figure columns are measured over all of
+  // them, before any row is printed. A column cannot decide its own scale cell by cell: the
+  // scale is a property of the column, and it has to be settled from every row at once. See
+  // `columnScale` for why a fixed constant is wrong in both directions.
+  const cellRows = rows.map(cells);
+  const qtyScale = columnScale(cellRows.map((c) => c.qty));
+  const valueDigits = moneyDigits(context.base_currency, cellRows.map((c) => c.value));
+  const gainDigits = moneyDigits(context.base_currency, cellRows.map((c) => c.gain));
   // `requested_from` is null when the portfolio holds no transaction on or before `to`
   // (`api_routes/analytics.rs:839`, `schemas.rs:318-323`); the route's own CSV prints
   // "inception" for that case (`analytics.rs:102`), so the screen says the same word.
@@ -245,13 +253,14 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
         <table className="data-table">
           <thead>
             <tr>
-              <th>Symbol</th><th>Kind</th><th>Sell Date</th><th>Buy Date</th><th>Quantity</th>
-              <th>Value</th><th>Gain/Loss</th>{showsOpenLots && <th>Price as of</th>}
+              <th>Symbol</th><th>Kind</th><th>Sell Date</th><th>Buy Date</th>
+              <th className="num">Quantity</th><th className="num">Value</th><th className="num">Gain/Loss</th>
+              {showsOpenLots && <th>Price as of</th>}
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, i) => {
-              const c = cells(row);
+            {cellRows.map((c, i) => {
+              const row = rows[i];
               return (
                 <tr key={`${row.row_type}-${row.symbol}-${i}`}>
                   <td>{row.symbol}</td>
@@ -262,17 +271,17 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
 
                       The CSV keeps the raw RFC3339 token (`report_csv.rs:148`, `:160`), so the
                       screen and the file print two strings for one field. That is the display
-                      contract the report payload already states (`types.ts:159-168`): the file is
+                      contract the report payload already states (`types.ts:160-170`): the file is
                       the artifact and the screen quantises. What has to agree is the *day*, and it
                       does -- both take it from the payload's own UTC token, and neither re-derives
                       it in the browser's zone. */}
                   <td>{formatDate(c.sellDate)}</td>
                   <td>{formatDate(c.buyDate)}</td>
-                  <td>{c.qty ?? '—'}</td>
+                  <td className="num">{c.qty == null ? '—' : formatQuantity(c.qty, qtyScale)}</td>
                   {/* A null money cell is an em dash, never a formatted zero. */}
                   {/* `== null`, not `=== null`: a key that is absent entirely must read as unknown, not as a formatted zero. */}
-                  <td>{c.value == null ? '—' : formatCurrency(c.value, currency)}</td>
-                  <td>{c.gain == null ? '—' : formatCurrency(c.gain, currency)}</td>
+                  <td className="num">{c.value == null ? '—' : formatCurrency(c.value, currency, valueDigits)}</td>
+                  <td className="num">{c.gain == null ? '—' : formatCurrency(c.gain, currency, gainDigits)}</td>
                   {showsOpenLots && (
                     <td data-testid={`row-${i}-price-date`}>{row.price_date_used ?? '—'}</td>
                   )}

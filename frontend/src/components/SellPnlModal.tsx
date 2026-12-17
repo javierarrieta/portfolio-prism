@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Download, Info, Loader2, X } from 'lucide-react';
-import { formatCurrency, formatPercent } from '../utils/formatters';
+import { formatCurrency, formatPercent, formatQuantity, columnScale, moneyDigits } from '../utils/formatters';
 import { normalizeSellPnl } from '../utils/decimal';
 import { sellPnlFilename, sellPnlToCsv } from '../utils/sellPnlCsv';
 import { downloadCsv } from '../utils/download';
 import { apiFetch, API_BASE } from '../utils/apiFetch';
-import type { SellPnlBreakdown } from '../types';
+import type { SellPnlBreakdown, LotMatch } from '../types';
 import { formatDate, formatDateTime } from '../utils/dates';
 
 interface Props {
@@ -16,7 +16,6 @@ interface Props {
 }
 
 const pnlColor = (v: number) => (v >= 0 ? 'var(--color-success)' : 'var(--color-danger)');
-const qty = (v: number) => v.toLocaleString(undefined, { maximumFractionDigits: 6 });
 // A request that neither resolves nor fails would otherwise leave the spinner up
 // forever, with the retry button unreachable behind it. Exported so the test cannot
 // drift from the value it is meant to pin.
@@ -125,6 +124,23 @@ export default function SellPnlModal({ transactionId, strategy, thresholdDays, o
   const isHybrid = data?.strategy === 'HYBRID';
   const muted = { color: 'var(--text-muted)' };
 
+  // Settled from every matched lot before any of them prints: a figure column's scale is a
+  // property of the column, so it cannot be decided cell by cell. See `columnScale`.
+  const lots = data?.matches ?? [];
+  const lotQtyScale = columnScale(lots.flatMap((m) => [m.matched_qty, m.lot_qty_before_match]));
+  // The header and unmatched banner are prose, not a table column, but they show the same
+  // quantities and must not fall back to formatQuantity's 6-decimal default: a one-satoshi
+  // sale would read "0 sold" and "0 of 0 units" while the lot rows below show the figure.
+  const summaryQtyScale = columnScale([
+    data?.sold_qty, data?.matched_qty, data?.unmatched_qty,
+    ...lots.flatMap((m) => [m.matched_qty, m.lot_qty_before_match]),
+  ]);
+  const lotMoney = (pick: (m: LotMatch) => number) => moneyDigits(data?.currency, lots.map(pick));
+  const buyPriceDigits = lotMoney((m) => m.buy_price);
+  const costDigits = lotMoney((m) => m.cost_basis);
+  const proceedsDigits = lotMoney((m) => m.proceeds);
+  const pnlDigits = lotMoney((m) => m.pnl);
+
   return (
     <div
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
@@ -136,7 +152,7 @@ export default function SellPnlModal({ transactionId, strategy, thresholdDays, o
             <div>
               <h3 style={{ marginBottom: '4px' }}>Sell P&L — {data.symbol}</h3>
               <div style={{ ...muted, fontSize: '13px' }}>
-                {formatDateTime(data.sell_date)} · {qty(data.sold_qty)} sold @ {formatCurrency(data.price, data.asset_currency)}
+                {formatDateTime(data.sell_date)} · {formatQuantity(data.sold_qty, summaryQtyScale)} sold @ {formatCurrency(data.price, data.asset_currency)}
                 {data.fee !== 0 && ` · fee ${formatCurrency(data.fee, data.asset_currency)}`}
                 {` · proceeds ${formatCurrency(data.proceeds, data.currency)}`}
               </div>
@@ -216,7 +232,7 @@ export default function SellPnlModal({ transactionId, strategy, thresholdDays, o
               <div data-testid="unmatched-banner" style={{ display: 'flex', gap: '8px', padding: '12px 16px', marginBottom: '16px', border: '1px solid var(--color-warning)', borderRadius: '8px', color: 'var(--color-warning)', fontSize: '13px' }}>
                 <AlertTriangle size={16} style={{ flexShrink: 0 }} />
                 <span>
-                  {qty(data.unmatched_qty)} of {qty(data.sold_qty)} units had no buy lot on or before this date. Neither their cost basis nor their proceeds are included in this figure.
+                  {formatQuantity(data.unmatched_qty, summaryQtyScale)} of {formatQuantity(data.sold_qty, summaryQtyScale)} units had no buy lot on or before this date. Neither their cost basis nor their proceeds are included in this figure.
                 </span>
               </div>
             )}
@@ -239,11 +255,11 @@ export default function SellPnlModal({ transactionId, strategy, thresholdDays, o
                   <thead>
                     <tr>
                       <th>Buy date</th>
-                      <th>Buy price</th>
-                      <th style={{ whiteSpace: 'nowrap' }}>Qty from lot</th>
-                      <th>Cost basis</th>
-                      <th>Proceeds</th>
-                      <th>P&amp;L</th>
+                      <th className="num">Buy price</th>
+                      <th className="num" style={{ whiteSpace: 'nowrap' }}>Qty from lot</th>
+                      <th className="num">Cost basis</th>
+                      <th className="num">Proceeds</th>
+                      <th className="num">P&amp;L</th>
                       <th>Held</th>
                       {isHybrid && <th>Term</th>}
                     </tr>
@@ -253,11 +269,11 @@ export default function SellPnlModal({ transactionId, strategy, thresholdDays, o
                     {data.matches.map((m) => (
                       <tr key={`${m.buy_transaction_id}-${m.buy_date}`}>
                         <td style={{ whiteSpace: 'nowrap' }}>{formatDate(m.buy_date)}</td>
-                        <td>{formatCurrency(m.buy_price, data.currency)}</td>
-                        <td>{qty(m.matched_qty)}<span style={muted}> of {qty(m.lot_qty_before_match)}</span></td>
-                        <td>{formatCurrency(m.cost_basis, data.currency)}</td>
-                        <td>{formatCurrency(m.proceeds, data.currency)}</td>
-                        <td style={{ color: pnlColor(m.pnl) }}>{formatCurrency(m.pnl, data.currency)}</td>
+                        <td className="num">{formatCurrency(m.buy_price, data.currency, buyPriceDigits)}</td>
+                        <td className="num">{formatQuantity(m.matched_qty, lotQtyScale)}<span style={muted}> of {formatQuantity(m.lot_qty_before_match, lotQtyScale)}</span></td>
+                        <td className="num">{formatCurrency(m.cost_basis, data.currency, costDigits)}</td>
+                        <td className="num">{formatCurrency(m.proceeds, data.currency, proceedsDigits)}</td>
+                        <td className="num" style={{ color: pnlColor(m.pnl) }}>{formatCurrency(m.pnl, data.currency, pnlDigits)}</td>
                         <td>{m.holding_days}d</td>
                         {isHybrid && <td>{m.term ?? '—'}</td>}
                       </tr>

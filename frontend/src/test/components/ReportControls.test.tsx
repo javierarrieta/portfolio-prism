@@ -296,6 +296,89 @@ describe('TaxReportTable', () => {
     expect(screen.getByTestId('row-0-price-date')).toHaveTextContent('2024-06-28')
   })
 
+  it('holds a crypto money column to one scale so the column lines up', () => {
+    // Why the scale comes from the rows rather than a constant: a fixed 2 dp renders
+    // `0.0012` BTC as `₿ 0.00` -- a holding shown as no holding -- and a fixed 8 pads
+    // `10400.0` into `10400.00000000`. One row here needs four decimals, so the column moves
+    // to four and both rows line up on the right edge; the quantity column does the same at
+    // its own, much coarser, scale.
+    const lot = (over: object) => ({ ...REPORT_FIXTURE.rows[0], ...over })
+    render(
+      <TaxReportTable
+        report={{
+          ...REPORT_FIXTURE,
+          context: { ...REPORT_FIXTURE.context, base_currency: 'BTC' },
+          rows: [
+            lot({ lot_matched_qty: '0.5', lot_proceeds: '0.5012', lot_pnl: '0.0034' }),
+            lot({ lot_matched_qty: '80', lot_proceeds: '10400.0', lot_pnl: '2400.0' }),
+          ],
+        } as typeof REPORT_FIXTURE}
+      />,
+    )
+    const first = screen.getAllByRole('row')[1]
+    const second = screen.getAllByRole('row')[2]
+    expect(cellUnder(first, 'Value')).toHaveTextContent('₿ 0.5012')
+    expect(cellUnder(second, 'Value')).toHaveTextContent('₿ 10,400.0000')
+    expect(cellUnder(first, 'Gain/Loss')).toHaveTextContent('₿ 0.0034')
+    expect(cellUnder(second, 'Gain/Loss')).toHaveTextContent('₿ 2,400.0000')
+    expect(cellUnder(first, 'Quantity')).toHaveTextContent('0.5')
+    expect(cellUnder(second, 'Quantity')).toHaveTextContent('80.0')
+  })
+
+  it('leaves an ISO money column at its minor units however the rows are written', () => {
+    // The other half of the rule: a USD column is not allowed to widen, because the screen
+    // quantises and the CSV carries the exact figure (`types.ts`). The engine does not round,
+    // so a four-decimal USD figure is ordinary payload, and it must still print as money.
+    const lot = (over: object) => ({ ...REPORT_FIXTURE.rows[0], ...over })
+    render(
+      <TaxReportTable
+        report={{
+          ...REPORT_FIXTURE,
+          rows: [
+            lot({ lot_proceeds: '10400.0049', lot_pnl: '2400.0012' }),
+            lot({ lot_proceeds: '10400.0', lot_pnl: '2400.0' }),
+          ],
+        } as typeof REPORT_FIXTURE}
+      />,
+    )
+    const first = screen.getAllByRole('row')[1]
+    expect(cellUnder(first, 'Value')).toHaveTextContent('$10,400.00')
+    expect(cellUnder(first, 'Gain/Loss')).toHaveTextContent('$2,400.00')
+  })
+
+  it('keeps a nine-decimal report quantity exact instead of rounding it to zero', () => {
+    const lot = (over: object) => ({ ...REPORT_FIXTURE.rows[0], ...over })
+    render(
+      <TaxReportTable
+        report={{
+          ...REPORT_FIXTURE,
+          rows: [lot({ lot_matched_qty: '0.000000001' })],
+        } as typeof REPORT_FIXTURE}
+      />,
+    )
+    const row = screen.getAllByRole('row')[1]
+    expect(cellUnder(row, 'Quantity')).toHaveTextContent('0.000000001')
+  })
+
+  it('keeps twelve-decimal crypto money strings exact in the report table', () => {
+    const lot = (over: object) => ({ ...REPORT_FIXTURE.rows[0], ...over })
+    render(
+      <TaxReportTable
+        report={{
+          ...REPORT_FIXTURE,
+          context: { ...REPORT_FIXTURE.context, base_currency: 'ETH' },
+          rows: [lot({
+            lot_proceeds: '123456.123456789012',
+            lot_pnl: '0.000000000001',
+          })],
+        } as typeof REPORT_FIXTURE}
+      />,
+    )
+    const row = screen.getAllByRole('row')[1]
+    expect(cellUnder(row, 'Value')).toHaveTextContent('Ξ 123,456.123456789012')
+    expect(cellUnder(row, 'Gain/Loss')).toHaveTextContent('Ξ 0.000000000001')
+  })
+
   it('shows the lot purchase date beside the sale date, without a time part', () => {
     render(<TaxReportTable report={REPORT_FIXTURE} />)
     expect(screen.getByRole('columnheader', { name: 'Sell Date' })).toBeInTheDocument()
@@ -327,6 +410,26 @@ describe('TaxReportTable', () => {
     expect(cellUnder(unmatchedRow, 'Value')).toHaveTextContent('—')
     expect(cellUnder(unmatchedRow, 'Gain/Loss')).toHaveTextContent('—')
     expect(unmatchedRow).not.toHaveTextContent('T00:00:00Z')
+  })
+
+  it('right-aligns the figure columns and keeps the labels on the left edge', () => {
+    // A column of money is read by comparing digits, which needs the right edge; a label is
+    // read by its first character, which needs the left one. Marked per column rather than
+    // by position because this table's column set is not fixed -- "Price as of" appears and
+    // disappears with the row selection, and a positional rule would shift with it.
+    render(<TaxReportTable report={REPORT_WITH_OPEN_LOTS_FIXTURE} />)
+    expect(
+      screen.getAllByRole('columnheader').map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`),
+    ).toEqual([
+      'Symbol=left', 'Kind=left', 'Sell Date=left', 'Buy Date=left',
+      'Quantity=right', 'Value=right', 'Gain/Loss=right', 'Price as of=left',
+    ])
+    // And the body cells line up under their headings, including the em dashes that stand
+    // where a figure would be -- an unaligned dash in a right-aligned column is the tell that
+    // the cell was missed.
+    const soldLotRow = screen.getAllByRole('row')[1]
+    expect(within(soldLotRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, false, false, false, true, true, true, false])
   })
 })
 

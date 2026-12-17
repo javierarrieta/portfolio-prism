@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   formatAmount, formatCurrency, formatCurrencyCompact, formatPercent, formatQuantity,
+  columnScale, fractionDigits, moneyDigits,
 } from '../../utils/formatters'
 
 /**
@@ -94,6 +95,25 @@ describe('formatCurrency', () => {
   it('falls back to dollars on a blank code, same as the compact form', () => {
     expect(formatCurrency(1234.5, '')).toBe('$1,234.50')
   })
+
+  it('keeps an unregistered four-letter code on the safe two-decimal fallback', () => {
+    expect(formatCurrency(0.0012, 'FOOB')).toBe('FOOB 0.00')
+    expect(formatCurrency(1234.5, 'EURO')).toBe('EURO 1,234.50')
+  })
+
+  it('keeps crypto precision up to the satoshi without padding a whole number out', () => {
+    // Up to 8, no fixed minimum. A fixed 8 was tried and rejected: eight is BTC's unit and
+    // nobody else's (ETH is 18, SOL 9), and it printed a plain `1234.5` as `1,234.50000000`.
+    // What the column needs is a scale chosen from its own rows, not one baked in here.
+    expect(formatCurrency(0.0012, 'BTC')).toBe('₿ 0.0012')
+    expect(formatCurrency(1234.5, 'ETH')).toBe('Ξ 1,234.50')
+  })
+
+  it('does not expose binary float noise in a numeric ETH figure', () => {
+    // A number may be a computed sum (`0.1 + 0.2` is `0.30000000000000004`); the numeric
+    // path is capped at the API's 12-place contract instead of ETH's 18 decimals.
+    expect(formatCurrency(0.1 + 0.2, 'ETH')).toBe('Ξ 0.30')
+  })
 })
 
 describe('formatAmount', () => {
@@ -110,6 +130,10 @@ describe('formatAmount', () => {
   it('keeps the crypto precision and drops the crypto symbol', () => {
     expect(formatAmount(1.23456789, 'BTC')).toBe('1.23456789')
     expect(formatAmount(1234.5, 'ETH')).toBe('1,234.50')
+  })
+
+  it('does not expose binary float noise in a numeric ETH figure', () => {
+    expect(formatAmount(0.1 + 0.2, 'ETH')).toBe('0.30')
   })
 
   it('does not leave a separator gap after the minus sign on space-separated currencies', () => {
@@ -162,5 +186,196 @@ describe('formatQuantity', () => {
 
   it('prints zero rather than blanking a missing value', () => {
     expect(formatQuantity(null)).toBe('0')
+  })
+
+  it('holds a whole column to one scale when given one', () => {
+    // Without a scale these are `100` and `100.5` -- a ragged column. With one they line up,
+    // and a column of whole numbers stays whole instead of gaining six zeros.
+    expect(formatQuantity(100, 1)).toBe('100.0')
+    expect(formatQuantity(100.5, 1)).toBe('100.5')
+    expect(formatQuantity(100, 0)).toBe('100')
+  })
+
+  it('keeps exact string quantities when a column scale is supplied', () => {
+    expect(formatQuantity('0.000000001', 9)).toBe('0.000000001')
+    expect(formatQuantity('1234567890123456.123456789012', 12))
+      .toBe('1,234,567,890,123,456.123456789012')
+  })
+
+  it('does not expose binary representation artifacts in quantity columns', () => {
+    expect(formatQuantity(97408.265472, columnScale([97408.265472])))
+      .toBe('97,408.265472')
+    expect(formatQuantity(12345.678901, columnScale([12345.678901])))
+      .toBe('12,345.678901')
+  })
+})
+
+/**
+ * How a column decides its own scale.
+ *
+ * A fixed scale is wrong for somebody whoever picks it: eight decimals is the satoshi and
+ * noise on a whole number, two decimals renders a 0.0012 SOL balance as zero. So the column
+ * says what it needs, and these tests are where "what it needs" is pinned -- including the
+ * float-noise guard, which is the difference between a column that lines up and one that
+ * prints seventeen digits nobody chose.
+ */
+describe('fractionDigits', () => {
+  it('counts what a decimal string carries, as written', () => {
+    expect(fractionDigits('80.0')).toBe(1)
+    expect(fractionDigits('0.00120000')).toBe(8)
+    expect(fractionDigits('91')).toBe(0)
+    expect(fractionDigits('-2.5')).toBe(1)
+  })
+
+  it('counts what a number carries, without believing float noise', () => {
+    expect(fractionDigits(1234.5)).toBe(1)
+    expect(fractionDigits(0.0012)).toBe(4)
+    expect(fractionDigits(100)).toBe(0)
+    // The frontend does arithmetic on parsed JSON -- `TransactionLedger` computes
+    // quantity * price -- and an f64 does not hold a decimal exactly: 0.1 + 0.2 is
+    // 0.30000000000000004. Counting those seventeen digits would push every column that
+    // touches a computed figure out to its maximum scale, which is the noise this exists to
+    // avoid. Rounding to 16 significant digits suppresses that noise without throwing away
+    // the 9-18 decimal places SOL/ETH and the 12-place API contract can carry.
+    expect(fractionDigits(0.1 + 0.2)).toBe(1)
+    expect(fractionDigits(10400.000000000002)).toBe(0)
+  })
+
+  it('keeps real precision past eight decimals for SOL and ETH', () => {
+    expect(fractionDigits(0.000000001)).toBe(9)
+    expect(fractionDigits(0.0000000001)).toBe(10)
+    expect(fractionDigits(0.000000000001)).toBe(12)
+    expect(fractionDigits(1e-9, 18)).toBe(9)
+    expect(fractionDigits(1e-10, 18)).toBe(10)
+  })
+
+  it('does not expose binary representation artifacts at the decimal scale', () => {
+    expect(fractionDigits(97408.265472)).toBe(6)
+    expect(fractionDigits(12345.678901)).toBe(6)
+    expect(fractionDigits(123.456 * 789.012)).toBe(6)
+    expect(fractionDigits(7.000000000000001, 18)).toBe(0)
+  })
+
+  it('counts a missing or unparseable value as no digits', () => {
+    expect(fractionDigits(null)).toBe(0)
+    expect(fractionDigits(undefined)).toBe(0)
+    expect(fractionDigits('')).toBe(0)
+    expect(fractionDigits('n/a')).toBe(0)
+  })
+})
+
+describe('columnScale', () => {
+  it('takes the widest value in the column', () => {
+    expect(columnScale(['100.0', '80.000'])).toBe(3)
+    expect(columnScale([100, 80])).toBe(0)
+  })
+
+  it('clamps to the range the caller declares', () => {
+    // Money never prints below its minor units, and nothing prints past a unit's own
+    // precision however silly the stored data is.
+    expect(columnScale([100, 80], { min: 2 })).toBe(2)
+    expect(columnScale(['0.0000000000001'], { min: 2, max: 8 })).toBe(8)
+  })
+
+  it("lets a quantity column use the API's full 12-place scale by default", () => {
+    expect(columnScale([0.000000001])).toBe(9)
+    expect(columnScale([0.000000000001])).toBe(12)
+    expect(columnScale(['0.000000000001'])).toBe(12)
+  })
+
+  it('answers the minimum for an empty column, not zero', () => {
+    // An empty table still has a header, and a header whose column would print 2 dp must not
+    // decide the format is 0 and then change when the first row arrives.
+    expect(columnScale([], { min: 2 })).toBe(2)
+  })
+})
+
+describe('moneyDigits', () => {
+  it('leaves an ISO currency to its minor units', () => {
+    // Widening a USD column to four decimals would contradict ISO 4217 and the screen/CSV
+    // contract `types.ts` states: the screen quantises, the file carries the exact figure.
+    // ISO money is never ragged, so there is nothing here for it to fix.
+    expect(moneyDigits('USD', ['1.2345', '2'])).toBeUndefined()
+    expect(moneyDigits('JPY', [1])).toBeUndefined()
+    expect(moneyDigits(null, [1])).toBeUndefined()
+  })
+
+  it('gives a crypto column the scale its own rows need', () => {
+    expect(moneyDigits('BTC', ['1.2345', '2'])).toBe(4)
+    expect(moneyDigits('BTC', [100, 2])).toBe(2)
+    expect(moneyDigits('BTC', ['0.0000000001'])).toBe(8)
+  })
+
+  it('knows a crypto code by its unit, not by whether Intl has heard of it', () => {
+    // The defect this exists for: Intl answers 2 dp for any three-letter code and throws on
+    // a four-letter one, so before there was a unit registry a small balance printed as
+    // `SOL 0.00` and `DOGE 0.00` -- a holding shown as no holding.
+    expect(moneyDigits('SOL', ['0.0012'])).toBe(4)
+    expect(moneyDigits('DOGE', ['0.0012'])).toBe(4)
+  })
+
+  it('takes the scale past the old 8-digit cap and still clamps to the unit', () => {
+    expect(moneyDigits('SOL', [0.000000001])).toBe(9)
+    expect(moneyDigits('ETH', [0.0000000001])).toBe(10)
+    expect(moneyDigits('SOL', ['0.000000000001'])).toBe(9)
+    expect(moneyDigits('ETH', [97408.265472])).toBe(6)
+  })
+})
+
+describe('a column scale handed to the money formatters', () => {
+  it('fixes a crypto column to one scale', () => {
+    expect(formatCurrency(1234.5, 'BTC', 4)).toBe('₿ 1,234.5000')
+    expect(formatCurrency(0.0012, 'BTC', 4)).toBe('₿ 0.0012')
+    expect(formatAmount(1234.5, 'BTC', 4)).toBe('1,234.5000')
+  })
+
+  it('never prints past the unit, whatever the caller asks for', () => {
+    expect(formatCurrency(1, 'BTC', 12)).toBe('₿ 1.00000000')
+  })
+
+  it('caps numeric crypto precision at the API scale without throwing on a wider column', () => {
+    // ETH's unit precision is 18, but a number is capped at 12 places. The minimum must be
+    // capped with it: `Intl` throws `RangeError` when minimum exceeds maximum.
+    expect(formatCurrency(1, 'ETH', 18)).toBe('Ξ 1.000000000000')
+    expect(formatAmount(1, 'ETH', 18)).toBe('1.000000000000')
+  })
+
+  it('leaves an ISO currency alone, because its minor units are a fact', () => {
+    expect(formatCurrency(1234.5, 'USD', 4)).toBe('$1,234.50')
+    expect(formatAmount(1234.565, 'JPY', 4)).toBe('1,235')
+  })
+
+  it('prints a small balance for a code Intl has never heard of', () => {
+    expect(formatCurrency(0.0012, 'SOL')).toBe('SOL 0.0012')
+    expect(formatCurrency(0.0012, 'DOGE')).toBe('DOGE 0.0012')
+  })
+
+  it('does not render a sub-1e-8 SOL/ETH balance as zero', () => {
+    expect(formatCurrency(0.000000001, 'SOL', moneyDigits('SOL', [0.000000001])))
+      .toBe('SOL 0.000000001')
+    expect(formatCurrency(0.0000000001, 'ETH', moneyDigits('ETH', [0.0000000001])))
+      .toBe('Ξ 0.0000000001')
+  })
+
+  it('does not expose binary artifacts in ETH money columns', () => {
+    expect(formatCurrency(97408.265472, 'ETH', moneyDigits('ETH', [97408.265472])))
+      .toBe('Ξ 97,408.265472')
+  })
+
+  it('keeps exact crypto money strings when a column scale is supplied', () => {
+    const value = '123456.123456789012'
+    expect(formatCurrency(value, 'ETH', moneyDigits('ETH', [value])))
+      .toBe('Ξ 123,456.123456789012')
+    expect(formatAmount(value, 'ETH', moneyDigits('ETH', [value])))
+      .toBe('123,456.123456789012')
+  })
+
+  it('keeps exact crypto strings past twelve digits while numeric input stays capped', () => {
+    const value = '1.000000000000000001'
+    expect(formatCurrency(value, 'ETH')).toBe('Ξ 1.000000000000000001')
+    expect(formatCurrency(value, 'ETH', moneyDigits('ETH', [value])))
+      .toBe('Ξ 1.000000000000000001')
+    expect(formatAmount(value, 'ETH')).toBe('1.000000000000000001')
+    expect(formatCurrency(1, 'ETH', 18)).toBe('Ξ 1.000000000000')
   })
 })

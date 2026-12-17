@@ -311,6 +311,35 @@ button, input, select, textarea {
   font-size: 0.875rem;
 }
 
+/* A column of figures right-aligns, so money is read by comparing digits instead of hunting
+   for the decimal separator along a ragged left edge. Labels, dates, statuses and actions
+   keep the left edge, because those are read by their first character.
+
+   That split is not a house invention, it is the received rule -- "left-align text,
+   right-align numbers, and align headings with data" (Rutter, _Web Typography_, the table
+   chapter; the EU Data Visualisation Guide puts it the same way: scanning a text column is
+   easiest left-aligned, comparing numbers easiest right-aligned). The heading half is why
+   the class goes on the `th` as well as the `td`: a right-aligned figure under a
+   left-aligned heading leaves the reader to work out which heading owns which column.
+   Carbon fielded exactly that question in carbon-design-system/carbon#14777 and the answer
+   was to align the header with its data.
+
+   The printable statement already does this positionally -- `nth-child(n + 3)` below, over
+   nine columns that never move. These tables are not fixed like that: the tax report gains
+   and loses its "Price as of" column with the row selection, and the sell-P&L table gains
+   "Term" under HYBRID. So the column says what it is, and a column inserted later cannot
+   silently re-align its neighbours.
+
+   `tabular-nums` is what makes the alignment buy anything. In a proportional face a 1 is
+   narrower than an 8, so a right-aligned column still wobbles -- the decimal point lands on
+   different digits row to row. CSS Fonts 4's `font-variant-numeric` is baseline-available
+   (MDN: all browsers since January 2020), and the statement sets the same variant for the
+   same reason. */
+.data-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Forms */
 .form-group {
   margin-bottom: 20px;

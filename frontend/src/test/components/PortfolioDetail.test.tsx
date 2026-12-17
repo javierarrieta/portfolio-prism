@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import PortfolioDetail from '../../components/PortfolioDetail'
 import type { Portfolio, TaxSummary } from '../../types'
@@ -781,5 +781,58 @@ describe('PortfolioDetail', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('right-aligns every figure column, in the holdings table and in the tax-lot table under it', () => {
+    // Figures right, labels left -- the rule the printable statement already applies to its
+    // own nine columns. The chevron and Actions columns are controls and the asset cell is a
+    // label, so all three keep the left edge.
+    const withLots: TaxSummary = {
+      ...mockTaxSummary,
+      assets: [{
+        ...mockTaxSummary.assets[0],
+        tax_lots: [{
+          buy_transaction_id: 1, buy_date: '2024-01-01T00:00:00Z', buy_price: 150,
+          original_qty: 100, remaining_qty: 100, latent_gain_loss: 2500, latent_roi: 0.1667,
+        }],
+      }],
+    }
+    render(
+      <PortfolioDetail
+        onFetchPortfolioData={noop}
+        portfolio={mockPortfolio}
+        taxSummary={withLots}
+        onAddAsset={noop}
+        onDeleteAsset={noop}
+        onDeletePortfolio={noop}
+        onAddTransaction={noop}
+        strategy="FIFO"
+        setStrategy={() => {}}
+        thresholdDays={30}
+        setThresholdDays={() => {}}
+      />,
+    )
+    const map = () => screen.getAllByRole('columnheader')
+      .map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`)
+    expect(map()).toEqual([
+      '=left', 'Asset / Symbol=left', 'Type=left', 'Holdings=right', 'Avg. Cost=right',
+      'Price=right', 'Market Value=right', 'Realized P&L=right', 'Unrealized P&L=right',
+      'Latent ROI=right', 'Actions=left',
+    ])
+    const holdingsRow = within(screen.getAllByRole('table')[0]).getAllByRole('row')[1]
+    expect(within(holdingsRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, false, false, true, true, true, true, true, true, true, false])
+
+    // The tax-lot table exists only under an expanded row, and its Buy Date is a date while
+    // everything else in it is a figure.
+    fireEvent.click(document.querySelector('tbody tr td button')!)
+    expect(map().slice(11)).toEqual([
+      'Buy Date=left', 'Buy Price=right', 'Remaining Qty=right', 'Original Qty=right',
+      'Latent Profit/Loss=right', 'Latent ROI=right',
+    ])
+    const lotsTable = screen.getAllByRole('table')[1]
+    const lotRow = within(lotsTable).getAllByRole('row')[1]
+    expect(within(lotRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, true, true, true, true, true])
   })
 })
