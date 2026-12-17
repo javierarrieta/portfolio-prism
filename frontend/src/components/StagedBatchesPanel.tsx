@@ -301,8 +301,8 @@ export default function StagedBatchesPanel() {
             <tr>
               <th>Staged</th>
               <th>Status</th>
-              <th>Assets</th>
-              <th>Rows</th>
+              <th className="num">Assets</th>
+              <th className="num">Rows</th>
               <th>Expires</th>
               <th />
             </tr>
@@ -322,8 +322,8 @@ export default function StagedBatchesPanel() {
                     </span>
                   )}
                 </td>
-                <td>{b.asset_count}</td>
-                <td>{b.transaction_count}</td>
+                <td className="num">{b.asset_count}</td>
+                <td className="num">{b.transaction_count}</td>
                 <td>{fmtTime(b.expires_at)}</td>
                 <td>
                   <button type="button" className="btn btn-secondary" onClick={() => open(b.handle)}>
@@ -363,10 +363,10 @@ export default function StagedBatchesPanel() {
                       <th>ISIN</th>
                       <th>Type</th>
                       <th>Currency</th>
-                      <th>Rows</th>
-                      <th>Price</th>
-                      <th>Quantity</th>
-                      <th>Max fee</th>
+                      <th className="num">Rows</th>
+                      <th className="num">Price</th>
+                      <th className="num">Quantity</th>
+                      <th className="num">Max fee</th>
                       <th>First / last</th>
                     </tr>
                   </thead>
@@ -394,10 +394,10 @@ export default function StagedBatchesPanel() {
                             text(a.currency) ?? '—'
                           )}
                         </td>
-                        <td>{rowCount(a)}</td>
-                        <td>{range(moneyOf(a), 'price_min', 'price_max')}</td>
-                        <td>{range(moneyOf(a), 'quantity_min', 'quantity_max')}</td>
-                        <td>{text(moneyOf(a).fee_max) ?? '—'}</td>
+                        <td className="num">{rowCount(a)}</td>
+                        <td className="num">{range(moneyOf(a), 'price_min', 'price_max')}</td>
+                        <td className="num">{range(moneyOf(a), 'quantity_min', 'quantity_max')}</td>
+                        <td className="num">{text(moneyOf(a).fee_max) ?? '—'}</td>
                         <td>
                           {text(a.first_date) ?? '—'} / {text(a.last_date) ?? '—'}
                         </td>

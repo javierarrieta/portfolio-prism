@@ -273,4 +273,25 @@ describe('StagedBatchesPanel', () => {
     expect(notice.textContent).toContain('expired')
     expect(notice.textContent).not.toContain('Someone else acted on it first')
   })
+
+  it('right-aligns the counts and the money ranges, and leaves the text alone', async () => {
+    // The queue table and the per-asset table both carry figures a reviewer scans downward
+    // before approving a batch: counts, the price and quantity ranges, the fee ceiling. The
+    // timestamps, status and identifiers stay on the left edge -- they are read by eye for
+    // their first characters, not compared digit by digit.
+    render(<StagedBatchesPanel />)
+    const row = await screen.findByTestId(`staged-row-${HANDLE}`)
+    const map = () => screen.getAllByRole('columnheader')
+      .map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`)
+    expect(map()).toEqual([
+      'Staged=left', 'Status=left', 'Assets=right', 'Rows=right', 'Expires=left', '=left',
+    ])
+
+    fireEvent.click(row.querySelector('button')!)
+    await waitFor(() => expect(screen.getByTestId('staged-assets')).toBeTruthy())
+    expect(map().slice(6)).toEqual([
+      'Asset=left', 'ISIN=left', 'Type=left', 'Currency=left', 'Rows=right', 'Price=right',
+      'Quantity=right', 'Max fee=right', 'First / last=left',
+    ])
+  })
 })

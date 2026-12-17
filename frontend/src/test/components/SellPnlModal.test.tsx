@@ -297,4 +297,18 @@ describe('SellPnlModal', () => {
     fireEvent.keyDown(close, { key: 'Tab' })
     expect(dialog).toContainElement(document.activeElement as HTMLElement | null)
   })
+
+  it('right-aligns the money and quantity columns of the lot table', async () => {
+    // This is the one table a user adds up by eye, so the figures sit on the right edge. The
+    // date stays left, and so do `Held` (a duration with a unit suffix) and `Term` (a word):
+    // right-aligning those is how a blanket rule goes wrong.
+    renderModal()
+    await waitFor(() => expect(screen.getByText(/AAPL/)).toBeInTheDocument())
+    expect(
+      screen.getAllByRole('columnheader').map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`),
+    ).toEqual([
+      'Buy date=left', 'Buy price=right', 'Qty from lot=right', 'Cost basis=right',
+      'Proceeds=right', 'P&L=right', 'Held=left',
+    ])
+  })
 })

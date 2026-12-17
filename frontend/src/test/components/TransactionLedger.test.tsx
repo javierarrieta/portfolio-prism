@@ -61,4 +61,17 @@ describe('TransactionLedger', () => {
     renderLedger()
     expect(screen.getAllByTitle('Delete transaction')).toHaveLength(3)
   })
+
+  it('right-aligns quantity, price, fee and total, and nothing else', () => {
+    // The four figures a reader compares down the page. The date, symbol, type and the
+    // action column stay on the left edge -- right-aligning a button column is how a
+    // blanket rule goes wrong.
+    renderLedger()
+    expect(
+      screen.getAllByRole('columnheader').map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`),
+    ).toEqual([
+      'Date & Time=left', 'Asset Symbol=left', 'Type=left',
+      'Quantity=right', 'Price=right', 'Fee=right', 'Total Cost/Proceeds=right', 'Action=left',
+    ])
+  })
 })

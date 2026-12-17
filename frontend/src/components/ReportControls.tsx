@@ -245,8 +245,9 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
         <table className="data-table">
           <thead>
             <tr>
-              <th>Symbol</th><th>Kind</th><th>Sell Date</th><th>Buy Date</th><th>Quantity</th>
-              <th>Value</th><th>Gain/Loss</th>{showsOpenLots && <th>Price as of</th>}
+              <th>Symbol</th><th>Kind</th><th>Sell Date</th><th>Buy Date</th>
+              <th className="num">Quantity</th><th className="num">Value</th><th className="num">Gain/Loss</th>
+              {showsOpenLots && <th>Price as of</th>}
             </tr>
           </thead>
           <tbody>
@@ -268,11 +269,11 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
                       it in the browser's zone. */}
                   <td>{formatDate(c.sellDate)}</td>
                   <td>{formatDate(c.buyDate)}</td>
-                  <td>{c.qty ?? '—'}</td>
+                  <td className="num">{c.qty ?? '—'}</td>
                   {/* A null money cell is an em dash, never a formatted zero. */}
                   {/* `== null`, not `=== null`: a key that is absent entirely must read as unknown, not as a formatted zero. */}
-                  <td>{c.value == null ? '—' : formatCurrency(c.value, currency)}</td>
-                  <td>{c.gain == null ? '—' : formatCurrency(c.gain, currency)}</td>
+                  <td className="num">{c.value == null ? '—' : formatCurrency(c.value, currency)}</td>
+                  <td className="num">{c.gain == null ? '—' : formatCurrency(c.gain, currency)}</td>
                   {showsOpenLots && (
                     <td data-testid={`row-${i}-price-date`}>{row.price_date_used ?? '—'}</td>
                   )}

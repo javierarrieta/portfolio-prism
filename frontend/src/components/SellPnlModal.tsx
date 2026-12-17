@@ -239,11 +239,11 @@ export default function SellPnlModal({ transactionId, strategy, thresholdDays, o
                   <thead>
                     <tr>
                       <th>Buy date</th>
-                      <th>Buy price</th>
-                      <th style={{ whiteSpace: 'nowrap' }}>Qty from lot</th>
-                      <th>Cost basis</th>
-                      <th>Proceeds</th>
-                      <th>P&amp;L</th>
+                      <th className="num">Buy price</th>
+                      <th className="num" style={{ whiteSpace: 'nowrap' }}>Qty from lot</th>
+                      <th className="num">Cost basis</th>
+                      <th className="num">Proceeds</th>
+                      <th className="num">P&amp;L</th>
                       <th>Held</th>
                       {isHybrid && <th>Term</th>}
                     </tr>
@@ -253,11 +253,11 @@ export default function SellPnlModal({ transactionId, strategy, thresholdDays, o
                     {data.matches.map((m) => (
                       <tr key={`${m.buy_transaction_id}-${m.buy_date}`}>
                         <td style={{ whiteSpace: 'nowrap' }}>{formatDate(m.buy_date)}</td>
-                        <td>{formatCurrency(m.buy_price, data.currency)}</td>
-                        <td>{qty(m.matched_qty)}<span style={muted}> of {qty(m.lot_qty_before_match)}</span></td>
-                        <td>{formatCurrency(m.cost_basis, data.currency)}</td>
-                        <td>{formatCurrency(m.proceeds, data.currency)}</td>
-                        <td style={{ color: pnlColor(m.pnl) }}>{formatCurrency(m.pnl, data.currency)}</td>
+                        <td className="num">{formatCurrency(m.buy_price, data.currency)}</td>
+                        <td className="num">{qty(m.matched_qty)}<span style={muted}> of {qty(m.lot_qty_before_match)}</span></td>
+                        <td className="num">{formatCurrency(m.cost_basis, data.currency)}</td>
+                        <td className="num">{formatCurrency(m.proceeds, data.currency)}</td>
+                        <td className="num" style={{ color: pnlColor(m.pnl) }}>{formatCurrency(m.pnl, data.currency)}</td>
                         <td>{m.holding_days}d</td>
                         {isHybrid && <td>{m.term ?? '—'}</td>}
                       </tr>

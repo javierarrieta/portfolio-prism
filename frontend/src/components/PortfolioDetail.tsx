@@ -390,13 +390,13 @@ export default function PortfolioDetail({
                 <th style={{ width: '40px' }}></th>
                 <th>Asset / Symbol</th>
                 <th>Type</th>
-                <th>Holdings</th>
-                <th>Avg. Cost</th>
-                <th>Price</th>
-                <th>Market Value</th>
-                <th>Realized P&L</th>
-                <th>Unrealized P&L</th>
-                <th>Latent ROI</th>
+                <th className="num">Holdings</th>
+                <th className="num">Avg. Cost</th>
+                <th className="num">Price</th>
+                <th className="num">Market Value</th>
+                <th className="num">Realized P&L</th>
+                <th className="num">Unrealized P&L</th>
+                <th className="num">Latent ROI</th>
                 <th style={{ width: '60px' }}>Actions</th>
               </tr>
             </thead>
@@ -425,17 +425,17 @@ export default function PortfolioDetail({
                           {a.asset_type}
                         </span>
                       </td>
-                      <td>{a.current_shares.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
-                      <td>{formatCurrency(a.average_cost, displayCurrency)}</td>
-                      <td>{formatCurrency(a.current_price, displayCurrency)}</td>
-                      <td style={{ fontWeight: 600 }}>{formatCurrency(a.market_value, displayCurrency)}</td>
-                      <td style={{ color: a.realized_pnl >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
+                      <td className="num">{a.current_shares.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
+                      <td className="num">{formatCurrency(a.average_cost, displayCurrency)}</td>
+                      <td className="num">{formatCurrency(a.current_price, displayCurrency)}</td>
+                      <td className="num" style={{ fontWeight: 600 }}>{formatCurrency(a.market_value, displayCurrency)}</td>
+                      <td className="num" style={{ color: a.realized_pnl >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
                         {formatCurrency(a.realized_pnl, displayCurrency)}
                       </td>
-                      <td style={{ color: a.unrealized_pnl >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
+                      <td className="num" style={{ color: a.unrealized_pnl >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
                         {formatCurrency(a.unrealized_pnl, displayCurrency)}
                       </td>
-                      <td style={{ fontWeight: 600, color: a.unrealized_roi >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
+                      <td className="num" style={{ fontWeight: 600, color: a.unrealized_roi >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
                         {formatPercent(a.unrealized_roi)}
                       </td>
                       <td>
@@ -472,24 +472,24 @@ export default function PortfolioDetail({
                                 <thead>
                                   <tr>
                                     <th>Buy Date</th>
-                                    <th>Buy Price</th>
-                                    <th>Remaining Qty</th>
-                                    <th>Original Qty</th>
-                                    <th>Latent Profit/Loss</th>
-                                    <th>Latent ROI</th>
+                                    <th className="num">Buy Price</th>
+                                    <th className="num">Remaining Qty</th>
+                                    <th className="num">Original Qty</th>
+                                    <th className="num">Latent Profit/Loss</th>
+                                    <th className="num">Latent ROI</th>
                                   </tr>
                                 </thead>
                                 <tbody>
                                   {a.tax_lots.map((lot, index) => (
                                     <tr key={index}>
                                       <td>{formatDate(lot.buy_date)}</td>
-                                      <td>{formatCurrency(lot.buy_price, displayCurrency)}</td>
-                                      <td>{lot.remaining_qty.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
-                                      <td>{lot.original_qty.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
-                                      <td style={{ color: lot.latent_gain_loss >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
+                                      <td className="num">{formatCurrency(lot.buy_price, displayCurrency)}</td>
+                                      <td className="num">{lot.remaining_qty.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
+                                      <td className="num">{lot.original_qty.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
+                                      <td className="num" style={{ color: lot.latent_gain_loss >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
                                         {formatCurrency(lot.latent_gain_loss, displayCurrency)}
                                       </td>
-                                      <td style={{ color: lot.latent_roi >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
+                                      <td className="num" style={{ color: lot.latent_roi >= 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>
                                         {formatPercent(lot.latent_roi)}
                                       </td>
                                     </tr>

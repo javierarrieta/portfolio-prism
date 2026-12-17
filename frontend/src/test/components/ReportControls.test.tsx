@@ -328,6 +328,26 @@ describe('TaxReportTable', () => {
     expect(cellUnder(unmatchedRow, 'Gain/Loss')).toHaveTextContent('—')
     expect(unmatchedRow).not.toHaveTextContent('T00:00:00Z')
   })
+
+  it('right-aligns the figure columns and keeps the labels on the left edge', () => {
+    // A column of money is read by comparing digits, which needs the right edge; a label is
+    // read by its first character, which needs the left one. Marked per column rather than
+    // by position because this table's column set is not fixed -- "Price as of" appears and
+    // disappears with the row selection, and a positional rule would shift with it.
+    render(<TaxReportTable report={REPORT_WITH_OPEN_LOTS_FIXTURE} />)
+    expect(
+      screen.getAllByRole('columnheader').map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`),
+    ).toEqual([
+      'Symbol=left', 'Kind=left', 'Sell Date=left', 'Buy Date=left',
+      'Quantity=right', 'Value=right', 'Gain/Loss=right', 'Price as of=left',
+    ])
+    // And the body cells line up under their headings, including the em dashes that stand
+    // where a figure would be -- an unaligned dash in a right-aligned column is the tell that
+    // the cell was missed.
+    const soldLotRow = screen.getAllByRole('row')[1]
+    expect(within(soldLotRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
+      .toEqual([false, false, false, false, true, true, true, false])
+  })
 })
 
 describe('the client clock must agree with the server\'s', () => {

@@ -24,10 +24,10 @@ export default function TransactionLedger({ transactions, assets, onDeleteTransa
               <th>Date & Time</th>
               <th>Asset Symbol</th>
               <th>Type</th>
-              <th>Quantity</th>
-              <th>Price</th>
-              <th>Fee</th>
-              <th>Total Cost/Proceeds</th>
+              <th className="num">Quantity</th>
+              <th className="num">Price</th>
+              <th className="num">Fee</th>
+              <th className="num">Total Cost/Proceeds</th>
               <th>Action</th>
             </tr>
           </thead>
@@ -56,10 +56,10 @@ export default function TransactionLedger({ transactions, assets, onDeleteTransa
                       {tx.type}
                     </span>
                   </td>
-                  <td>{isSplit ? `${tx.quantity} : ${tx.price}` : tx.quantity.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
-                  <td>{isSplit ? '—' : formatCurrency(tx.price, asset?.currency || 'USD')}</td>
-                  <td>{isSplit ? '—' : formatCurrency(tx.fee, asset?.currency || 'USD')}</td>
-                  <td style={{ fontWeight: 600 }}>{isSplit ? '—' : formatCurrency(total as number, asset?.currency || 'USD')}</td>
+                  <td className="num">{isSplit ? `${tx.quantity} : ${tx.price}` : tx.quantity.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
+                  <td className="num">{isSplit ? '—' : formatCurrency(tx.price, asset?.currency || 'USD')}</td>
+                  <td className="num">{isSplit ? '—' : formatCurrency(tx.fee, asset?.currency || 'USD')}</td>
+                  <td className="num" style={{ fontWeight: 600 }}>{isSplit ? '—' : formatCurrency(total as number, asset?.currency || 'USD')}</td>
                   <td>
                     {isSell && (
                       <button
