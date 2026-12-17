@@ -98,6 +98,27 @@ describe('PortfolioStatement, populated', () => {
     expect(screen.getByTestId('run-context').textContent).toBe('Long-Term · EUR · HYBRID');
   });
 
+  it('names the summary currency the table was formatted in, even when the portfolio label disagrees', () => {
+    render(
+      <PortfolioStatement
+        taxSummary={summary({ strategy: 'FIFO' })}
+        portfolio={{ ...portfolio, currency: 'USD' }}
+        fetchedAt={fetchedAt}
+      />
+    );
+    expect(screen.getByTestId('run-context').textContent).toBe('Long-Term · EUR · FIFO');
+  });
+
+  it('still names the currency when a populated summary carries no strategy', () => {
+    render(
+      <PortfolioStatement
+        taxSummary={summary({ strategy: undefined, threshold_days: undefined })}
+        portfolio={portfolio} fetchedAt={fetchedAt}
+      />
+    );
+    expect(screen.getByTestId('run-context').textContent).toBe('Long-Term · EUR');
+  });
+
   it('renders nine columns and one row per holding', () => {
     renderIt();
     const headers = Array.from(

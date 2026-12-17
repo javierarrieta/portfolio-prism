@@ -25,13 +25,20 @@ export default function PortfolioStatement(
   const printDate = formatDate(new Date());
   const empty = taxSummary.assets.length === 0;
 
-  // The empty-portfolio response carries no strategy, so run-context is absent rather
-  // than rendered with a dangling separator.
+  // The run context names the summary currency because that is the currency every figure in
+  // the statement is formatted in; `portfolio.currency` is a separate stored field and can
+  // disagree after a restore. A populated statement keeps this line even without a strategy,
+  // so the table's bare amounts are never left without a currency label. The empty-portfolio
+  // response carries no strategy and no figures, so run-context is absent rather than
+  // rendered with a dangling separator.
   let runContext: string | null = null;
-  if (!empty && taxSummary.strategy) {
-    runContext = `${portfolio.name} · ${portfolio.currency} · ${taxSummary.strategy}`;
-    if (taxSummary.strategy === 'HYBRID' && taxSummary.threshold_days !== undefined) {
-      runContext += ` (threshold ${taxSummary.threshold_days}d)`;
+  if (!empty) {
+    runContext = `${portfolio.name} · ${currency}`;
+    if (taxSummary.strategy) {
+      runContext += ` · ${taxSummary.strategy}`;
+      if (taxSummary.strategy === 'HYBRID' && taxSummary.threshold_days !== undefined) {
+        runContext += ` (threshold ${taxSummary.threshold_days}d)`;
+      }
     }
   }
 

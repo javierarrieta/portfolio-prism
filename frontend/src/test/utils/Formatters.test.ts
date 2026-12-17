@@ -112,6 +112,11 @@ describe('formatAmount', () => {
     expect(formatAmount(1234.5, 'ETH')).toBe('1,234.50')
   })
 
+  it('does not leave a separator gap after the minus sign on space-separated currencies', () => {
+    expect(formatAmount(1234.5, 'CHF')).toBe('1,234.50')
+    expect(formatAmount(-1234.5, 'CHF')).toBe('-1,234.50')
+  })
+
   it('survives a junk code and falls back to dollars for a blank one', () => {
     expect(formatAmount(1234.5, 'EURO')).toBe('1,234.50')
     expect(formatAmount(1234.5, '')).toBe('1,234.50')

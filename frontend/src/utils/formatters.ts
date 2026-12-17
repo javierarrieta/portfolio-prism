@@ -99,10 +99,10 @@ export const formatCurrencyCompact = (value: string | number | null | undefined,
  *
  * The printable statement prints the currency once in its run-context line, and repeating the
  * symbol in five columns on every row was width pressure behind the silent-clipping defect on
- * A4. The digits, grouping and minor units stay exactly those of `formatCurrency`: it is the
- * same `Intl` currency format with the `currency` part dropped, so JPY still prints 0 dp, EUR
- * 2 dp, and BTC/ETH up to 8. Use this only where the currency is stated nearby; a figure on
- * its own screen still needs `formatCurrency`.
+ * A4. The digits, grouping and minor units stay those of `formatCurrency`: the currency
+ * formatter's resolved fraction digits drive an `en-US` decimal format, so JPY still prints
+ * 0 dp, EUR 2 dp, and BTC/ETH up to 8. Use this only where the currency is stated nearby; a
+ * figure on its own screen still needs `formatCurrency`.
  */
 export const formatAmount = (value: string | number | null | undefined, currencyCode: string = 'USD'): string => {
   const v = toNumber(value);
@@ -116,12 +116,13 @@ export const formatAmount = (value: string | number | null | undefined, currency
   }
 
   try {
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: code })
-      .formatToParts(v)
-      .filter((part) => part.type !== 'currency')
-      .map((part) => part.value)
-      .join('')
-      .trim();
+    const { minimumFractionDigits, maximumFractionDigits } = new Intl.NumberFormat('en-US', {
+      style: 'currency', currency: code,
+    }).resolvedOptions();
+    return new Intl.NumberFormat('en-US', {
+      minimumFractionDigits,
+      maximumFractionDigits,
+    }).format(v);
   } catch {
     return new Intl.NumberFormat('en-US', {
       minimumFractionDigits: 2,
