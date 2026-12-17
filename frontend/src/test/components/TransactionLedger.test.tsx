@@ -83,4 +83,34 @@ describe('TransactionLedger', () => {
       [false, false, false, true, true, true, true, false],
     ])
   })
+
+  it('uses one quantity scale across the column while keeping money scales per currency', () => {
+    const mixedAssets: Asset[] = [
+      ...assets,
+      { id: 2, portfolio_id: 1, symbol: 'BTC', name: 'Bitcoin', asset_type: 'CRYPTO', currency: 'BTC', isin: null, transactions: [] },
+    ]
+    const mixedTxs: Transaction[] = [
+      { id: 20, asset_id: 1, type: 'BUY', quantity: 100, price: 100, fee: 1.5, date: '2024-01-01T00:00:00Z' },
+      { id: 21, asset_id: 2, type: 'BUY', quantity: 0.00000001, price: 60000, fee: 0.00000001, date: '2024-01-02T00:00:00Z' },
+    ]
+    render(
+      <TransactionLedger
+        transactions={mixedTxs}
+        assets={mixedAssets}
+        onDeleteTransaction={noop}
+        onSelectSell={vi.fn()}
+      />,
+    )
+    const cells = screen.getAllByRole('row').slice(1).map((row) =>
+      within(row).getAllByRole('cell').map((td) => td.textContent),
+    )
+    expect(cells[0][3]).toBe('100.00000000')
+    expect(cells[1][3]).toBe('0.00000001')
+    expect(cells[0][4]).toBe('$100.00')
+    expect(cells[0][5]).toBe('$1.50')
+    expect(cells[0][6]).toBe('$10,001.50')
+    expect(cells[1][4]).toBe('₿ 60,000.00')
+    expect(cells[1][5]).toBe('₿ 0.00000001')
+    expect(cells[1][6]).toBe('₿ 0.00060001')
+  })
 })

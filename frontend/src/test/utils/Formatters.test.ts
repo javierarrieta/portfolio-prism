@@ -96,6 +96,11 @@ describe('formatCurrency', () => {
     expect(formatCurrency(1234.5, '')).toBe('$1,234.50')
   })
 
+  it('keeps an unregistered four-letter code on the safe two-decimal fallback', () => {
+    expect(formatCurrency(0.0012, 'FOOB')).toBe('FOOB 0.00')
+    expect(formatCurrency(1234.5, 'EURO')).toBe('EURO 1,234.50')
+  })
+
   it('keeps crypto precision up to the satoshi without padding a whole number out', () => {
     // Up to 8, no fixed minimum. A fixed 8 was tried and rejected: eight is BTC's unit and
     // nobody else's (ETH is 18, SOL 9), and it printed a plain `1234.5` as `1,234.50000000`.
@@ -363,5 +368,14 @@ describe('a column scale handed to the money formatters', () => {
       .toBe('Ξ 123,456.123456789012')
     expect(formatAmount(value, 'ETH', moneyDigits('ETH', [value])))
       .toBe('123,456.123456789012')
+  })
+
+  it('keeps exact crypto strings past twelve digits while numeric input stays capped', () => {
+    const value = '1.000000000000000001'
+    expect(formatCurrency(value, 'ETH')).toBe('Ξ 1.000000000000000001')
+    expect(formatCurrency(value, 'ETH', moneyDigits('ETH', [value])))
+      .toBe('Ξ 1.000000000000000001')
+    expect(formatAmount(value, 'ETH')).toBe('1.000000000000000001')
+    expect(formatCurrency(1, 'ETH', 18)).toBe('Ξ 1.000000000000')
   })
 })

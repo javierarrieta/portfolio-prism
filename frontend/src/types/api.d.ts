@@ -552,7 +552,7 @@ export interface components {
        * @description Split-adjusted, in the portfolio's **base** currency — converted at the buy's own
        * date. NOT `asset_currency`: `DatedLot.buy_price` and `LotMatch.buy_price` are both
        * `tx_price * get_rate(asset, base, buy_date)`, and the frontend already renders
-       * `LotMatch.buy_price` with the base currency (`SellPnlModal.tsx:255`). The sell-side
+       * `LotMatch.buy_price` with the base currency (`SellPnlModal.tsx:272`). The sell-side
        * price on the same row IS asset currency, so the two columns must not share a label.
        */
       buy_price?: string | null;

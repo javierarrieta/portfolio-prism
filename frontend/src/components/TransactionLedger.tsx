@@ -45,6 +45,10 @@ export default function TransactionLedger({ transactions, assets, onDeleteTransa
   const priceDigits = digitsByCurrency((r) => r.price);
   const feeDigits = digitsByCurrency((r) => r.fee);
   const totalDigits = digitsByCurrency((r) => r.total);
+  // Unlike money, the Quantity column is one unit-count column across every asset, so it takes
+  // one scale from all rows rather than a scale per currency. A high-precision crypto holding
+  // therefore widens ordinary share counts in the same column; that is the intended
+  // column-scale trade, and money stays keyed by currency above.
   const quantityScale = columnScale(rows.map((r) => r.tx.quantity));
 
   return (

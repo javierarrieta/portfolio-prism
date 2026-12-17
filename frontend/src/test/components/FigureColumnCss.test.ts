@@ -32,9 +32,10 @@ describe('.data-table .num', () => {
   it('applies to the header as well as the body', () => {
     // A right-aligned figure under a left-aligned heading is the half-fix: the heading is
     // what the reader scans to find the column in the first place. The rule is on the
-    // descendant, not on `td`, so both are covered -- pinned here because `th` is the half
-    // an author editing one cell at a time forgets.
-    expect(declarations).not.toMatch(/\.data-table\s+td\.num/);
-    expect(declarations).toMatch(/\.data-table\s+\.num\s*\{[^}]*text-align:\s*right/);
+    // descendant, not on `td` or `th`, so both are covered -- pinned here because that is
+    // the half an author editing one cell at a time forgets. Test 1 above pins the two
+    // declarations; this one pins the selector scope.
+    expect(declarations).toMatch(/\.data-table\s+\.num\s*\{/);
+    expect(declarations).not.toMatch(/\.data-table\s+(?:td|th)\.num\b/);
   });
 });

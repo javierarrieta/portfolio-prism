@@ -271,7 +271,7 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
 
                       The CSV keeps the raw RFC3339 token (`report_csv.rs:148`, `:160`), so the
                       screen and the file print two strings for one field. That is the display
-                      contract the report payload already states (`types.ts:159-168`): the file is
+                      contract the report payload already states (`types.ts:160-170`): the file is
                       the artifact and the screen quantises. What has to agree is the *day*, and it
                       does -- both take it from the payload's own UTC token, and neither re-derives
                       it in the browser's zone. */}

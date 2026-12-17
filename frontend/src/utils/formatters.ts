@@ -278,9 +278,11 @@ export const formatCurrencyCompact = (value: string | number | null | undefined,
  * symbol in five columns on every row was width pressure behind the silent-clipping defect on
  * A4. The digits, grouping and minor units stay those of `formatCurrency`: the currency
  * formatter's resolved fraction digits drive an `en-US` decimal format, so JPY still prints
- * 0 dp, EUR 2 dp, and crypto up to its unit precision. Use this only where the currency is stated nearby; a
- * figure on its own screen still needs `formatCurrency`. `digits` behaves as it does there:
- * a column scale for crypto, ignored for an ISO currency whose minor units are a fact.
+ * 0 dp, EUR 2 dp, and crypto exact strings up to the unit's precision (numeric values are
+ * capped at the API's 12 decimal places). Use this only where the currency is stated
+ * nearby; a figure on its own screen still needs `formatCurrency`. `digits` behaves as it
+ * does there: a column scale for crypto, ignored for an ISO currency whose minor units are
+ * a fact.
  */
 export const formatAmount = (
   value: string | number | null | undefined,
@@ -293,7 +295,7 @@ export const formatAmount = (
   const unit = cryptoUnit(code);
   if (unit) {
     // Up to the unit's precision (capped at `MAX_DECIMAL_SCALE` for numeric inputs -- see
-    // `numericCryptoDigits`), no fixed minimum -- see `formatCurrency`. A fixed scale here
+    // `numericCryptoDigits`), minimum 2 -- see `formatCurrency`. A fixed scale here
     // would pad a whole-number holding out to eight zeros.
     const scale = digits === undefined ? undefined : Math.min(Math.max(digits, 0), unit.decimals);
     const exact = typeof value === 'string'

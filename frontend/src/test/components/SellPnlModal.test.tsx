@@ -310,6 +310,9 @@ describe('SellPnlModal', () => {
       'Buy date=left', 'Buy price=right', 'Qty from lot=right', 'Cost basis=right',
       'Proceeds=right', 'P&L=right', 'Held=left',
     ])
+    const cells = within(screen.getByRole('table')).getAllByRole('row')[1].querySelectorAll('td')
+    expect(Array.from(cells).map((td) => td.classList.contains('num')))
+      .toEqual([false, true, true, true, true, true, false])
   })
 
   it('places every lot figure under its own heading', async () => {
