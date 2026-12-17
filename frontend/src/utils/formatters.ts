@@ -30,7 +30,14 @@ export const formatCurrency = (value: string | number | null | undefined, curren
   const code = orUsd(currencyCode);
 
   if (CRYPTO_SYMBOLS[code]) {
-    return `${CRYPTO_SYMBOLS[code]} ${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 })}`;
+    // Up to 8, and no fixed minimum. Eight is the satoshi, so nothing is rounded away; a
+    // fixed minimum of 8 was tried and rejected -- it is BTC's unit and nobody else's (ETH
+    // is 18, SOL 9), and it printed a plain `1,234.5` as `1,234.50000000`.
+    //
+    // 'en-US' is named rather than inherited, for the reason `formatQuantity` gives: left to
+    // the browser, a German reader's grouping separator is a full stop and the figure reads
+    // differently in every window. The non-crypto path below already names it.
+    return `${CRYPTO_SYMBOLS[code]} ${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 8 })}`;
   }
 
   try {
@@ -39,7 +46,7 @@ export const formatCurrency = (value: string | number | null | undefined, curren
       currency: code,
     }).format(v);
   } catch {
-    return `${code} ${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    return `${code} ${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
 };
 
@@ -109,6 +116,8 @@ export const formatAmount = (value: string | number | null | undefined, currency
   const code = orUsd(currencyCode);
 
   if (CRYPTO_SYMBOLS[code]) {
+    // Up to 8, no fixed minimum -- see `formatCurrency`. A fixed scale here would pad a
+    // whole-number holding out to eight zeros.
     return new Intl.NumberFormat('en-US', {
       minimumFractionDigits: 2,
       maximumFractionDigits: 8,

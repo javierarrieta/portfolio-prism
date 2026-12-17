@@ -148,6 +148,9 @@ describe('StagedBatchesPanel', () => {
     expect(cells[3].textContent).toBe('assumed')
     expect(cells[4].textContent).toBe('3')
     expect(cells[5].textContent).toBe('82.34 – 91.00')
+    // The payload sent '1.5' and '4.0'; the column shows '1.50 – 4.00'. Padded, not rounded
+    // -- see the test below for the case padding must not touch.
+    expect(cells[6].textContent).toBe('1.50 – 4.00')
     expect(cells[7].textContent).toBe('1.20')
     expect(cells[8].textContent).toBe('2024-03-01 / 2024-06-11')
 
@@ -272,6 +275,38 @@ describe('StagedBatchesPanel', () => {
     const notice = await screen.findByTestId('staged-notice')
     expect(notice.textContent).toContain('expired')
     expect(notice.textContent).not.toContain('Someone else acted on it first')
+  })
+
+  it('pads the payload decimals to two digits and never rounds one that carries more', async () => {
+    // This preview shows the broker's own strings, and what is on screen is what the batch
+    // will store. So a ragged column can only be padded, never rounded: `82.3456` keeps all
+    // four digits, `4.000` keeps its own trailing precision, and a value the helper cannot
+    // parse is shown exactly as it arrived rather than turned into a dash.
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/staged-batches')) return jsonResponse([STAGED])
+      if (url.includes('/staged-batches/')) {
+        return jsonResponse({
+          ...PREVIEW,
+          assets: [{
+            ...PREVIEW.assets[0],
+            money: {
+              quantity_min: '1', quantity_max: '4.000',
+              price_min: '82.3456', price_max: '91', fee_max: 'n/a',
+            },
+          }],
+        })
+      }
+      return jsonResponse({})
+    })
+    render(<StagedBatchesPanel />)
+    const row = await screen.findByTestId(`staged-row-${HANDLE}`)
+    fireEvent.click(row.querySelector('button')!)
+    const asset = await screen.findByTestId('staged-asset-0')
+    const cells = within(asset).getAllByRole('cell')
+    expect(cells[5].textContent).toBe('82.3456 – 91.00')
+    expect(cells[6].textContent).toBe('1.00 – 4.000')
+    expect(cells[7].textContent).toBe('n/a')
   })
 
   it('right-aligns the counts and the money ranges, and leaves the text alone', async () => {

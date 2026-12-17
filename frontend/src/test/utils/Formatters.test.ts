@@ -94,6 +94,14 @@ describe('formatCurrency', () => {
   it('falls back to dollars on a blank code, same as the compact form', () => {
     expect(formatCurrency(1234.5, '')).toBe('$1,234.50')
   })
+
+  it('keeps crypto precision up to the satoshi without padding a whole number out', () => {
+    // Up to 8, no fixed minimum. A fixed 8 was tried and rejected: eight is BTC's unit and
+    // nobody else's (ETH is 18, SOL 9), and it printed a plain `1234.5` as `1,234.50000000`.
+    // What the column needs is a scale chosen from its own rows, not one baked in here.
+    expect(formatCurrency(0.0012, 'BTC')).toBe('₿ 0.0012')
+    expect(formatCurrency(1234.5, 'ETH')).toBe('Ξ 1,234.50')
+  })
 })
 
 describe('formatAmount', () => {
