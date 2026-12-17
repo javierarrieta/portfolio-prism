@@ -1,8 +1,9 @@
 import type { TaxReport } from '../../types'
 
 /**
- * Two payloads, shared by the component tests, the App tests and the MSW branch, so every
- * surface describes a report the server can actually emit — apart from one deliberate
+ * Three payloads, shared by the component tests, the App tests and the MSW branch (the
+ * unmatched one is read by the component test alone), so every surface describes a report
+ * the server can actually emit — apart from one deliberate
  * exception, the totals-versus-rows disagreement described at the end of this comment,
  * which exists only to catch a renderer that adds rows up and is not a server payload:
  *
@@ -14,6 +15,11 @@ import type { TaxReport } from '../../types'
  *   produce, which is what allowed the default rendering to go untested.
  * - `REPORT_WITH_OPEN_LOTS_FIXTURE` is the same report after asking for `OPEN_LOT`: the
  *   mark, its provenance and the open-lot row are present.
+ * - `REPORT_WITH_UNMATCHED_FIXTURE` is the realized-only report plus the tail of a second
+ *   sell that no buy lot covers. It is the only payload with an `UNMATCHED` row, and it is
+ *   shaped exactly as `ReportRow::unmatched` emits one (`schemas.rs:702-712`): the sell's
+ *   identity and quantities, its computed money allocations null, and every buy-lot cell
+ *   null because there is no lot to name.
  *
  * Totals that deliberately disagree with the rows: `lot_pnl` sums to 2400.00 while
  * `realized_in_window` says 1234.56. A renderer that adds rows up shows 2400.00 and the
@@ -97,6 +103,33 @@ export const REPORT_WITH_OPEN_LOTS_FIXTURE: TaxReport = {
       lot_cost_basis: null, lot_proceeds: null, lot_pnl: null,
       holding_days: null, term: null, original_qty: '100.0', remaining_qty: '20.0',
       market_value: '2500.0', unrealized_gain_loss: '500.0', unrealized_roi: '0.25',
+    },
+  ],
+}
+
+/**
+ * The realized-only report with a sell whose quantity no buy lot covers.
+ *
+ * A second sell (30 units, transaction 4) with `matched_qty: 0` and `unmatched_qty: 30`:
+ * the shape `ReportRow::unmatched` produces for shares held before the ledger began. The
+ * money allocations stay null rather than zero, because there is no matched quantity for
+ * them to describe -- a zero would read as a realized figure of nothing.
+ */
+export const REPORT_WITH_UNMATCHED_FIXTURE: TaxReport = {
+  ...REPORT_FIXTURE,
+  rows: [
+    REPORT_FIXTURE.rows[0],
+    {
+      row_type: 'UNMATCHED', asset_id: 1, symbol: 'AAPL', asset_type: 'STOCK', asset_currency: 'USD',
+      price_date_used: null, fx_rate_date_used: null, price_source: null,
+      sell_transaction_id: 4, sell_date: '2024-06-10T00:00:00Z', sold_qty: '30.0',
+      sell_price: '140.0', sell_fee: '0.0', proceeds: null, cost_basis: null,
+      realized_pnl: null, matched_qty: '0.0', unmatched_qty: '30.0',
+      buy_transaction_id: null, buy_date: null, buy_price: null, unit_cost: null,
+      lot_matched_qty: null, lot_qty_before_match: null, lot_cost_basis: null,
+      lot_proceeds: null, lot_pnl: null, holding_days: null, term: null,
+      original_qty: null, remaining_qty: null, market_value: null,
+      unrealized_gain_loss: null, unrealized_roi: null,
     },
   ],
 }

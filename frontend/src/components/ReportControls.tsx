@@ -258,7 +258,14 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
                   <td>{row.row_type}</td>
                   {/* Date-only via `formatDate`: the payload sends a timestamp at UTC midnight,
                       whose time part is noise in a tax-date column and whose local-zone rendering
-                      would shift the day. */}
+                      would shift the day.
+
+                      The CSV keeps the raw RFC3339 token (`report_csv.rs:148`, `:160`), so the
+                      screen and the file print two strings for one field. That is the display
+                      contract the report payload already states (`types.ts:159-168`): the file is
+                      the artifact and the screen quantises. What has to agree is the *day*, and it
+                      does -- both take it from the payload's own UTC token, and neither re-derives
+                      it in the browser's zone. */}
                   <td>{formatDate(c.sellDate)}</td>
                   <td>{formatDate(c.buyDate)}</td>
                   <td>{c.qty ?? '—'}</td>
