@@ -348,7 +348,7 @@ export default function CsvImportModal({ portfolioId, assets, onClose, onImportC
 
   return (
     <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 100 }}>
-      <div className="glass-card" style={{ padding: '32px', width: '600px', maxHeight: '80vh', overflowY: 'auto', background: '#121929' }}>
+      <div className="glass-card modal-card" style={{ width: '600px', maxHeight: '80vh', background: '#121929' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
           <h3 style={{ margin: 0 }}>Import Transactions from CSV</h3>
           <button onClick={onClose} style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', padding: '4px' }}>

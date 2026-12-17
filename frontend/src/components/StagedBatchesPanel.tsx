@@ -295,7 +295,8 @@ export default function StagedBatchesPanel() {
           <Inbox size={14} /> Nothing is waiting.
         </p>
       ) : (
-        <table className="data-table">
+        <div className="data-table-container">
+          <table className="data-table">
           <thead>
             <tr>
               <th>Staged</th>
@@ -332,7 +333,8 @@ export default function StagedBatchesPanel() {
               </tr>
             ))}
           </tbody>
-        </table>
+          </table>
+        </div>
       )}
 
       {selected && (

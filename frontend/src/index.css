@@ -1275,10 +1275,264 @@ button, input, select, textarea {
     color: var(--text-muted);
   }
 
+  /* The statement table is wider than a 375px screen even after the currency symbols are
+     removed from its cells. Scroll it inside its own box on screen; print.css leaves it
+     visible on paper, where it must fit the page box. */
+  .statement-table-container {
+    overflow-x: auto;
+    margin-bottom: 0;
+  }
+
   /* The Print control is a sibling of the statement inside `.main-content` — it has to be,
      because print.css's hide rule keeps only `[data-print="statement"]` and a wrapper would
      be hidden with it (see App.tsx). With no margin of its own it sat on the heading under it. */
   .statement-print {
     margin-bottom: 24px;
+  }
+}
+
+/* ==== Responsive layout ====
+ *
+ * Exactly two breakpoints, defined once here and nowhere else in this file:
+ *   wide:   min-width 1024px
+ *   narrow: max-width 767px
+ *
+ * The screenshot target is 375px. The narrow block turns the 260px/64px sidebar track into
+ * a wrapped top nav, removes the fixed desktop padding, and gives tables, dialogs and form
+ * controls a container that shrinks instead of pushing the page wider. Everything is
+ * screen-scoped: print.css remains the only authority for paper, including the statement's
+ * 656px print box.
+ */
+
+/* The Dashboard and Analytics two-column layouts live here rather than inline so the
+   breakpoint can change their columns without an inline style winning. They stack by
+   default and only become two columns at the wide breakpoint. */
+.tax-strategy-box {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  max-width: 100%;
+  padding: 12px 20px;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.dashboard-charts,
+.analytics-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.dashboard-charts > *,
+.analytics-grid > * {
+  min-width: 0;
+}
+
+.dashboard-charts {
+  margin-bottom: 32px;
+}
+
+.detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.modal-card {
+  padding: 32px;
+  max-width: calc(100vw - 32px);
+  max-height: 90vh;
+  overflow-y: auto;
+  overflow-x: auto;
+}
+
+.modal-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+@media screen and (min-width: 1024px) {
+  .dashboard-charts {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    gap: 24px;
+  }
+
+  .analytics-grid {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    gap: 24px;
+  }
+}
+
+@media screen and (max-width: 767px) {
+  .app-container,
+  .app-container--nav-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+  }
+
+  .sidebar,
+  .app-container--nav-collapsed .sidebar {
+    position: static;
+    height: auto;
+    padding: 16px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  .sidebar-head,
+  .app-container--nav-collapsed .sidebar-head {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+
+  .brand {
+    margin-bottom: 0;
+  }
+
+  .nav-toggle {
+    display: none;
+  }
+
+  .nav-menu {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex-grow: 0;
+  }
+
+  .nav-item,
+  .app-container--nav-collapsed .nav-item {
+    flex: 1 1 140px;
+    min-width: 0;
+    justify-content: flex-start;
+    padding: 10px 12px;
+  }
+
+  .nav-item svg {
+    flex-shrink: 0;
+  }
+
+  /* The narrow layout always shows the labels, even if the collapsed preference was stored
+     on a desktop viewport. The toggle is hidden above, so there is no half-collapsed state
+     to walk into; the rail button becomes a normal full-width control that expands it. */
+  .nav-label,
+  .app-container--nav-collapsed .nav-label {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    overflow: visible;
+    clip: auto;
+    clip-path: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .switcher-rail-btn {
+    justify-content: flex-start;
+    gap: 12px;
+    padding: 10px 16px;
+    text-align: left;
+  }
+
+  .main-content,
+  .app-container--nav-collapsed .main-content {
+    min-width: 0;
+    max-width: none;
+    padding: 20px 16px 32px;
+  }
+
+  .header-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+
+  .header-row > div {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .header-row > div:last-child {
+    flex-wrap: wrap;
+  }
+
+  .header-title-name {
+    font-size: 1.5rem;
+    overflow-wrap: anywhere;
+  }
+
+  .metrics-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+
+  .metrics-grid > * {
+    min-width: 0;
+  }
+
+  .metric-card {
+    padding: 20px;
+  }
+
+  .metric-value {
+    font-size: 1.5rem;
+    overflow-wrap: anywhere;
+  }
+
+  .panel-card {
+    padding: 20px 16px;
+  }
+
+  .chart-card {
+    padding: 16px;
+  }
+
+  .tax-strategy-box {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .form-control {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .btn {
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  .statement-headline {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    margin: 16px 0;
+  }
+
+  .statement-headline strong {
+    overflow-wrap: anywhere;
+  }
+
+  .detail-actions {
+    margin-bottom: 16px;
+  }
+
+  .modal-card {
+    padding: 20px 16px;
+    max-width: calc(100vw - 32px);
+  }
+
+  .modal-form-grid {
+    grid-template-columns: 1fr;
+    gap: 0;
   }
 }

@@ -71,6 +71,7 @@ export default function PortfolioStatement(
             </div>
           </div>
 
+          <div className="statement-table-container">
           <table className="data-table statement-table" data-testid="holdings">
             <thead>
               <tr>
@@ -119,6 +120,7 @@ export default function PortfolioStatement(
               </tr>
             </tfoot>
           </table>
+          </div>
 
           <footer>
             <p data-testid="rounding-note">

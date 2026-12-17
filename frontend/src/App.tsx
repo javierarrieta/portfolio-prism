@@ -996,7 +996,7 @@ export default function App() {
       {/* NEW PORTFOLIO MODAL */}
       {showNewPortfolioModal && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 100 }}>
-          <div className="glass-card" style={{ padding: '32px', width: '450px', background: '#121929' }}>
+          <div className="glass-card modal-card" style={{ width: '450px', background: '#121929' }}>
             <h3 style={{ marginBottom: '20px' }}>Create New Portfolio</h3>
             <form onSubmit={handleCreatePortfolio}>
               <div className="form-group">
