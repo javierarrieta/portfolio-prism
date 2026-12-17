@@ -1,3 +1,4 @@
+import { formatDate } from '../utils/dates';
 import { formatCurrency } from '../utils/formatters';
 import { quarterPresets, isoDate } from '../utils/reportWindow';
 import type { ReportWindow } from '../utils/reportWindow';
@@ -157,13 +158,14 @@ function cells(row: ReportRow) {
   switch (row.row_type) {
     case 'SOLD_LOT':
       // The per-lot figures. `realized_pnl` is that sell's whole P&L and repeats on every lot
-      // row of the sell, so it is deliberately not the number in this cell.
-      return { date: row.sell_date, qty: row.lot_matched_qty, value: row.lot_proceeds, gain: row.lot_pnl };
+      // row of the sell, so it is deliberately not the number in this cell. Both dates are
+      // shown: the sale's date and the purchase date of the lot it consumed.
+      return { sellDate: row.sell_date, buyDate: row.buy_date, qty: row.lot_matched_qty, value: row.lot_proceeds, gain: row.lot_pnl };
     case 'OPEN_LOT':
-      return { date: row.buy_date, qty: row.remaining_qty, value: row.market_value, gain: row.unrealized_gain_loss };
+      return { sellDate: null, buyDate: row.buy_date, qty: row.remaining_qty, value: row.market_value, gain: row.unrealized_gain_loss };
     case 'UNMATCHED':
       // No money exists for this row, and an em dash is what the null means.
-      return { date: row.sell_date, qty: row.unmatched_qty, value: null, gain: null };
+      return { sellDate: row.sell_date, buyDate: null, qty: row.unmatched_qty, value: null, gain: null };
   }
 }
 
@@ -243,7 +245,7 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
         <table className="data-table">
           <thead>
             <tr>
-              <th>Symbol</th><th>Kind</th><th>Date</th><th>Quantity</th>
+              <th>Symbol</th><th>Kind</th><th>Sell Date</th><th>Buy Date</th><th>Quantity</th>
               <th>Value</th><th>Gain/Loss</th>{showsOpenLots && <th>Price as of</th>}
             </tr>
           </thead>
@@ -254,9 +256,18 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
                 <tr key={`${row.row_type}-${row.symbol}-${i}`}>
                   <td>{row.symbol}</td>
                   <td>{row.row_type}</td>
-                  {/* The payload's own token, not a re-derived local date: the CSV writes the
-                      same string, so the screen and the file agree on the day. */}
-                  <td>{c.date ?? '—'}</td>
+                  {/* Date-only via `formatDate`: the payload sends a timestamp at UTC midnight,
+                      whose time part is noise in a tax-date column and whose local-zone rendering
+                      would shift the day.
+
+                      The CSV keeps the raw RFC3339 token (`report_csv.rs:148`, `:160`), so the
+                      screen and the file print two strings for one field. That is the display
+                      contract the report payload already states (`types.ts:159-168`): the file is
+                      the artifact and the screen quantises. What has to agree is the *day*, and it
+                      does -- both take it from the payload's own UTC token, and neither re-derives
+                      it in the browser's zone. */}
+                  <td>{formatDate(c.sellDate)}</td>
+                  <td>{formatDate(c.buyDate)}</td>
                   <td>{c.qty ?? '—'}</td>
                   {/* A null money cell is an em dash, never a formatted zero. */}
                   {/* `== null`, not `=== null`: a key that is absent entirely must read as unknown, not as a formatted zero. */}

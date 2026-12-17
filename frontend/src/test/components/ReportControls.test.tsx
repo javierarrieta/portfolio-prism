@@ -1,9 +1,9 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ReportControls, { TaxReportTable } from '../../components/ReportControls'
 import { currentYearToDate, buildReportQuery, isoDate } from '../../utils/reportWindow'
-import { REPORT_FIXTURE, REPORT_WITH_OPEN_LOTS_FIXTURE } from '../mocks/reportFixture'
+import { REPORT_FIXTURE, REPORT_WITH_OPEN_LOTS_FIXTURE, REPORT_WITH_UNMATCHED_FIXTURE } from '../mocks/reportFixture'
 import type { ReportErrorBody } from '../../types'
 
 const window2024 = { from: '2024-01-01', to: '2024-06-30' }
@@ -193,6 +193,22 @@ describe('ReportControls', () => {
 })
 
 describe('TaxReportTable', () => {
+  /**
+   * The cell under a named column header, resolved by header text rather than by position.
+   *
+   * The rule the browser smoke already follows (`e2e/sell-pnl.smoke.mjs:126-128`): a
+   * hardcoded cell index silently reads the wrong column the moment anyone inserts one, and
+   * the failure then names a date while showing a quantity -- which points nowhere near the
+   * insertion that caused it.
+   */
+  const cellUnder = (row: HTMLElement, header: string) => {
+    const headers = screen.getAllByRole('columnheader').map((th) => th.textContent?.trim())
+    const index = headers.indexOf(header)
+    expect(index, `no "${header}" column among ${JSON.stringify(headers)}`).toBeGreaterThanOrEqual(0)
+    return within(row).getAllByRole('cell')[index]
+  }
+
+
   it('prints the payload totals and never a sum of the rows', () => {
     // Review Focus 2. The rows' `lot_pnl` sums to 2400.00 and the payload's total is
     // 1234.56; the screen must show the server's figure.
@@ -278,6 +294,39 @@ describe('TaxReportTable', () => {
     expect(screen.getByTestId('report-context')).toHaveTextContent('2024-01-01')
     expect(screen.getByTestId('report-context')).toHaveTextContent('2024-06-30')
     expect(screen.getByTestId('row-0-price-date')).toHaveTextContent('2024-06-28')
+  })
+
+  it('shows the lot purchase date beside the sale date, without a time part', () => {
+    render(<TaxReportTable report={REPORT_FIXTURE} />)
+    expect(screen.getByRole('columnheader', { name: 'Sell Date' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Buy Date' })).toBeInTheDocument()
+    const soldLotRow = screen.getAllByRole('row')[1]
+    expect(cellUnder(soldLotRow, 'Sell Date')).toHaveTextContent('2024-05-01')
+    expect(cellUnder(soldLotRow, 'Buy Date')).toHaveTextContent('2024-01-01')
+    expect(soldLotRow).not.toHaveTextContent('T00:00:00Z')
+  })
+
+  it('leaves the sale date empty on an open lot and keeps its buy date date-only', () => {
+    render(<TaxReportTable report={REPORT_WITH_OPEN_LOTS_FIXTURE} />)
+    const openLotRow = screen.getAllByRole('row')[2]
+    expect(cellUnder(openLotRow, 'Sell Date')).toHaveTextContent('—')
+    expect(cellUnder(openLotRow, 'Buy Date')).toHaveTextContent('2024-01-01')
+    expect(openLotRow).not.toHaveTextContent('T00:00:00Z')
+  })
+
+  it('shows an unmatched row\'s sale date and an em dash where its buy date would be', () => {
+    // The row that most needs the empty buy date: quantity left the portfolio and no lot
+    // covers it, so there is no purchase to name. A blank cell would read as data the
+    // renderer failed to fill; the em dash is the payload's own null, and it is what says
+    // the absence is the fact rather than a gap. Same rule as the money cells beside it.
+    render(<TaxReportTable report={REPORT_WITH_UNMATCHED_FIXTURE} />)
+    const unmatchedRow = screen.getAllByRole('row')[2]
+    expect(within(unmatchedRow).getByText('UNMATCHED')).toBeInTheDocument()
+    expect(cellUnder(unmatchedRow, 'Sell Date')).toHaveTextContent('2024-06-10')
+    expect(cellUnder(unmatchedRow, 'Buy Date')).toHaveTextContent('—')
+    expect(cellUnder(unmatchedRow, 'Value')).toHaveTextContent('—')
+    expect(cellUnder(unmatchedRow, 'Gain/Loss')).toHaveTextContent('—')
+    expect(unmatchedRow).not.toHaveTextContent('T00:00:00Z')
   })
 })
 
