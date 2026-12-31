@@ -28,7 +28,7 @@ Tax reports also need to show where each transaction or lot originally came from
 
 - `assets.portfolio_id` is the asset's current portfolio. `transactions.asset_id` is the only current link from a transaction to a portfolio.
 - `uq_assets_portfolio_symbol` enforces uniqueness on `(portfolio_id, upper(symbol))`.
-- `uq_split_asset_date` permits at most one `SPLIT` per asset per UTC calendar day.
+- `uq_split_asset_date` permits at most one `SPLIT` per asset per UTC calendar day, where a split row is matched by `upper(btrim(type)) = 'SPLIT'`.
 - `asset_prices`, `asset_pricing_identity`, and `split_sync` are keyed by `asset_id`. The first two cascade when an asset is deleted; `split_sync` must be deleted explicitly first.
 - ISIN is not unique in the database, so multiple destination matches must be refused.
 - Backup bundles currently use bundle-local portfolio and asset references, not database IDs. Restore allocates new portfolio IDs.
@@ -59,7 +59,7 @@ For a single candidate:
 - If both ISINs are present, they must match. If only one ISIN is present, refuse as ambiguous. If both ISINs are absent, the uppercased symbol must match.
 - If the same symbol has different non-empty ISINs or incompatible venues, refuse rather than combining different instruments.
 - For a merge, normalized asset currency codes must match. Different asset currencies refuse as conflicting: the survivor's currency cannot safely reinterpret the losing asset's transaction values without rewriting them.
-- For a merge, the effective split-sync provider symbol must be identical for both assets (the resolved `provider_symbol`, otherwise the asset label fallback). Different provider symbols refuse as ambiguous, because the surviving identity is retained and a later sync cannot be guaranteed to cover both histories. This check uses stored identity state and makes no provider call.
+- For a merge, the effective split-sync provider symbol must be identical for both assets (the resolved `provider_symbol`, otherwise the asset label fallback). Different provider symbols refuse as ambiguous, because the surviving identity is retained and a later sync cannot be guaranteed to cover both histories. This check uses stored identity state and makes no provider call. Read that state inside the move transaction; a database read failure aborts the move and must not degrade to label fallback the way report-oriented helpers do.
 
 Thus a same-ISIN pair with exactly one missing venue is a candidate and is refused as ambiguous, even when the symbols differ. Different known venues with different symbols are not ISIN candidates and remain distinct assets; if the symbols also match, the symbol candidate is refused.
 
@@ -75,8 +75,8 @@ Thus a same-ISIN pair with exactly one missing venue is a candidate and is refus
 ### 5.3 Transactions and splits
 
 - Every BUY and SELL row from the losing asset is reassigned to the survivor with its ID, type, quantity, price, fee, date, and provenance unchanged.
-- A non-duplicate SPLIT from the losing asset is reassigned in the same way.
-- Two split rows are duplicates only when they have the same UTC timestamp, equal numeric quantity and price values (the two split-ratio components), and equal numeric fees. Compare numbers, not their text spellings. This deliberately requires the same timestamp: choosing one of two different same-day timestamps can change same-day lot ordering. Provenance does not make two identical split events distinct.
+- A non-duplicate SPLIT (identified by `upper(btrim(type)) = 'SPLIT'`, the same predicate as `uq_split_asset_date`) from the losing asset is reassigned in the same way.
+- Two split rows (both matching `upper(btrim(type)) = 'SPLIT'`) are duplicates only when they have the same UTC timestamp, equal numeric quantity and price values (the two split-ratio components), and equal numeric fees. Compare numbers, not their text spellings. This deliberately requires the same timestamp: choosing one of two different same-day timestamps can change same-day lot ordering. Provenance does not make two identical split events distinct.
 - For a duplicate pair, keep the surviving asset's split row and its original provenance. Remove the losing duplicate row and its provenance. This is the explicit exception to retaining every transaction row.
 - If only one asset has a split on a day, that row moves with its original provenance.
 - If same-day split rows are not exact duplicates under the rule above, including when their timestamps differ, refuse the merge rather than guessing which event or ordering to use.
@@ -85,11 +85,11 @@ Thus a same-ISIN pair with exactly one missing venue is a candidate and is refus
 
 ### 6.1 Storage and write rules
 
-Add `transactions.provenance_portfolio_id` as a `BIGINT` column. The migration adds it nullable, backfills it, then sets it `NOT NULL` and adds an index and an `ON DELETE RESTRICT` foreign key to `portfolios(id)`.
+Add `transactions.provenance_portfolio_id` as a `BIGINT` column. The migration adds it nullable, backfills it, then sets it `NOT NULL` and adds an index and an `ON DELETE RESTRICT` foreign key to `portfolios(id)`. `ON DELETE RESTRICT` is deliberate: the constraint is not deferrable, it refuses immediately, and the route precheck plus constraint-name mapping in §11 provides the client-facing error. The exact foreign-key inventory test in §14 must be updated for the new constraint.
 
 The migration backfills each existing transaction from its asset's current `portfolio_id`. The backfill does not rewrite the asset, transaction values, or provenance of any other row.
 
-For non-restore writes, including HTTP transaction creation, staged import, and split synchronization, derive provenance from the asset's current portfolio inside the write path. The provenance portfolio must belong to the same user as the asset; enforce this in every write path and in backup validation. Clients do not supply or edit provenance. Provenance is immutable after creation.
+For non-restore writes, including HTTP transaction creation, staged import, and split synchronization, derive provenance from the asset's current portfolio inside the write path; because the provenance portfolio is the asset's current portfolio, its owner matches the asset's owner by construction. Clients do not supply or edit provenance. Provenance is immutable after creation. In backup validation, only check that `provenance_portfolio_ref` names a `BundlePortfolio` ref in the same bundle; every restored portfolio is inserted for the restoring user, so same-user provenance holds structurally.
 
 A move or merge never rewrites `provenance_portfolio_id`. In particular, reassigned BUY and SELL rows retain the portfolio where they originally came from even when their `asset_id` changes.
 
@@ -129,11 +129,13 @@ A successful `200` response contains:
 - `transactions_reassigned`: the number of losing-asset transaction rows whose `asset_id` changed during a merge; zero for a simple reparent
 - `duplicate_splits_removed`: the number of duplicate split rows removed
 
+Every non-2xx response from the move route uses the existing `ApiError` JSON shape `{ "error": "<stable_code>", "detail": "...", "transactions"?: N }` (the same shape as asset delete), including access-layer `404`s mapped by the handler. Define stable codes that distinguish invalid body or `collision_survivor` (`422`), same portfolio after authorization (`400`), missing or inaccessible source/destination (`404`), ambiguous or conflicting identity, split conflict, or changed collision set/concurrent unsafe change (`409`), retryable lock/interruption (`503`), and other database failure (`500`). Document every error response in OpenAPI. Because the `503` response must carry both an `ApiError` body and `Retry-After: 2`, the route needs a header-carrying private-field `Responder` like `BackupError`; Rocket's `(Status, Json<...>)` tuple cannot carry headers.
+
 ### 7.2 Transaction flow
 
 1. Use `AuthedUser`, `require_asset_in` for the source asset/path, and `require` for the destination, all at `Access::Owner`. Missing or inaccessible resources return `404`.
 2. Begin one Postgres transaction.
-3. Lock the source and destination portfolio rows in ascending portfolio-ID order, then lock every asset row in those two portfolios in ascending asset-ID order. Use the same order for every move so opposite-direction requests cannot deadlock.
+3. Lock the source and destination portfolio rows in ascending portfolio-ID order, then lock every asset row in those two portfolios in ascending asset-ID order. Use the same order for every move so opposite-direction moves cannot deadlock; concurrent transaction inserts (which take foreign-key row locks) and replace restore may still contend and surface as the retryable `503` in §8. Locking every asset in both portfolios also blocks transaction creation on unrelated holdings in those portfolios until the move commits; those writers wait and may receive that retryable `503`.
 4. Re-read the assets after locking. Revalidate ownership, the source asset's portfolio, and the collision set.
 5. Perform the reparent or merge using the rules in §5. Deduplicate splits before reassigning transactions, delete the losing asset's split-sync row before the asset, delete the survivor's split-sync row on a merge, and reparent a source survivor only after the destination collision row is removed.
 6. Commit once. Any validation error, constraint violation, or database failure rolls back everything.
@@ -148,18 +150,20 @@ Register the handler in Rocket and the OpenAPI document. Mount it under `/api/po
 | `404` | Source asset, source portfolio, or destination portfolio is missing or inaccessible. |
 | `409` | Identity is ambiguous or conflicting, split rows conflict, the collision set changed, or another concurrent change makes the request unsafe. |
 | `422` | The JSON body or `collision_survivor` value is invalid. |
-| `500` | A database failure occurred; the transaction rolled back. |
+| `503` | A lock wait, deadlock, serialization failure, statement timeout (SQLSTATE `40001`, `40P01`, `55P03`, `57014`), or pool connection-acquire timeout (`sqlx::Error::PoolTimedOut`) interrupted the transaction; nothing changed and the response carries `Retry-After: 2`. |
+| `500` | Another database failure occurred; the transaction rolled back. |
 
-Every error response leaves the database unchanged. The route requires owner-level access to both portfolios because a merge can remove an asset row.
+Every error response leaves the database unchanged. Every error body follows §7.1's `ApiError` contract, and `503` includes `Retry-After: 2`. The route requires owner-level access to both portfolios because a merge can remove an asset row.
 
 ## 9. User interface
 
 - Add a **Move** action beside **Delete** on each holding row.
 - The first dialog lists the user's other portfolios and requires a destination different from the source.
 - The dialog includes an **“If a matching asset exists”** choice: **Destination asset** (default) or **Source asset**. The browser does not rely on incomplete collision detection in loaded state.
-- **Review move** opens a separate confirmation modal. It summarizes the source and destination, the surviving asset, retention of BUY/SELL history, the one-row duplicate-split rule (including which timestamp and provenance are retained), and any cross-currency effect.
+- **Review move** opens a separate confirmation modal. It states the source and destination portfolios and their `base_currency` values, the selected collision-survivor policy (noting that the source asset survives when no collision exists), that retained BUY/SELL/SPLIT history keeps its provenance except that exact duplicate splits collapse to the surviving asset's split row and provenance, and the applicable cross-currency and merge P&L effects. It must not claim the actual collision, actual surviving asset, or actual duplicate-split row before the server evaluates the move.
 - Only **Confirm move** calls the API. Cancel or close either dialog sends no request and changes nothing.
-- For a cross-currency move, the confirmation warns that reports will be recalculated in the destination portfolio's base currency; stored transaction values are not rewritten.
+- For a cross-currency move, the confirmation compares the source and destination portfolios' `base_currency` values and warns that reports will be recalculated in the destination base currency; stored transaction values are not rewritten. Portfolio API payloads and frontend types expose `base_currency` so this warning is correct even when a restored portfolio's `currency` and `base_currency` differ.
+- For a merge, the confirmation warns that pooling histories can change historical realized P&L, cost basis, lot attribution, and open/unrealized figures for existing sells, even without a currency change (§10).
 - On success, refresh both portfolios and their reports, then select the destination so the moved asset is visible.
 - On a `409`, show the server's explanation and refresh both portfolios before allowing another attempt. Never show a success message or a partial UI update for a failed move.
 
@@ -167,6 +171,7 @@ Every error response leaves the database unchanged. The route requires owner-lev
 
 - The source portfolio's reports exclude the moved asset; the destination portfolio's reports include its complete history.
 - A merged asset is replayed as one asset, so its split history applies to the combined holdings according to transaction dates.
+- A merge pools both histories into one asset. Even with matching asset currencies and no cross-currency effect, a destination (or surviving) sell can be matched against lots from the other asset, so historical realized P&L, cost basis, lot attribution, and open/unrealized figures may change. This is expected and the confirmation modal warns about it.
 - After a cross-currency move, destination tax, statement, performance, and sell-P&L reports use the destination base currency and existing dated-FX logic. Realized and unrealized figures may change; this is expected and is warned about in the UI.
 - Adding or displaying provenance changes attribution only; it does not itself change quantities, cost basis, FX conversion, or tax calculations. The merge's combined-history replay and the cross-currency effects above are separate. The metrics engine's existing placeholder volatility, Sharpe ratio, beta, and correlation outputs are unchanged.
 
@@ -184,7 +189,9 @@ If any transaction anywhere references the portfolio as its provenance, return `
 }
 ```
 
-The foreign key and index enforce the rule against races; the route precheck provides the clear client-facing error, and a foreign-key violation during the delete maps to the same `409` rather than a raw `500`. Moving an asset out does not remove the block while its transactions retain that provenance. Deleting the referencing transactions can make deletion possible again, provided the portfolio has no assets.
+The foreign key and index back the rule against races; the route precheck provides the clear client-facing error. Map the provenance foreign key's own violation (by constraint name) to the same `409` rather than a raw `500`; do not misreport unrelated foreign-key failures, such as an `assets.portfolio_id` race, as provenance references. Moving an asset out does not remove the block while its transactions retain that provenance. Deleting the referencing transactions can make deletion possible again, provided the portfolio has no assets.
+
+The frontend portfolio-delete handler must read the `409` body: for `portfolio_provenance_references`, show `detail` and the `transactions` count; otherwise keep the existing assets-only message for the asset-content conflict, including when the body is absent. Both cases need frontend coverage (§14). Document both conflict causes (and the route's `404` and `500` responses) in the route's OpenAPI responses.
 
 ## 12. Backup v3
 
@@ -192,21 +199,21 @@ The foreign key and index enforce the rule against races; the route precheck pro
 
 Backup v3 adds a required `provenance_portfolio_ref` to each bundle transaction. The value must exactly match a `BundlePortfolio.bundle_ref` in the same bundle, never a raw database portfolio ID; empty or unknown refs are validation errors.
 
-The writer emits v3 and the accepted set remains backward-compatible: v1, v2, and v3 are accepted. Generate `docs/backup-schema/v3.json` with `cargo run --bin backend_rust -- --print-backup-schema > ../docs/backup-schema/v3.json` from `backend_rust/`, and update `docs/backup-schema/README.md`. When v3 becomes current, v2 becomes a released artifact: stop generating it and add a SHA-256 pin for `v2.json` in `backup/schema.rs`, alongside the existing v1 pin. Released v1/v2 artifacts are not rewritten.
+The writer emits v3 and the accepted set remains backward-compatible: v1, v2, and v3 are accepted. Generate `docs/backup-schema/v3.json` with `cargo run --bin backend_rust -- --print-backup-schema > ../docs/backup-schema/v3.json` from `backend_rust/`, and update `docs/backup-schema/README.md`. When v3 becomes current, v2 becomes a released artifact: stop generating it, add a SHA-256 pin for `v2.json` in `backend_rust/src/backup/schema.rs` alongside the existing v1 pin, repoint the in-tree current-schema drift guard in that module and the `Backup schema is up to date` CI diff in `.github/workflows/ci.yml` from `v2.json` to `v3.json`; update backup test version expectations (accepted `[1, 2, 3]`, export emits `3`) and the version constants and unit tests in `backend_rust/src/backup/mod.rs` (including bumping the rejected "newer version" probe from `3` to `4`); and update source/OpenAPI descriptions that name `v2.json`. Released v1/v2 artifacts are not rewritten.
 
 For v1/v2 input, the upgrader assigns each transaction the `bundle_ref` of its containing portfolio. This is the only origin available in those older files.
 
 ### 12.2 Export
 
-Before writing an export, compute the transitive closure of provenance references using caller-owned portfolio data for validation only. Every referenced portfolio must belong to the caller and already be present in `portfolio_ids`; do not add portfolios automatically or emit transactions from an unselected portfolio.
+Compute the transitive closure of provenance references and validate it inside the same `REPEATABLE READ` read snapshot that builds the bundle, under the caller's user id — not as a separate route-level precheck. Use caller-owned portfolio data for validation; do not add portfolios automatically or emit transactions from an unselected portfolio. Every referenced portfolio must belong to the caller and already be present in `portfolio_ids`; the builder must never emit a `provenance_portfolio_ref` absent from `bundle.portfolios`.
 
-If any referenced portfolio is absent from the selection, return `422` with a clear list of all missing IDs, including references discovered through another referenced portfolio. A referenced portfolio that is not owned by the caller is invalid; use the existing not-found response rather than revealing another user's portfolio details. Do not substitute the containing portfolio and do not emit provenance-only portfolio entries. The selection must include the full referenced portfolios so their bundle refs can be restored.
+If a referenced portfolio is missing or not owned by the caller, return the existing not-found response rather than revealing another user's portfolio details. If a referenced portfolio is caller-owned but absent from the selection, return `422` with a clear list of all missing IDs, including references discovered through another referenced portfolio. Do not substitute the containing portfolio and do not emit provenance-only portfolio entries. The selection must include the full referenced portfolios so their bundle refs can be restored.
 
 ### 12.3 Restore
 
 Validate that every `provenance_portfolio_ref` names a portfolio in the bundle. Insert all bundle portfolios first and build a bundle-ref-to-new-database-ID map. Insert assets and then transactions only after that map exists.
 
-Each restored transaction receives the newly allocated ID mapped from its provenance ref. This preserves cross-portfolio provenance even though restore allocates new portfolio IDs.
+Each restored transaction receives the newly allocated portfolio ID mapped from its provenance ref. This preserves cross-portfolio provenance even though restore allocates new portfolio IDs.
 
 Replace mode deletes every portfolio owned by the caller. Before deleting any of those portfolios, delete all transactions in all of them, so the new provenance foreign key does not turn a valid replace into a raw `500`. Copy mode uses the same ref mapping without deleting existing data.
 
@@ -226,16 +233,16 @@ Replace mode deletes every portfolio owned by the caller. Before deleting any of
 The implementation must cover, at minimum:
 
 1. A no-collision reparent preserves the asset ID, every transaction ID/value/date/provenance, and related asset state.
-2. Destination-survivor and source-survivor merges combine histories correctly, remove the losing asset row, and remove only the explicitly deduplicated split rows.
+2. Destination-survivor and source-survivor merges combine histories correctly, remove the losing asset row, remove only the explicitly deduplicated split rows, and pool both histories so a destination sell can be rematched to a losing-asset lot; assert the resulting historical realized P&L/cost basis change is intentional.
 3. Identical splits (same UTC timestamp, ratio, and fee) are deduplicated under the surviving row with its provenance; different ratios, fees, or timestamps on the same day refuse the whole request.
 4. Ambiguous identities, multiple matches, different instruments, different asset currencies or provider symbols on a merge, and multiple destination collisions refuse without changes.
 5. A no-collision cross-currency reparent and a currency-compatible merge use destination-base-currency reports without rewriting transactions.
-6. Provenance backfill, automatic creation, immutability of retained transactions during moves/merges, and display in transaction/report payloads and CSV.
-7. Portfolio deletion returns the specific provenance `409` with portfolio name and reference count; the database constraint backs the check.
-8. Same-user authorization and `404` behavior for another user's source, destination, or asset.
-9. Backup v3 round-trip with cross-portfolio provenance, v1/v2 upgrade defaults, ref-to-new-ID mapping on restore, and `422` export refusal listing unselected provenance portfolios, including a reference exposed by another selected portfolio.
-10. UI coverage for both dialogs, cancel-without-request, confirmation, success refresh/selection, cross-currency warning, and `409` handling.
-11. A concurrency or rollback test showing that a failed move cannot leave a partial reparent or merge.
+6. Provenance backfill; automatic creation via HTTP transaction creation, staged import, and split synchronization; immutability of retained transactions during moves/merges; and display in transaction, tax-lot, lot-match, and single-sell P&L payloads, the transaction ledger and tax-report views, and report CSV.
+7. Portfolio deletion returns the specific provenance `409` with portfolio name and reference count; the database constraint backs the check; unrelated foreign-key failures are not misreported; and the frontend shows the provenance `detail`/count while retaining the assets-conflict message for the asset-content case.
+8. Same-user authorization and `404` behavior for another user's source, destination, or asset; `400` for same portfolio after authorization; `422` for invalid JSON or `collision_survivor`; with the `ApiError` bodies asserted against its OpenAPI responses.
+9. Backup v3 round-trip with cross-portfolio provenance, v1/v2 upgrade defaults, ref-to-new-ID mapping on restores including replace mode with cross-portfolio provenance, and `422` export refusal listing unselected provenance portfolios, including a reference exposed by another selected portfolio; export never emits a provenance ref absent from `bundle.portfolios` and runs schema/ownership/closure checks in the same `REPEATABLE READ` snapshot that builds the bundle.
+10. UI coverage for both dialogs, no API call before Confirm move, cancel-without-request, corrected confirmation wording (selected survivor policy without pre-claiming collision facts), merge P&L warning, cross-currency base-currency warning, success refresh/selection, and `409` server-explanation handling.
+11. A concurrency and rollback test showing that a failed move cannot leave a partial reparent or merge, and that a lock wait, deadlock, serialization failure, statement timeout, or pool connection-acquire timeout maps to retryable `503` with `Retry-After` and changes nothing.
 12. A currency- and provider-compatible merge with an older losing-asset history deletes both split-sync rows, and the next sync covers the combined history.
 
-The implementation must also pass the repository's existing backend gates, frontend lint/tests, OpenAPI route/schema checks, and backup schema/version checks. Regenerate `docs/openapi/openapi.json` with `cargo run --bin backend_rust -- --print-openapi > ../docs/openapi/openapi.json` from `backend_rust/`, generate `docs/backup-schema/v3.json` as described in §12.1, run `npm run generate-types` from `frontend/` to update `src/types/api.d.ts`, and update `docs/backup-schema/README.md`; do not edit released v1/v2 artifacts.
+The implementation must also pass the repository's existing backend gates, frontend lint/tests, OpenAPI route/schema checks, and backup schema/version checks. Regenerate `docs/openapi/openapi.json` with `cargo run --bin backend_rust -- --print-openapi > ../docs/openapi/openapi.json` from `backend_rust/`, generate `docs/backup-schema/v3.json` as described in §12.1, run `npm run generate-types` from `frontend/` to update `src/types/api.d.ts`, and update `docs/backup-schema/README.md`; do not edit released v1/v2 artifacts. Regenerate the SQLx offline cache after applying the migration (`cargo sqlx prepare -- --all-targets`), then pass `cargo sqlx prepare --check -- --all-targets`. Update the pinned inventories and expectations in `backend_rust/scripts/check_migrations.sh` (10 tables, 68 columns, plus the provenance column pin), `backend_rust/tests/foreign_keys_test.rs` (9 foreign keys, 2 cascades, 1 RESTRICT), `backend_rust/tests/route_coverage_test.rs` (30 API operations and 19 graded routes), `backend_rust/tests/backup_test.rs` (version expectations such as accepted `[1, 2, 3]` and export `3`), `backend_rust/src/backup/mod.rs` (version constants and unit tests, including a rejected "newer version" probe at `4`), `backend_rust/src/backup/schema.rs` (v2 SHA-256 pin and v3 drift guard), and `.github/workflows/ci.yml` (backup-schema diff against `v3.json`). In the frontend, update the hand-maintained `src/types.ts` and `utils/decimal.ts` normalizers/mocks/tests, not only generated `api.d.ts`, and add `base_currency` to `PortfolioOut` API payloads/constructors and the hand-maintained frontend `Portfolio` type (the generated `api.d.ts` will follow OpenAPI once regenerated) so the cross-currency warning uses actual base currencies.
