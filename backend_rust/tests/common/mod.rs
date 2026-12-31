@@ -578,7 +578,7 @@ pub async fn seed_transaction(
         .unwrap()
         .with_timezone(&Utc);
     let res = sqlx::query_as::<_, (i64,)>(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) VALUES ($1, $2, $3, $4, $5, $6, (SELECT portfolio_id FROM assets WHERE id = $1)) RETURNING id"
     )
     .bind(asset_id)
     .bind(tx_type)
@@ -605,7 +605,7 @@ pub async fn seed_transaction_at(
         .unwrap()
         .with_timezone(&Utc);
     let res = sqlx::query_as::<_, (i64,)>(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) VALUES ($1, $2, $3, $4, $5, $6, (SELECT portfolio_id FROM assets WHERE id = $1)) RETURNING id"
     )
     .bind(asset_id)
     .bind(tx_type)

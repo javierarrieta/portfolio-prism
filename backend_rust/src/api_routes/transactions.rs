@@ -825,7 +825,11 @@ pub async fn list_portfolio_transactions(user: AuthedUser, portfolio_id: i64, po
             // whatever order the database returned — and with no `ORDER BY` that was
             // whatever the planner produced, which moves when a row is updated. `id` is
             // insertion order, which is the order the file-backed build returned.
-            "SELECT * FROM transactions WHERE asset_id = $1 ORDER BY id",
+            "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                    t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+             FROM transactions t
+             JOIN portfolios p ON p.id = t.provenance_portfolio_id
+             WHERE t.asset_id = $1 ORDER BY t.id",
             id
         )
         .fetch_all(pool.inner())

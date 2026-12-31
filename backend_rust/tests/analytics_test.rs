@@ -183,7 +183,7 @@ async fn seeded_performance_fixture(caller: &str) -> (i64, DbPool, i64, NaiveDat
     let start_date = buy_date - chrono::Duration::days(365);
 
     sqlx::query_as::<_, (i64,)>(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) VALUES ($1, 'BUY', $2, $3, '0', $4) RETURNING id"
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) VALUES ($1, 'BUY', $2, $3, '0', $4, (SELECT portfolio_id FROM assets WHERE id = $1)) RETURNING id"
     )
     .bind(asset_id)
     .bind("100.0")
@@ -194,7 +194,7 @@ async fn seeded_performance_fixture(caller: &str) -> (i64, DbPool, i64, NaiveDat
     .unwrap();
 
     sqlx::query_as::<_, (i64,)>(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) VALUES ($1, 'SPLIT', $2, $3, '0', $4) RETURNING id"
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) VALUES ($1, 'SPLIT', $2, $3, '0', $4, (SELECT portfolio_id FROM assets WHERE id = $1)) RETURNING id"
     )
     .bind(asset_id)
     .bind("2.0")

@@ -477,9 +477,10 @@ async fn a_repeated_query_parameter_is_refused_not_half_read() {
 /// dominate the suite; a recursive CTE is one round trip.
 async fn seed_many_transactions(pool: &DbPool, asset_id: i64, n: usize) {
     sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
          WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < $1) \
-         SELECT $2, 'BUY', '1', '10.0', '0.0', '2024-06-15T00:00:00+00:00' FROM cnt",
+         SELECT $2, 'BUY', '1', '10.0', '0.0', '2024-06-15T00:00:00+00:00', \
+                (SELECT portfolio_id FROM assets WHERE id = $2) FROM cnt",
     )
     .bind(n as i64)
     .bind(asset_id)

@@ -1,4 +1,4 @@
-//! The eight foreign keys, and what each one forbids.
+//! The nine foreign keys, and what each one forbids.
 //!
 //! The claim this file replaces — "SQLite never set `PRAGMA foreign_keys`, so every
 //! `FOREIGN KEY` in `init_db` was decorative" — is false, and the correction is
@@ -20,20 +20,20 @@
 //!   `src/lib.rs:530` at the merge base) declared `asset_id INTEGER PRIMARY KEY` with
 //!   no foreign key, so a throttle row could outlive its asset indefinitely.
 //!
-//! All six are pinned here anyway. Two of them confirm something that was already
+//! All nine are pinned here anyway. Two of them confirm something that was already
 //! true, and that is worth the tests rather than worth skipping: they are the reason
 //! the app's delete ordering is a continuation of existing discipline and not new
 //! behaviour to distrust. Each test names the constraint it expects, so a refusal
 //! from some *other* constraint cannot satisfy it.
 //!
-//! Seven of the eight declare no referential action, and
-//! [`the_schema_has_exactly_eight_foreign_keys_and_two_of_them_cascade`] pins that
-//! too, because three places in the app are written against it: `delete_asset`
+//! Six of the nine declare no referential action, two cascade, and the provenance
+//! foreign key restricts deletion. [`the_schema_has_exactly_nine_foreign_keys_two_cascades_and_one_restrict`]
+//! pins that too, because three places in the app are written against it: `delete_asset`
 //! (`src/api_routes/transactions.rs`) deletes the `split_sync` row before the asset
 //! and inside one transaction, `delete_portfolio` answers 409 instead of cascading,
 //! and `src/backup/restore.rs` deletes four tables in reverse dependency order. A
-//! cascade added to any of those seven would not break them — it would silently widen
-//! what they delete, which is worse. Two of the eight cascade. `asset_pricing_identity`
+//! cascade added to any of those six would not break them — it would silently widen
+//! what they delete, which is worse. Two of the nine cascade. `asset_pricing_identity`
 //! (`0007`) is the first, and is the one place before `0008` where that is the point
 //! rather than a hazard: it holds a derived cache, not a record. `asset_prices` (`0008`)
 //! is the second, on exactly the same argument — a close for an asset that no longer
@@ -96,16 +96,17 @@ fn assert_fk_violation(err: sqlx::Error, constraint: &str, table: &str) {
 
 /// The whole foreign-key inventory, in one assertion.
 ///
-/// The four tests below each pin one constraint by refusing to write a row through
-/// it; this pins the *set*, so a ninth constraint appearing, one of these eight going
-/// missing, or a referential action being added to any of them is a failure here
+/// The tests below each pin one constraint by refusing to write a row through
+/// it; this pins the *set*, so one of these nine going missing, or a referential
+/// action being added to any of them is a failure here
 /// rather than a change in what some unrelated delete is allowed to do.
 ///
 /// `confdeltype` is Postgres' referential-action code: `a` is NO ACTION, which is
-/// what seven of the eight use, and `c` is CASCADE, which is the two derived caches —
+/// what six of the nine use, `c` is CASCADE for the two derived caches, and `r` is
+/// RESTRICT for provenance —
 /// `asset_pricing_identity` and `asset_prices` — and nothing else.
 #[tokio::test]
-async fn the_schema_has_exactly_eight_foreign_keys_and_two_of_them_cascade() {
+async fn the_schema_has_exactly_nine_foreign_keys_two_cascades_and_one_restrict() {
     let (pool, _) = db_with_user("fk_inventory").await;
 
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -186,6 +187,12 @@ async fn the_schema_has_exactly_eight_foreign_keys_and_two_of_them_cascade() {
             "assets",
             "a",
         ),
+        (
+            "transactions_provenance_portfolio_id_fkey",
+            "FOREIGN KEY (provenance_portfolio_id) REFERENCES portfolios(id) ON DELETE RESTRICT",
+            "portfolios",
+            "r",
+        ),
     ]
     .into_iter()
     .map(|(name, def, referenced, action)| {
@@ -210,11 +217,19 @@ async fn the_schema_has_exactly_eight_foreign_keys_and_two_of_them_cascade() {
 #[tokio::test]
 async fn a_transaction_for_a_missing_asset_is_refused() {
     let (pool, user) = db_with_user("fk_orphan_transaction").await;
+    // `provenance_portfolio_id` is `NOT NULL REFERENCES portfolios(id)`, so the
+    // orphan insert has to name a real portfolio or it fails on provenance before
+    // the missing asset is reached. Seeded here rather than via the usual
+    // `(SELECT portfolio_id FROM assets WHERE id = $1)` subquery, which returns
+    // NULL for an asset that does not exist and would hide the asset FK this test
+    // exists to pin.
+    let pid = seed_portfolio(&pool, user, "FK", "USD").await;
     let err = sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES ($1, 'BUY', '1', '1', '0', '2026-11-14T00:00:00Z')",
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES ($1, 'BUY', '1', '1', '0', '2026-11-14T00:00:00Z', $2)",
     )
     .bind(999_999_i64)
+    .bind(pid)
     .execute(&pool)
     .await
     .expect_err("an orphan transaction must not insert");
@@ -223,11 +238,11 @@ async fn a_transaction_for_a_missing_asset_is_refused() {
     // The refusal above is only interesting if the same statement *would* have
     // worked with a real asset — otherwise it could be passing on a NOT NULL, a
     // type mismatch, or a missing table.
-    let pid = seed_portfolio(&pool, user, "FK", "USD").await;
     let asset = seed_asset(&pool, pid, "VTI", "Vanguard").await;
     let ok = sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES ($1, 'BUY', '1', '1', '0', '2026-11-14T00:00:00Z')",
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES ($1, 'BUY', '1', '1', '0', '2026-11-14T00:00:00Z',
+                 (SELECT portfolio_id FROM assets WHERE id = $1))",
     )
     .bind(asset)
     .execute(&pool)

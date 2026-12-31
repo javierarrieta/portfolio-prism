@@ -98,6 +98,8 @@ async fn a_mocked_close_prices_the_portfolio_so_the_success_path_is_hermetic_too
         price: "100.0".to_string(),
         fee: "0.0".to_string(),
         date: DateTime::parse_from_rfc3339("2024-06-01T00:00:00Z").unwrap().with_timezone(&Utc),
+        provenance_portfolio_id: 1,
+        provenance_portfolio_name: "Origin".to_string(),
     };
 
     let result = StatsEngine::calculate_portfolio_performance(&pool, &[asset], &[buy], "USD", &svc)
@@ -142,6 +144,8 @@ async fn test_multicurrency_asset_with_conversion() {
         price: "100.0".to_string(),
         fee: "0.0".to_string(),
         date: DateTime::parse_from_rfc3339("2024-06-01T00:00:00Z").unwrap().with_timezone(&Utc),
+        provenance_portfolio_id: 1,
+        provenance_portfolio_name: "Origin".to_string(),
     };
 
     let result = StatsEngine::calculate_portfolio_performance(
@@ -181,6 +185,8 @@ async fn test_fallback_to_current_price_when_no_historical_data() {
         price: "50.0".to_string(),
         fee: "0.0".to_string(),
         date: DateTime::parse_from_rfc3339("2024-06-01T00:00:00Z").unwrap().with_timezone(&Utc),
+        provenance_portfolio_id: 1,
+        provenance_portfolio_name: "Origin".to_string(),
     };
 
     let result = StatsEngine::calculate_portfolio_performance(
@@ -233,6 +239,8 @@ async fn a_provider_outage_prices_from_the_stored_window_instead_of_zero() {
         price: "100.0".to_string(),
         fee: "0.0".to_string(),
         date: (today - chrono::Duration::days(30)).and_hms_opt(0, 0, 0).unwrap().and_utc(),
+        provenance_portfolio_id: 1,
+        provenance_portfolio_name: "Origin".to_string(),
     };
 
     let yahoo = MockYahoo::unavailable();

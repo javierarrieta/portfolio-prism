@@ -125,8 +125,9 @@ async fn a_price_that_is_not_a_number_does_not_break_the_read() {
     // Not reachable through the app — validation owns that — but a legacy row or a
     // hand-edited database is not the app's problem to survive.
     sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES ($1, 'BUY', '1', 'not-a-number', '0', now())",
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES ($1, 'BUY', '1', 'not-a-number', '0', now(), \
+                 (SELECT portfolio_id FROM assets WHERE id = $1))",
     )
     .bind(aid)
     .execute(&pool)

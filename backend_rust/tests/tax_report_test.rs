@@ -63,6 +63,8 @@ fn fixture_sell(id: i64) -> Transaction {
         price: "130.0".to_string(),
         fee: "0.0".to_string(),
         date: ts("2024-12-01"),
+        provenance_portfolio_id: 1,
+        provenance_portfolio_name: "Origin".to_string(),
     }
 }
 

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id)\n             VALUES ($1, 'SPLIT', '4', '1', '0', $2,\n                     (SELECT portfolio_id FROM assets WHERE id = $1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1e3754a58461a3a575f6e5a5649cccf8a17d42b878c174ae7adcdc27dc27ab66"
+}

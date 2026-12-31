@@ -667,7 +667,11 @@ impl AgentServer {
             Err(e) => return Ok(refused("database", e.to_string())),
         };
         let transactions = match sqlx::query_as::<_, crate::models::Transaction>(
-            "SELECT * FROM transactions WHERE asset_id IN (SELECT id FROM assets WHERE portfolio_id = $1) ORDER BY id",
+            "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                    t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+             FROM transactions t
+             JOIN portfolios p ON p.id = t.provenance_portfolio_id
+             WHERE t.asset_id IN (SELECT id FROM assets WHERE portfolio_id = $1) ORDER BY t.id",
         )
         .bind(args.portfolio_id)
         .fetch_all(&self.pool)
@@ -723,7 +727,11 @@ impl AgentServer {
         }
 
         let tx = match sqlx::query_as::<_, crate::models::Transaction>(
-            "SELECT * FROM transactions WHERE id = $1",
+            "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                    t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+             FROM transactions t
+             JOIN portfolios p ON p.id = t.provenance_portfolio_id
+             WHERE t.id = $1",
         )
         .bind(args.transaction_id)
         .fetch_optional(&self.pool)
@@ -760,7 +768,11 @@ impl AgentServer {
             Err(e) => return Ok(refused("database", e.to_string())),
         };
         let transactions = match sqlx::query_as::<_, crate::models::Transaction>(
-            "SELECT * FROM transactions WHERE asset_id = $1 ORDER BY id",
+            "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                    t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+             FROM transactions t
+             JOIN portfolios p ON p.id = t.provenance_portfolio_id
+             WHERE t.asset_id = $1 ORDER BY t.id",
         )
         .bind(asset.id)
         .fetch_all(&self.pool)

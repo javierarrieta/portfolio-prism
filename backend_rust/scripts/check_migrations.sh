@@ -2,7 +2,7 @@
 # The migration is the schema. This checks a Postgres database against it, and it pins
 # four things, because each one has a different way of going wrong silently:
 #
-#   1. every column's type and NOT NULL-ness (67 columns of the ten app tables, 51 of
+#   1. every column's type and NOT NULL-ness (68 columns of the ten app tables, 52 of
 #      them NOT NULL — sqlx-postgres type-checks at run time, so a wrong column type is a
 #      request failing in production rather than a compile error, and a column made
 #      nullable is a `None` the Rust structs have no field for). The per-column pins cannot
@@ -402,6 +402,7 @@ want transactions quantity text
 want transactions price    text
 want transactions fee      text
 want transactions date     "timestamp with time zone"
+want transactions provenance_portfolio_id bigint
 want_notnull transactions id
 want_notnull transactions asset_id
 want_notnull transactions type
@@ -409,6 +410,7 @@ want_notnull transactions quantity
 want_notnull transactions price
 want_notnull transactions fee
 want_notnull transactions date
+want_notnull transactions provenance_portfolio_id
 
 # --- asset_prices -------------------------------------------------------------------
 # The asset-owned half of the split: a close is keyed by the asset, so deleting the asset
@@ -552,7 +554,7 @@ want_asset_symbol_index
 want_assets_exchange_check
 want_type_check
 want_status_check
-want_column_inventory 10 67
+want_column_inventory 10 68
 want_migration_ledger
 
 echo "schema shape ok"

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO transactions\n                 (asset_id, type, quantity, price, fee, date, provenance_portfolio_id)\n             SELECT $1, 'SPLIT', $2, $3, '0', $4, a.portfolio_id\n             FROM assets a WHERE a.id = $1\n             ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9ccac060b396be561a5b4ab79675443ad73863fb13a92c24f77e8053718baaac"
+}

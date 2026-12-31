@@ -56,10 +56,24 @@ pub async fn insert(
 
     // `to_string()` on the decimals is what keeps `f64` out of the wire format:
     // the value goes to Postgres as a decimal string, never through a float.
+    //
+    // Provenance is derived here, not supplied: the provenance portfolio is the
+    // asset's current portfolio at creation, and it is immutable thereafter. The
+    // `RETURNING *` inside the CTE feeds the joined projection below, so the
+    // returned `Transaction` carries both the id and the looked-up portfolio name.
     sqlx::query_as!(
         Transaction,
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+        r#"WITH inserted AS (
+               INSERT INTO transactions
+                   (asset_id, type, quantity, price, fee, date, provenance_portfolio_id)
+               SELECT $1, $2, $3, $4, $5, $6, a.portfolio_id
+               FROM assets a WHERE a.id = $1
+               RETURNING *
+           )
+           SELECT i.id, i.asset_id, i.type, i.quantity, i.price, i.fee, i.date,
+                  i.provenance_portfolio_id, p.name AS provenance_portfolio_name
+           FROM inserted i
+           JOIN portfolios p ON p.id = i.provenance_portfolio_id"#,
         asset_id,
         tx_type.as_str(),
         create.quantity.to_string(),

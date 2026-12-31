@@ -1,0 +1,75 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH inserted AS (\n               INSERT INTO transactions\n                   (asset_id, type, quantity, price, fee, date, provenance_portfolio_id)\n               SELECT $1, $2, $3, $4, $5, $6, a.portfolio_id\n               FROM assets a WHERE a.id = $1\n               RETURNING *\n           )\n           SELECT i.id, i.asset_id, i.type, i.quantity, i.price, i.fee, i.date,\n                  i.provenance_portfolio_id, p.name AS provenance_portfolio_name\n           FROM inserted i\n           JOIN portfolios p ON p.id = i.provenance_portfolio_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "asset_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "quantity",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "price",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "fee",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "date",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 7,
+        "name": "provenance_portfolio_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "provenance_portfolio_name",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a5202efc78919179f88ca7f9cfe6139948844269994bc69e423cbca13e13ea44"
+}

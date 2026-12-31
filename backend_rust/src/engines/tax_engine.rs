@@ -21,6 +21,8 @@ mod tests {
             price: price.to_string(),
             fee: fee.to_string(),
             date: DateTime::parse_from_rfc3339(date_str).unwrap().with_timezone(&ChronoUtc),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         }
     }
 

@@ -460,14 +460,16 @@ pub async fn apply(
                     t.fee.as_str()
                 };
                 sqlx::query!(
-                    "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-                     VALUES ($1, $2, $3, $4, $5, $6)",
+                    "INSERT INTO transactions
+                         (asset_id, type, quantity, price, fee, date, provenance_portfolio_id)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
                     new_asset,
                     &t.r#type,
                     &t.quantity,
                     &t.price,
                     fee,
-                    when
+                    when,
+                    new_portfolio
                 )
                 .execute(&mut *tx)
                 .await

@@ -161,7 +161,14 @@ async fn fetch_assets_for_portfolio(pool: &DbPool, portfolio_id: i64) -> Result<
         // `ORDER BY id` for the reason on `fetch_assets_for_portfolio`: without it the
         // same-day ties in this list are whatever the planner decided, and an updated
         // transaction moves.
-        let sql = format!("SELECT * FROM transactions WHERE asset_id IN ({}) ORDER BY id", placeholders.join(","));
+        let sql = format!(
+            "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date, \
+                    t.provenance_portfolio_id, p.name AS provenance_portfolio_name \
+             FROM transactions t \
+             JOIN portfolios p ON p.id = t.provenance_portfolio_id \
+             WHERE t.asset_id IN ({}) ORDER BY t.id",
+            placeholders.join(",")
+        );
         let mut query = sqlx::query_as::<_, DbTransaction>(&sql);
         for id in &asset_ids {
             query = query.bind(id);

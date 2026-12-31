@@ -375,8 +375,9 @@ mod tests {
         .await
         .unwrap();
         let tid: i64 = sqlx::query_scalar!(
-            "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-             VALUES ($1, 'buy', '1', '1', '0', '2024-01-01T00:00:00Z') RETURNING id",
+            "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+             VALUES ($1, 'buy', '1', '1', '0', '2024-01-01T00:00:00Z', \
+                     (SELECT portfolio_id FROM assets WHERE id = $1)) RETURNING id",
             aid
         )
         .fetch_one(pool)

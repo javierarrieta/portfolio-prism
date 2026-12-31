@@ -247,7 +247,11 @@ async fn engine_converts_a_past_dated_sell_at_the_dated_rate() {
     seed_price(&pool, asset_id, today, "130.00").await;
 
     let txs = sqlx::query_as::<_, backend_rust::models::Transaction>(
-        "SELECT * FROM transactions WHERE asset_id = $1",
+        "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+         FROM transactions t
+         JOIN portfolios p ON p.id = t.provenance_portfolio_id
+         WHERE t.asset_id = $1",
     )
     .bind(asset_id)
     .fetch_all(&pool)
@@ -315,7 +319,11 @@ async fn market_value_is_converted_at_the_valuation_date_not_the_last_transactio
     .await;
 
     let txs = sqlx::query_as::<_, backend_rust::models::Transaction>(
-        "SELECT * FROM transactions WHERE asset_id = $1",
+        "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+         FROM transactions t
+         JOIN portfolios p ON p.id = t.provenance_portfolio_id
+         WHERE t.asset_id = $1",
     )
     .bind(asset_id)
     .fetch_all(&pool)
