@@ -25,6 +25,8 @@ export interface Transaction {
   price: number;
   fee: number;
   date: string;
+  provenance_portfolio_id: number;
+  provenance_portfolio_name: string;
 }
 
 export interface Asset {
@@ -44,6 +46,7 @@ export interface Portfolio {
   name: string;
   description?: string;
   currency: string;
+  base_currency: string;
   assets: Asset[];
   /**
    * When the least recently synced asset last synced splits, or null when at least one
@@ -57,6 +60,8 @@ export interface Portfolio {
 export interface TaxLot {
   buy_transaction_id: number;
   buy_date: string;
+  buy_provenance_portfolio_id: number;
+  buy_provenance_portfolio_name: string;
   buy_price: number;
   original_qty: number;
   remaining_qty: number;
@@ -115,6 +120,8 @@ export interface TaxSummary {
 export interface LotMatch {
   buy_transaction_id: number;
   buy_date: string;
+  buy_provenance_portfolio_id: number;
+  buy_provenance_portfolio_name: string;
   buy_price: number;
   unit_cost: number;
   matched_qty: number;
@@ -139,6 +146,8 @@ export interface SellPnlBreakdown {
   /** A SPLIT on this asset dated on or before the sell: buy prices are split-adjusted. */
   split_applied: boolean;
   sell_date: string;
+  sell_provenance_portfolio_id: number;
+  sell_provenance_portfolio_name: string;
   sold_qty: number;
   price: number;
   fee: number;
@@ -232,6 +241,8 @@ export interface ReportRow {
   price_source: ReportPriceSource | null;
   sell_transaction_id: number | null;
   sell_date: string | null;
+  sell_provenance_portfolio_id: number | null;
+  sell_provenance_portfolio_name: string | null;
   sold_qty: string | null;
   sell_price: string | null;
   sell_fee: string | null;
@@ -242,6 +253,8 @@ export interface ReportRow {
   unmatched_qty: string | null;
   buy_transaction_id: number | null;
   buy_date: string | null;
+  buy_provenance_portfolio_id: number | null;
+  buy_provenance_portfolio_name: string | null;
   buy_price: string | null;
   unit_cost: string | null;
   lot_matched_qty: string | null;

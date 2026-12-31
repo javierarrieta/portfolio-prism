@@ -412,6 +412,16 @@ describe('TaxReportTable', () => {
     expect(unmatchedRow).not.toHaveTextContent('T00:00:00Z')
   })
 
+  it('shows buy and sell provenance and an em dash for an absent buy side', () => {
+    render(<TaxReportTable report={REPORT_WITH_UNMATCHED_FIXTURE} />)
+    const soldLotRow = screen.getAllByRole('row')[1]
+    const unmatchedRow = screen.getAllByRole('row')[2]
+    expect(cellUnder(soldLotRow, 'Sell portfolio')).toHaveTextContent('Sale Origin (#8)')
+    expect(cellUnder(soldLotRow, 'Buy portfolio')).toHaveTextContent('Origin (#7)')
+    expect(cellUnder(unmatchedRow, 'Sell portfolio')).toHaveTextContent('Sale Origin (#8)')
+    expect(cellUnder(unmatchedRow, 'Buy portfolio')).toHaveTextContent('—')
+  })
+
   it('right-aligns the figure columns and keeps the labels on the left edge', () => {
     // A column of money is read by comparing digits, which needs the right edge; a label is
     // read by its first character, which needs the left one. Marked per column rather than
@@ -422,6 +432,7 @@ describe('TaxReportTable', () => {
       screen.getAllByRole('columnheader').map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`),
     ).toEqual([
       'Symbol=left', 'Kind=left', 'Sell Date=left', 'Buy Date=left',
+      'Sell portfolio=left', 'Buy portfolio=left',
       'Quantity=right', 'Value=right', 'Gain/Loss=right', 'Price as of=left',
     ])
     // And the body cells line up under their headings, including the em dashes that stand
@@ -429,7 +440,7 @@ describe('TaxReportTable', () => {
     // the cell was missed.
     const soldLotRow = screen.getAllByRole('row')[1]
     expect(within(soldLotRow).getAllByRole('cell').map((td) => td.classList.contains('num')))
-      .toEqual([false, false, false, false, true, true, true, false])
+      .toEqual([false, false, false, false, false, false, true, true, true, false])
   })
 })
 

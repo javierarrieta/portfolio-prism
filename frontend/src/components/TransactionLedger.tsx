@@ -68,6 +68,7 @@ export default function TransactionLedger({ transactions, assets, onDeleteTransa
               <th className="num">Price</th>
               <th className="num">Fee</th>
               <th className="num">Total Cost/Proceeds</th>
+              <th>Origin</th>
               <th>Action</th>
             </tr>
           </thead>
@@ -96,6 +97,7 @@ export default function TransactionLedger({ transactions, assets, onDeleteTransa
                   <td className="num">{isSplit ? '—' : formatCurrency(price, currency, priceDigits.get(currency))}</td>
                   <td className="num">{isSplit ? '—' : formatCurrency(fee, currency, feeDigits.get(currency))}</td>
                   <td className="num" style={{ fontWeight: 600 }}>{isSplit ? '—' : formatCurrency(total as number, currency, totalDigits.get(currency))}</td>
+                  <td>{`${tx.provenance_portfolio_name} (#${tx.provenance_portfolio_id})`}</td>
                   <td>
                     {isSell && (
                       <button

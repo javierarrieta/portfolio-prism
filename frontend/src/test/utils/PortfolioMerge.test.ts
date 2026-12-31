@@ -33,6 +33,8 @@ const asset = (id: number, transactions: number[]): Asset => ({
     price: 100,
     fee: 0,
     date: '2024-01-15',
+    provenance_portfolio_id: 1,
+    provenance_portfolio_name: 'Origin',
   })),
 });
 
@@ -40,6 +42,7 @@ const portfolio = (id: number, assets: Asset[]): Portfolio => ({
   id,
   name: `Portfolio ${id}`,
   currency: 'USD',
+  base_currency: 'USD',
   assets,
 });
 

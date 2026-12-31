@@ -8,6 +8,8 @@ import type { LotMatch, SellPnlBreakdown } from '../types'
 const lot = (over: Partial<LotMatch> = {}): LotMatch => ({
   buy_transaction_id: 1,
   buy_date: '2024-01-01T00:00:00Z',
+  buy_provenance_portfolio_id: 1,
+  buy_provenance_portfolio_name: 'Origin',
   buy_price: 100,
   unit_cost: 100,
   matched_qty: 50,
@@ -32,6 +34,8 @@ const breakdown = (over: Partial<SellPnlBreakdown> = {}): SellPnlBreakdown => ({
   fx_applied: false,
   split_applied: false,
   sell_date: '2024-12-01T00:00:00Z',
+  sell_provenance_portfolio_id: 1,
+  sell_provenance_portfolio_name: 'Origin',
   sold_qty: 80,
   price: 130,
   fee: 0,

@@ -8,9 +8,9 @@ const assets: Asset[] = [
 ]
 
 const txs: Transaction[] = [
-  { id: 10, asset_id: 1, type: 'SELL', quantity: 80, price: 130, fee: 0, date: '2024-12-01T00:00:00Z' },
-  { id: 11, asset_id: 1, type: 'BUY', quantity: 60, price: 100, fee: 0, date: '2024-01-01T00:00:00Z' },
-  { id: 12, asset_id: 1, type: 'SPLIT', quantity: 2, price: 1, fee: 0, date: '2024-06-01T00:00:00Z' },
+  { id: 10, asset_id: 1, type: 'SELL', quantity: 80, price: 130, fee: 0, date: '2024-12-01T00:00:00Z', provenance_portfolio_id: 7, provenance_portfolio_name: 'Origin' },
+  { id: 11, asset_id: 1, type: 'BUY', quantity: 60, price: 100, fee: 0, date: '2024-01-01T00:00:00Z', provenance_portfolio_id: 1, provenance_portfolio_name: 'Origin' },
+  { id: 12, asset_id: 1, type: 'SPLIT', quantity: 2, price: 1, fee: 0, date: '2024-06-01T00:00:00Z', provenance_portfolio_id: 1, provenance_portfolio_name: 'Origin' },
 ]
 
 const noop = async () => {}
@@ -31,6 +31,12 @@ describe('TransactionLedger', () => {
   it('renders every transaction', () => {
     renderLedger()
     expect(screen.getAllByRole('row')).toHaveLength(4)
+  })
+
+  it('shows the immutable portfolio origin for each transaction', () => {
+    renderLedger()
+    expect(screen.getByText('Origin (#7)')).toBeInTheDocument()
+    expect(screen.getAllByText('Origin (#1)')).toHaveLength(2)
   })
 
   it('offers a realized P&L control on a SELL row and fires with its id', () => {
@@ -71,16 +77,16 @@ describe('TransactionLedger', () => {
       screen.getAllByRole('columnheader').map((th) => `${th.textContent}=${th.classList.contains('num') ? 'right' : 'left'}`),
     ).toEqual([
       'Date & Time=left', 'Asset Symbol=left', 'Type=left',
-      'Quantity=right', 'Price=right', 'Fee=right', 'Total Cost/Proceeds=right', 'Action=left',
+      'Quantity=right', 'Price=right', 'Fee=right', 'Total Cost/Proceeds=right', 'Origin=left', 'Action=left',
     ])
     expect(
       screen.getAllByRole('row').slice(1).map((row) =>
         within(row).getAllByRole('cell').map((td) => td.classList.contains('num')),
       ),
     ).toEqual([
-      [false, false, false, true, true, true, true, false],
-      [false, false, false, true, true, true, true, false],
-      [false, false, false, true, true, true, true, false],
+      [false, false, false, true, true, true, true, false, false],
+      [false, false, false, true, true, true, true, false, false],
+      [false, false, false, true, true, true, true, false, false],
     ])
   })
 
@@ -90,8 +96,8 @@ describe('TransactionLedger', () => {
       { id: 2, portfolio_id: 1, symbol: 'BTC', name: 'Bitcoin', asset_type: 'CRYPTO', currency: 'BTC', isin: null, transactions: [] },
     ]
     const mixedTxs: Transaction[] = [
-      { id: 20, asset_id: 1, type: 'BUY', quantity: 100, price: 100, fee: 1.5, date: '2024-01-01T00:00:00Z' },
-      { id: 21, asset_id: 2, type: 'BUY', quantity: 0.00000001, price: 60000, fee: 0.00000001, date: '2024-01-02T00:00:00Z' },
+      { id: 20, asset_id: 1, type: 'BUY', quantity: 100, price: 100, fee: 1.5, date: '2024-01-01T00:00:00Z', provenance_portfolio_id: 1, provenance_portfolio_name: 'Origin' },
+      { id: 21, asset_id: 2, type: 'BUY', quantity: 0.00000001, price: 60000, fee: 0.00000001, date: '2024-01-02T00:00:00Z', provenance_portfolio_id: 1, provenance_portfolio_name: 'Origin' },
     ]
     render(
       <TransactionLedger

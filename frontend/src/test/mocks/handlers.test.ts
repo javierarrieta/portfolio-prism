@@ -32,6 +32,7 @@ describe('MSW Test Setup', () => {
           name: body.name || '',
           description: body.description,
           currency: body.currency || 'USD',
+          base_currency: body.currency || 'USD',
           assets: []
         }
         return HttpResponse.json(result, { status: 201 })

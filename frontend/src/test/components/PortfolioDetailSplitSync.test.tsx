@@ -20,6 +20,7 @@ const portfolio = (splitsLastSyncedAt?: string | null): Portfolio => ({
   name: 'Test Portfolio',
   description: undefined,
   currency: 'USD',
+  base_currency: 'USD',
   assets: [asset],
   splits_last_synced_at: splitsLastSyncedAt,
 })

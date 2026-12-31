@@ -11,6 +11,7 @@ export const handlers = [
         name: 'Test Portfolio',
         description: 'A test portfolio',
         currency: 'USD',
+        base_currency: 'USD',
         assets: [
           {
             id: 1,
@@ -30,6 +31,7 @@ export const handlers = [
         name: 'Retirement Fund',
         description: 'Retirement savings',
         currency: 'USD',
+        base_currency: 'USD',
         assets: []
       }
     ]
@@ -42,6 +44,7 @@ export const handlers = [
       name: `Portfolio ${id}`,
       description: `Description for portfolio ${id}`,
       currency: 'USD',
+      base_currency: 'USD',
       assets: [
         {
           id: 1,
@@ -65,6 +68,7 @@ export const handlers = [
       name: body.name || 'New Portfolio',
       description: body.description,
       currency: body.currency || 'USD',
+      base_currency: body.currency || 'USD',
       assets: []
     }
     return HttpResponse.json(newPortfolio, { status: 201 })
@@ -148,8 +152,8 @@ export const handlers = [
    }),
    http.get('/api/portfolios/:id/transactions', () => {
      return HttpResponse.json([
-       { id: 1, asset_id: 1, type: 'BUY', quantity: 100, price: 50, fee: 0, date: '2024-01-15T00:00:00Z' },
-       { id: 2, asset_id: 1, type: 'SPLIT', quantity: 2, price: 1, fee: 0, date: '2024-06-01T00:00:00Z' },
+       { id: 1, asset_id: 1, type: 'BUY', quantity: 100, price: 50, fee: 0, date: '2024-01-15T00:00:00Z', provenance_portfolio_id: 1, provenance_portfolio_name: 'Origin' },
+       { id: 2, asset_id: 1, type: 'SPLIT', quantity: 2, price: 1, fee: 0, date: '2024-06-01T00:00:00Z', provenance_portfolio_id: 1, provenance_portfolio_name: 'Origin' },
      ])
    }),
    // Registered before the :id route on purpose: MSW takes the first match, so a
@@ -162,14 +166,15 @@ export const handlers = [
        strategy: 'FIFO', threshold_days: 30,
        currency: 'USD', asset_currency: 'USD', fx_applied: false, split_applied: false,
        sell_date: '2024-12-01T00:00:00Z',
+       sell_provenance_portfolio_id: 1, sell_provenance_portfolio_name: 'Origin',
        sold_qty: '80.0', price: '130.0', fee: '0.0',
        proceeds: '10400.0', cost_basis: '8400.0', realized_pnl: '2000.0', roi: '0.238',
        matched_qty: '80.0', unmatched_qty: '0.0',
        matches: [
-         { buy_transaction_id: 1, buy_date: '2024-01-01T00:00:00Z', buy_price: '100.0',
+         { buy_transaction_id: 1, buy_date: '2024-01-01T00:00:00Z', buy_provenance_portfolio_id: 1, buy_provenance_portfolio_name: 'Origin', buy_price: '100.0',
            unit_cost: '100.0', matched_qty: '60.0', lot_qty_before_match: '60.0',
            cost_basis: '6000.0', proceeds: '7800.0', pnl: '1800.0', holding_days: 335, term: null },
-         { buy_transaction_id: 2, buy_date: '2024-06-01T00:00:00Z', buy_price: '120.0',
+         { buy_transaction_id: 2, buy_date: '2024-06-01T00:00:00Z', buy_provenance_portfolio_id: 1, buy_provenance_portfolio_name: 'Origin', buy_price: '120.0',
            unit_cost: '120.0', matched_qty: '20.0', lot_qty_before_match: '40.0',
            cost_basis: '2400.0', proceeds: '2600.0', pnl: '200.0', holding_days: 183, term: null },
        ],

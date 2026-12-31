@@ -4,7 +4,7 @@ import PortfolioStatement from '../../components/PortfolioStatement';
 import type { Portfolio, TaxSummary } from '../../types';
 
 const portfolio: Portfolio = {
-  id: 1, name: 'Long-Term', currency: 'EUR', assets: [],
+  id: 1, name: 'Long-Term', currency: 'EUR', base_currency: 'EUR', assets: [],
 };
 
 const asset = {
