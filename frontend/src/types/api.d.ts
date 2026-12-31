@@ -1285,7 +1285,21 @@ export interface operations {
       };
       /** @description Portfolio not found */
       404: {
-        content: never;
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description portfolio_has_assets or portfolio_provenance_references */
+      409: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Database failure */
+      500: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
       };
     };
   };

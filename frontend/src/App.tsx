@@ -35,6 +35,7 @@ import SellPnlModal from './components/SellPnlModal';
 import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, normalizeAssetList } from './utils/decimal';
 import { apiFetch, API_BASE } from './utils/apiFetch';
 import { deleteAsset } from './utils/assetDelete';
+import { deletePortfolioMessage } from './utils/portfolioDelete';
 import { mergeLoadedAssets } from './utils/portfolioMerge';
 import { TAB_IDS, type TabId, readTab, hrefForTab, normalizeBootUrl } from './utils/urlState';
 import {
@@ -544,7 +545,8 @@ export default function App() {
       setLoading(true);
       const res = await apiFetch(`${API_BASE}/portfolios/${selectedId}`, { method: 'DELETE' });
       if (res.status === 409) {
-        alert('Cannot delete portfolio: it still contains assets. Remove all assets first.')
+        const body = await res.json().catch(() => null);
+        alert(deletePortfolioMessage(409, body));
         setLoading(false);
         return;
       }

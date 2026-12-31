@@ -492,20 +492,42 @@ pub async fn update_portfolio(
     }
 }
 
+fn is_provenance_fk(error: &sqlx::Error) -> bool {
+    // Postgres uses 23001 for ON DELETE RESTRICT and 23503 for the usual FK
+    // violation.  The constraint name is the discriminator that keeps an assets
+    // FK race out of this branch.
+    matches!(error, sqlx::Error::Database(db)
+        if matches!(db.code().as_deref(), Some("23001") | Some("23503"))
+            && db.constraint() == Some("transactions_provenance_portfolio_id_fkey"))
+}
+
+fn provenance_conflict(name: &str, count: i64) -> ApiFailure {
+    ApiFailure::new(
+        Status::Conflict,
+        "portfolio_provenance_references",
+        format!("Cannot delete portfolio “{name}”: {count} transaction(s) still list it as their provenance portfolio."),
+        Some(count),
+    )
+}
+
 #[utoipa::path(
     delete,
     path = "/api/portfolios/<id>",
     responses(
         (status = 204, description = "Portfolio deleted"),
-        (status = 404, description = "Portfolio not found")
+        (status = 404, description = "Portfolio not found", body = ApiError),
+        (status = 409, description = "portfolio_has_assets or portfolio_provenance_references", body = ApiError),
+        (status = 500, description = "Database failure", body = ApiError)
     )
 )]
 #[delete("/<id>")]
-pub async fn delete_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -> Result<Status, Status> {
-    // Before the asset-count check: otherwise a non-owner could tell "exists and is
+pub async fn delete_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -> Result<Status, ApiFailure> {
+    // Before either conflict check: otherwise a non-owner could tell "exists and is
     // empty" (409) from "does not exist" (404) and use the difference as an
     // existence oracle.
-    require(pool.inner(), user.id, id, Access::Owner).await?;
+    require(pool.inner(), user.id, id, Access::Owner)
+        .await
+        .map_err(ApiFailure::from_status)?;
 
     let portfolio = sqlx::query_as!(
         DbPortfolio,
@@ -514,11 +536,24 @@ pub async fn delete_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -
     )
     .fetch_optional(pool.inner())
     .await
-    .map_err(|_| Status::InternalServerError)?;
+    .map_err(|_| ApiFailure::internal("could not read portfolio"))?;
 
-    match portfolio {
-        Some(_) => {},
-        None => return Err(Status::NotFound),
+    let name = match portfolio {
+        Some(portfolio) => portfolio.name,
+        None => return Err(ApiFailure::not_found("portfolio not found")),
+    };
+
+    // Provenance is checked first.  A portfolio can have both an asset and historical
+    // transactions whose provenance names it; the more specific conflict must win.
+    let provenance_count: i64 = sqlx::query_scalar!(
+        r#"SELECT COUNT(*) AS "count!" FROM transactions WHERE provenance_portfolio_id = $1"#,
+        id
+    )
+    .fetch_one(pool.inner())
+    .await
+    .map_err(|_| ApiFailure::internal("could not count provenance references"))?;
+    if provenance_count > 0 {
+        return Err(provenance_conflict(&name, provenance_count));
     }
 
     // `AS "count!"` is the nullability override again; `COUNT(*)` alone is described
@@ -530,19 +565,45 @@ pub async fn delete_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -
     )
     .fetch_one(pool.inner())
     .await
-    .map_err(|_| Status::InternalServerError)?;
+    .map_err(|_| ApiFailure::internal("could not count assets"))?;
 
     if asset_count > 0 {
-        return Err(Status::Conflict);
+        return Err(ApiFailure::new(
+            Status::Conflict,
+            "portfolio_has_assets",
+            format!("Cannot delete portfolio “{name}”: it still contains assets."),
+            None,
+        ));
     }
 
-    let res = sqlx::query!("DELETE FROM portfolios WHERE id = $1", id)
+    let res = match sqlx::query!("DELETE FROM portfolios WHERE id = $1", id)
         .execute(pool.inner())
         .await
-        .map_err(|_| Status::InternalServerError)?;
+    {
+        Ok(res) => res,
+        Err(error) if is_provenance_fk(&error) => {
+            // A transaction can acquire this provenance between the count and DELETE.
+            // Re-read both values for the response; never mistake an assets FK race for
+            // this constraint.
+            let name = sqlx::query_scalar!("SELECT name FROM portfolios WHERE id = $1", id)
+                .fetch_optional(pool.inner())
+                .await
+                .map_err(|_| ApiFailure::internal("could not re-read portfolio"))?
+                .ok_or_else(|| ApiFailure::not_found("portfolio not found"))?;
+            let count: i64 = sqlx::query_scalar!(
+                r#"SELECT COUNT(*) AS "count!" FROM transactions WHERE provenance_portfolio_id = $1"#,
+                id
+            )
+            .fetch_one(pool.inner())
+            .await
+            .map_err(|_| ApiFailure::internal("could not count provenance references"))?;
+            return Err(provenance_conflict(&name, count));
+        }
+        Err(_) => return Err(ApiFailure::internal("could not delete portfolio")),
+    };
 
     if res.rows_affected() == 0 {
-        return Err(Status::NotFound);
+        return Err(ApiFailure::not_found("portfolio not found"));
     }
 
     Ok(Status::NoContent)
@@ -629,4 +690,38 @@ pub async fn move_asset(
     .await
     .map(Json)
     .map_err(ApiFailure::from_move_error)
+}
+
+#[cfg(test)]
+mod delete_fk_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provenance_fk_classification_does_not_capture_the_assets_fk() {
+        let pool = crate::test_db::test_pool("portfolio_delete_fk_classification").await;
+        let origin: i64 = sqlx::query_scalar(
+            "INSERT INTO portfolios (name, currency, base_currency) VALUES ('Origin', 'USD', 'USD') RETURNING id",
+        )
+        .fetch_one(&pool).await.unwrap();
+        let holder: i64 = sqlx::query_scalar(
+            "INSERT INTO portfolios (name, currency, base_currency) VALUES ('Holder', 'USD', 'USD') RETURNING id",
+        )
+        .fetch_one(&pool).await.unwrap();
+        let asset: i64 = sqlx::query_scalar(
+            "INSERT INTO assets (portfolio_id, symbol, name, asset_type, currency) VALUES ($1, 'VTI', 'Vanguard', 'STOCK', 'USD') RETURNING id",
+        )
+        .bind(holder).fetch_one(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) VALUES ($1, 'BUY', '1', '100', '0', '2024-01-01', $2)",
+        )
+        .bind(asset).bind(origin).execute(&pool).await.unwrap();
+
+        let asset_error = sqlx::query("DELETE FROM portfolios WHERE id = $1")
+            .bind(holder).execute(&pool).await.unwrap_err();
+        assert!(!is_provenance_fk(&asset_error), "assets FK must not be provenance: {asset_error}");
+
+        let provenance_error = sqlx::query("DELETE FROM portfolios WHERE id = $1")
+            .bind(origin).execute(&pool).await.unwrap_err();
+        assert!(is_provenance_fk(&provenance_error), "provenance FK was not recognized: {provenance_error}");
+    }
 }
