@@ -89,7 +89,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -109,7 +109,7 @@ describe('PortfolioDetail', () => {
         portfolio={{ ...mockPortfolio, assets: [] }}
         taxSummary={emptyTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -129,7 +129,7 @@ describe('PortfolioDetail', () => {
         portfolio={{ ...mockPortfolio, assets: [] }}
         taxSummary={emptyTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -150,7 +150,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -173,7 +173,7 @@ describe('PortfolioDetail', () => {
         portfolio={{ ...mockPortfolio, assets: [] }}
         taxSummary={emptyTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -229,7 +229,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={taxSummaryWithLots}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -267,7 +267,7 @@ describe('PortfolioDetail', () => {
         portfolio={{ ...mockPortfolio, assets: [] }}
         taxSummary={emptyTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -290,7 +290,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -320,7 +320,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -352,7 +352,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={onAddTransaction}
         strategy="FIFO"
@@ -419,7 +419,7 @@ describe('PortfolioDetail', () => {
           portfolio={mockPortfolio}
           taxSummary={mockTaxSummary}
           onAddAsset={noop}
-          onDeleteAsset={noop}
+          onDeleteAsset={noop} onMoveAsset={noop}
           onDeletePortfolio={noop}
           onAddTransaction={onAddTransaction}
           strategy="FIFO"
@@ -474,7 +474,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={onAddTransaction}
         strategy="FIFO"
@@ -530,7 +530,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={onAddTransaction}
         strategy="FIFO"
@@ -579,7 +579,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -599,7 +599,7 @@ describe('PortfolioDetail', () => {
         portfolio={{ ...mockPortfolio, assets: [] }}
         taxSummary={emptyTaxSummary}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"
@@ -619,7 +619,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={mockTaxSummary}
         onAddAsset={onAddAsset}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onFetchPortfolioData={noop}
         onAddTransaction={noop}
@@ -654,7 +654,7 @@ describe('PortfolioDetail', () => {
           portfolio={{ ...mockPortfolio, assets: [] }}
           taxSummary={emptyTaxSummary}
           onAddAsset={noop}
-          onDeleteAsset={noop}
+          onDeleteAsset={noop} onMoveAsset={noop}
           onDeletePortfolio={noop}
           onFetchPortfolioData={noop}
           onAddTransaction={noop}
@@ -706,7 +706,7 @@ describe('PortfolioDetail', () => {
           portfolio={{ ...mockPortfolio, assets: [] }}
           taxSummary={emptyTaxSummary}
           onAddAsset={noop}
-          onDeleteAsset={noop}
+          onDeleteAsset={noop} onMoveAsset={noop}
           onDeletePortfolio={noop}
           onFetchPortfolioData={noop}
           onAddTransaction={noop}
@@ -758,7 +758,7 @@ describe('PortfolioDetail', () => {
           portfolio={{ ...mockPortfolio, assets: [] }}
           taxSummary={emptyTaxSummary}
           onAddAsset={noop}
-          onDeleteAsset={noop}
+          onDeleteAsset={noop} onMoveAsset={noop}
           onDeletePortfolio={noop}
           onFetchPortfolioData={noop}
           onAddTransaction={noop}
@@ -807,7 +807,7 @@ describe('PortfolioDetail', () => {
         portfolio={mockPortfolio}
         taxSummary={withLots}
         onAddAsset={noop}
-        onDeleteAsset={noop}
+        onDeleteAsset={noop} onMoveAsset={noop}
         onDeletePortfolio={noop}
         onAddTransaction={noop}
         strategy="FIFO"

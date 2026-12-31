@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import PortfolioDetail, { CreateTxPayload } from './components/PortfolioDetail';
+import MoveAssetDialog from './components/MoveAssetDialog';
 import AnalyticsView from './components/AnalyticsView';
 import TransactionLedger from './components/TransactionLedger';
 import PortfolioStatement from './components/PortfolioStatement';
@@ -157,6 +158,7 @@ function isPlainLeftClick(event: {
 export default function App() {
   const [portfolios, setPortfolios] = useState<Portfolio[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [moveAssetId, setMoveAssetId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>(() => readBootState().tab);
   
   // Tax state
@@ -667,6 +669,19 @@ export default function App() {
 
   const currentPortfolio = portfolios.find(p => p.id === selectedId);
 
+  const handleMoveRefresh = useCallback(async () => {
+    await fetchPortfolios();
+    if (selectedId) await fetchPortfolioData(selectedId);
+  }, [fetchPortfolios, fetchPortfolioData, selectedId]);
+
+  const handleMoveSuccess = useCallback(async (destinationId: number) => {
+    await fetchPortfolios();
+    if (selectedId) await fetchPortfolioData(selectedId);
+    selectPortfolio(destinationId);
+    await fetchPortfolioData(destinationId);
+    setMoveAssetId(null);
+  }, [fetchPortfolios, fetchPortfolioData, selectedId, selectPortfolio]);
+
   // The request the current selection asks for, derived once for both the effect that fetches
   // it and the guard that decides what may render. Built from `reportRequestKey` so the two
   // cannot drift into two different identities.
@@ -936,6 +951,7 @@ export default function App() {
                   taxSummary={taxSummary}
                   onAddAsset={handleAddAsset}
                   onDeleteAsset={handleDeleteAsset}
+                  onMoveAsset={setMoveAssetId}
                   onDeletePortfolio={handleDeletePortfolio}
                   onAddTransaction={handleAddTransaction}
                   onFetchPortfolioData={() => {
@@ -1031,6 +1047,20 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {moveAssetId !== null && currentPortfolio && (() => {
+        const asset = currentPortfolio.assets.find((candidate) => candidate.id === moveAssetId);
+        return asset ? (
+          <MoveAssetDialog
+            asset={asset}
+            sourcePortfolio={currentPortfolio}
+            portfolios={portfolios}
+            onClose={() => setMoveAssetId(null)}
+            onRefresh={handleMoveRefresh}
+            onSuccess={handleMoveSuccess}
+          />
+        ) : null;
+      })()}
 
       {/* NEW PORTFOLIO MODAL */}
       {showNewPortfolioModal && (

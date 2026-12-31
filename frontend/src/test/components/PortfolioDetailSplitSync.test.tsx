@@ -42,7 +42,7 @@ function renderDetail(portfolioValue: Portfolio, onFetchPortfolioData = noop) {
       portfolio={portfolioValue}
       taxSummary={emptyTaxSummary}
       onAddAsset={noop}
-      onDeleteAsset={noop}
+      onDeleteAsset={noop} onMoveAsset={noop}
       onDeletePortfolio={noop}
       onAddTransaction={noop}
       strategy="FIFO"
