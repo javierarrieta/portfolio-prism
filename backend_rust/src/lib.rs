@@ -341,6 +341,7 @@ pub fn build_rocket(
             api_routes::portfolios::get_portfolio,
             api_routes::portfolios::delete_portfolio,
             api_routes::portfolios::update_portfolio,
+            api_routes::portfolios::move_asset,
             api_routes::analytics::get_portfolio_tax_summary,
             // Mounted with the portfolio routes because its path is portfolio-scoped.
             // It is the only write there, and the only split-sync entry point (#50).

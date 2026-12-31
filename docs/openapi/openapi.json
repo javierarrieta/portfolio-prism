@@ -1105,6 +1105,119 @@
         }
       }
     },
+    "/api/portfolios/<source_portfolio_id>/assets/<asset_id>/move": {
+      "post": {
+        "tags": [
+          "crate::api_routes::portfolios"
+        ],
+        "operationId": "move_asset",
+        "parameters": [
+          {
+            "name": "asset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "source_portfolio_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveAssetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Asset moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveAssetResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Same portfolio",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "404": {
+            "description": "Source or destination not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Identity or split conflict / concurrent change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid body or collision_survivor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Database failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Retryable database contention",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/staged-batches": {
       "get": {
         "tags": [
@@ -1849,6 +1962,13 @@
           }
         }
       },
+      "CollisionSurvivor": {
+        "type": "string",
+        "enum": [
+          "destination",
+          "source"
+        ]
+      },
       "ErrorBody": {
         "type": "object",
         "description": "The one body every failure returns. Validation failures carry an empty pair of lists\nand name the offending parameter in `error`; a pricing failure populates them.",
@@ -2060,6 +2180,63 @@
           },
           "to": {
             "type": "string"
+          }
+        }
+      },
+      "MoveAssetRequest": {
+        "type": "object",
+        "required": [
+          "destination_portfolio_id"
+        ],
+        "properties": {
+          "collision_survivor": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CollisionSurvivor"
+              }
+            ],
+            "nullable": true
+          },
+          "destination_portfolio_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "MoveAssetResponse": {
+        "type": "object",
+        "required": [
+          "source_portfolio_id",
+          "destination_portfolio_id",
+          "surviving_asset_id",
+          "merged",
+          "transactions_reassigned",
+          "duplicate_splits_removed"
+        ],
+        "properties": {
+          "destination_portfolio_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "duplicate_splits_removed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "merged": {
+            "type": "boolean"
+          },
+          "source_portfolio_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "surviving_asset_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "transactions_reassigned": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },

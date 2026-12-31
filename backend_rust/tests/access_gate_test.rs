@@ -88,13 +88,13 @@ fn the_real_tree_passes_the_gate() {
         // routes, and 27 with both — which is what this tree was. Git resolved the
         // assertion to 24 on its own because both branches wrote the same edit from the
         // same base; the merged truth is the sum, and neither branch could have known it.
-        // 28 since `POST /api/tokens/revoke-all` joined the token routes, and 29 since
-        // `POST /api/assets/resolve-identity` joined the surface. The count is
-        // pinned rather than range-checked on purpose — a handler the script failed to see
-        // would show up here as a smaller number, which is the only way an invisible
-        // handler is ever noticed.
-        text.contains("handlers inspected: 29"),
-        "the gate should account for all 29 handlers, said:\n{text}"
+        // 28 since `POST /api/tokens/revoke-all` joined the token routes, 29 since
+        // `POST /api/assets/resolve-identity` joined the surface, and 30 since the
+        // asset move route joined it. The count is pinned rather than range-checked on
+        // purpose — a handler the script failed to see would show up here as a smaller
+        // number, which is the only way an invisible handler is ever noticed.
+        text.contains("handlers inspected: 30"),
+        "the gate should account for all 30 handlers, said:\n{text}"
     );
 }
 

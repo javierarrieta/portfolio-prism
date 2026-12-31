@@ -52,6 +52,7 @@ async fn all_api_routes(caller: &str) -> Vec<(Method, String)> {
                 .unwrap()
                 .replace("<id>", "1")
                 .replace("<portfolio_id>", "1")
+                .replace("<source_portfolio_id>", "1")
                 .replace("<asset_id>", "1")
                 // A staged-batch handle is 64 hex characters, and the sweep sends a real
                 // one so the route is exercised rather than its parser. This list is a
@@ -286,11 +287,11 @@ async fn every_api_route_is_unauthenticated_without_a_session() {
     }
     assert_eq!(
         // 21 on main, 24 with the token routes, 24 with the staged-batch routes, 27
-        // with both, 28 since `POST /api/tokens/revoke-all`, and 29 since
-        // `POST /api/assets/resolve-identity`. The sweep enumerates the
-        // mounted surface, so this number moving is the only signal that a route was
-        // added without anyone deciding how it authenticates.
-        checked, 29,
+        // with both, 28 since `POST /api/tokens/revoke-all`, 29 since
+        // `POST /api/assets/resolve-identity`, and 30 since the asset move route. The
+        // sweep enumerates the mounted surface, so this number moving is the only signal
+        // that a route was added without anyone deciding how it authenticates.
+        checked, 30,
         "the sweep must cover the whole mounted surface"
     );
 }
@@ -345,8 +346,8 @@ async fn every_api_route_reaches_a_handler_with_a_session() {
         checked += 1;
     }
     assert_eq!(
-        // 29 mounted routes less the one network route the sweep must not reach.
-        checked, 28,
+        // 30 mounted routes less the one network route the sweep must not reach.
+        checked, 29,
         "the sweep covers the mounted surface bar the network route"
     );
 }

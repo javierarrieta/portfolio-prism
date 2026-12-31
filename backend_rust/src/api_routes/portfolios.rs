@@ -1,10 +1,119 @@
 use rocket::{State, serde::json::Json, http::Status};
+use rocket::data::{Data, ToByteUnit};
+use rocket::http::Header;
+use rocket::request::Request;
+use rocket::response::{self, Responder};
 use crate::db::DbPool;
 use std::collections::HashMap;
 use crate::models::{Portfolio as DbPortfolio, Asset as DbAsset, Transaction as DbTransaction};
-use crate::schemas::{AssetOut, PortfolioCreate, PortfolioOut, PortfolioUpdate, TransactionOut};
-use crate::access::{require, Access};
+use crate::schemas::{
+    ApiError, AssetOut, MoveAssetRequest, MoveAssetResponse, PortfolioCreate, PortfolioOut,
+    PortfolioUpdate, TransactionOut,
+};
+use crate::access::{require, require_asset_in, Access};
 use crate::auth::guard::AuthedUser;
+
+/// The common error response for portfolio writes.  The response type owns its
+/// status and optional retry header; a tuple cannot carry `Retry-After` on a 503.
+pub struct ApiFailure {
+    status: Status,
+    retry_after: bool,
+    body: Json<ApiError>,
+}
+
+impl ApiFailure {
+    pub fn new(
+        status: Status,
+        code: &'static str,
+        detail: impl Into<String>,
+        transactions: Option<i64>,
+    ) -> Self {
+        Self {
+            status,
+            retry_after: false,
+            body: Json(ApiError {
+                error: code,
+                detail: detail.into(),
+                transactions,
+            }),
+        }
+    }
+
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::new(Status::NotFound, "not_found", detail, None)
+    }
+
+    pub fn conflict(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(Status::Conflict, code, detail, None)
+    }
+
+    pub fn unprocessable(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(Status::UnprocessableEntity, code, detail, None)
+    }
+
+    pub fn service_unavailable() -> Self {
+        Self {
+            status: Status::ServiceUnavailable,
+            retry_after: true,
+            body: Json(ApiError {
+                error: "service_unavailable",
+                detail: "the move hit a retryable database condition; try again".into(),
+                transactions: None,
+            }),
+        }
+    }
+
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self::new(Status::InternalServerError, "internal_error", detail, None)
+    }
+
+    pub fn from_status(status: Status) -> Self {
+        if status == Status::NotFound {
+            Self::not_found("resource not found")
+        } else if status == Status::Unauthorized {
+            Self::new(status, "unauthorized", "authentication required", None)
+        } else if status == Status::Forbidden {
+            Self::new(status, "forbidden", "access denied", None)
+        } else if status == Status::BadRequest {
+            Self::new(status, "bad_request", "bad request", None)
+        } else if status == Status::Conflict {
+            Self::new(status, "conflict", "conflict", None)
+        } else if status == Status::ServiceUnavailable {
+            Self::service_unavailable()
+        } else {
+            Self::internal("database failure")
+        }
+    }
+
+    pub fn from_move_error(err: crate::services::move_assets::MoveError) -> Self {
+        use crate::services::move_assets::MoveError;
+        match err {
+            MoveError::NotFound => Self::not_found("source or destination not found"),
+            MoveError::SamePortfolio => Self::new(
+                Status::BadRequest,
+                "same_portfolio",
+                "source and destination are the same portfolio",
+                None,
+            ),
+            MoveError::AmbiguousIdentity(detail) => Self::conflict("ambiguous_identity", detail),
+            MoveError::SplitConflict(detail) => Self::conflict("split_conflict", detail),
+            MoveError::ConcurrentChange(detail) => Self::conflict("concurrent_change", detail),
+            MoveError::Retryable => Self::service_unavailable(),
+            MoveError::Database => Self::internal("database failure; nothing changed"),
+        }
+    }
+}
+
+impl<'r> Responder<'r, 'static> for ApiFailure {
+    fn respond_to(self, req: &'r Request<'_>) -> response::Result<'static> {
+        let mut response = self.body.respond_to(req)?;
+        response.set_status(self.status);
+        if self.retry_after {
+            response.adjoin_header(Header::new("Retry-After", "2"));
+        }
+        Ok(response)
+    }
+}
 
 #[utoipa::path(
     post,
@@ -437,4 +546,87 @@ pub async fn delete_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -
     }
 
     Ok(Status::NoContent)
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/portfolios/<source_portfolio_id>/assets/<asset_id>/move",
+    request_body = MoveAssetRequest,
+    responses(
+        (status = 200, description = "Asset moved", body = MoveAssetResponse),
+        (status = 400, description = "Same portfolio", body = ApiError),
+        (status = 404, description = "Source or destination not found", body = ApiError),
+        (status = 409, description = "Identity or split conflict / concurrent change", body = ApiError),
+        (status = 422, description = "Invalid body or collision_survivor", body = ApiError),
+        (status = 503, description = "Retryable database contention", body = ApiError),
+        (status = 500, description = "Database failure", body = ApiError)
+    )
+)]
+#[post("/<source_portfolio_id>/assets/<asset_id>/move", data = "<body>")]
+pub async fn move_asset(
+    user: AuthedUser,
+    source_portfolio_id: i64,
+    asset_id: i64,
+    pool: &State<DbPool>,
+    body: Data<'_>,
+) -> Result<Json<MoveAssetResponse>, ApiFailure> {
+    let raw = body
+        .open(16.kibibytes())
+        .into_bytes()
+        .await
+        .map_err(|_| ApiFailure::unprocessable("invalid_body", "the body could not be read"))?;
+    if !raw.is_complete() {
+        return Err(ApiFailure::unprocessable(
+            "invalid_body",
+            "the move body is too large",
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&raw.value)
+        .map_err(|_| ApiFailure::unprocessable("invalid_body", "the body is not valid JSON"))?;
+    if let Some(survivor) = value.get("collision_survivor") {
+        if !survivor.is_null() {
+            match survivor.as_str() {
+                Some("destination") | Some("source") => {}
+                _ => {
+                    return Err(ApiFailure::unprocessable(
+                        "invalid_collision_survivor",
+                        "collision_survivor must be \"destination\" or \"source\"",
+                    ));
+                }
+            }
+        }
+    }
+    let request: MoveAssetRequest = serde_json::from_value(value)
+        .map_err(|error| {
+            ApiFailure::unprocessable("invalid_body", format!("invalid move body: {error}"))
+        })?;
+
+    require_asset_in(
+        pool.inner(),
+        user.id,
+        source_portfolio_id,
+        asset_id,
+        Access::Owner,
+    )
+    .await
+    .map_err(ApiFailure::from_status)?;
+    require(
+        pool.inner(),
+        user.id,
+        request.destination_portfolio_id,
+        Access::Owner,
+    )
+    .await
+    .map_err(ApiFailure::from_status)?;
+
+    crate::services::move_assets::move_asset(
+        pool.inner(),
+        user.id,
+        source_portfolio_id,
+        asset_id,
+        &request,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiFailure::from_move_error)
 }

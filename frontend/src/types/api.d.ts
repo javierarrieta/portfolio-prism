@@ -102,6 +102,9 @@ export interface paths {
   "/api/portfolios/<portfolio_id>/transactions": {
     get: operations["list_portfolio_transactions"];
   };
+  "/api/portfolios/<source_portfolio_id>/assets/<asset_id>/move": {
+    post: operations["move_asset"];
+  };
   "/api/staged-batches": {
     /**
      * List the caller's staged batches, newest first.
@@ -361,6 +364,8 @@ export interface components {
       name: string;
       provider_symbol: string;
     };
+    /** @enum {string} */
+    CollisionSurvivor: "destination" | "source";
     /**
      * @description The one body every failure returns. Validation failures carry an empty pair of lists
      * and name the offending parameter in `error`; a pricing failure populates them.
@@ -449,6 +454,24 @@ export interface components {
     MissingRate: {
       from: string;
       to: string;
+    };
+    MoveAssetRequest: {
+      collision_survivor?: components["schemas"]["CollisionSurvivor"] | null;
+      /** Format: int64 */
+      destination_portfolio_id: number;
+    };
+    MoveAssetResponse: {
+      /** Format: int64 */
+      destination_portfolio_id: number;
+      /** Format: int64 */
+      duplicate_splits_removed: number;
+      merged: boolean;
+      /** Format: int64 */
+      source_portfolio_id: number;
+      /** Format: int64 */
+      surviving_asset_id: number;
+      /** Format: int64 */
+      transactions_reassigned: number;
     };
     Portfolio: {
       base_currency: string;
@@ -1552,6 +1575,67 @@ export interface operations {
       /** @description Portfolio not found */
       404: {
         content: never;
+      };
+    };
+  };
+  move_asset: {
+    parameters: {
+      path: {
+        asset_id: number;
+        source_portfolio_id: number;
+      };
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["MoveAssetRequest"];
+      };
+    };
+    responses: {
+      /** @description Asset moved */
+      200: {
+        content: {
+          "application/json": components["schemas"]["MoveAssetResponse"];
+        };
+      };
+      /** @description Same portfolio */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Not authenticated */
+      401: {
+        content: never;
+      };
+      /** @description Source or destination not found */
+      404: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Identity or split conflict / concurrent change */
+      409: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Invalid body or collision_survivor */
+      422: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Database failure */
+      500: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Retryable database contention */
+      503: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
       };
     };
   };
