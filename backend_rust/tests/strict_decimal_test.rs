@@ -113,7 +113,7 @@ fn the_response_codec_still_accepts_a_number_and_that_is_not_an_oversight() {
     // response serializer at ~55 sites and its `visit_f64` arm is load-bearing for
     // `TaxLot` and `AssetTaxSummary`; making the response side strict would turn every tax
     // figure the app has ever answered into a deserialization failure.
-    let json = r#"{"id":1,"asset_id":1,"type":"BUY","quantity":10,"price":1.5,"fee":0,"date":"2024-06-15T12:00:00Z"}"#;
+    let json = r#"{"id":1,"asset_id":1,"type":"BUY","quantity":10,"price":1.5,"fee":0,"date":"2024-06-15T12:00:00Z","provenance_portfolio_id":1,"provenance_portfolio_name":"Origin"}"#;
     let out: TransactionOut = serde_json::from_str(json)
         .expect("the read side stays lenient on purpose — see strict_decimal_json's comment");
     assert_eq!(out.quantity, Decimal::from(10));

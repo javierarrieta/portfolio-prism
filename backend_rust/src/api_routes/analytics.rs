@@ -545,6 +545,8 @@ pub async fn get_transaction_sell_pnl(
         fx_applied,
         split_applied,
         sell_date: breakdown.sell_date,
+        sell_provenance_portfolio_id: breakdown.sell_provenance_portfolio_id,
+        sell_provenance_portfolio_name: breakdown.sell_provenance_portfolio_name.clone(),
         sold_qty: breakdown.sold_qty,
         // As entered, in asset currency.
         price: crate::db_types::str_to_decimal(&tx.price),

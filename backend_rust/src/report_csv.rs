@@ -26,7 +26,7 @@ use rust_decimal::Decimal;
 /// `lot_pnl` is the one column whose sum over `SOLD_LOT` rows is a figure at all
 /// (`AssetTotals.realized_in_window`); every sell-level column repeats on each lot row and
 /// must not be summed, and every `asset_*` column is already a total.
-pub const CSV_COLUMNS: [&str; 49] = [
+pub const CSV_COLUMNS: [&str; 53] = [
     // run context
     "row_type", "portfolio_id", "portfolio_name", "base_currency", "strategy",
     "threshold_days", "window_from", "window_to", "splits_note",
@@ -37,11 +37,15 @@ pub const CSV_COLUMNS: [&str; 49] = [
     "asset_realized_in_window", "asset_realized_cumulative", "asset_unrealized_at_end",
     "asset_market_value", "asset_cost_basis",
     // sell context, repeated on each of the sell's lot rows
-    "sell_transaction_id", "sell_date", "sold_qty", "sell_price_in_asset_currency",
+    "sell_transaction_id", "sell_date",
+    "sell_provenance_portfolio_id", "sell_provenance_portfolio_name",
+    "sold_qty", "sell_price_in_asset_currency",
     "sell_fee_in_asset_currency", "proceeds", "cost_basis", "realized_pnl", "matched_qty",
     "unmatched_qty",
     // the buy lot a sell consumed
-    "buy_transaction_id", "buy_date", "buy_price_in_base_currency", "unit_cost",
+    "buy_transaction_id", "buy_date",
+    "buy_provenance_portfolio_id", "buy_provenance_portfolio_name",
+    "buy_price_in_base_currency", "unit_cost",
     "lot_matched_qty", "lot_qty_before_match", "lot_cost_basis", "lot_proceeds", "lot_pnl",
     "holding_days", "term",
     // the lot still open at the window end
@@ -148,6 +152,8 @@ fn render_row(
         row.sell_date
             .map(|d| d.to_rfc3339_opts(SecondsFormat::AutoSi, true))
             .unwrap_or_default(),
+        row.sell_provenance_portfolio_id.map(|v| v.to_string()).unwrap_or_default(),
+        row.sell_provenance_portfolio_name.as_deref().map(text_cell).unwrap_or_default(),
         decimal_cell(row.sold_qty),
         decimal_cell(row.sell_price),
         decimal_cell(row.sell_fee),
@@ -160,6 +166,8 @@ fn render_row(
         row.buy_date
             .map(|d| d.to_rfc3339_opts(SecondsFormat::AutoSi, true))
             .unwrap_or_default(),
+        row.buy_provenance_portfolio_id.map(|v| v.to_string()).unwrap_or_default(),
+        row.buy_provenance_portfolio_name.as_deref().map(text_cell).unwrap_or_default(),
         decimal_cell(row.buy_price),
         decimal_cell(row.unit_cost),
         decimal_cell(row.lot_matched_qty),

@@ -79,6 +79,8 @@ fn fixture_breakdown(sell_id: i64) -> SellBreakdown {
     SellBreakdown {
         sell_transaction_id: sell_id,
         sell_date: ts("2024-12-01"),
+        sell_provenance_portfolio_id: 1,
+        sell_provenance_portfolio_name: "Origin".to_string(),
         sold_qty: dec("100.0"),
         matched_qty: dec("80.0"),
         unmatched_qty: dec("20.0"),
@@ -89,6 +91,8 @@ fn fixture_breakdown(sell_id: i64) -> SellBreakdown {
             LotMatch {
                 buy_transaction_id: 1,
                 buy_date: ts("2024-01-01"),
+                buy_provenance_portfolio_id: 1,
+                buy_provenance_portfolio_name: "Origin".to_string(),
                 buy_price: dec("100.0"),
                 unit_cost: dec("100.0"),
                 matched_qty: dec("60.0"),
@@ -102,6 +106,8 @@ fn fixture_breakdown(sell_id: i64) -> SellBreakdown {
             LotMatch {
                 buy_transaction_id: 2,
                 buy_date: ts("2024-02-01"),
+                buy_provenance_portfolio_id: 1,
+                buy_provenance_portfolio_name: "Origin".to_string(),
                 buy_price: dec("100.0"),
                 unit_cost: dec("100.0"),
                 matched_qty: dec("20.0"),
@@ -191,6 +197,8 @@ fn an_open_lot_row_maps_every_dated_lot_field_and_leaves_the_sell_side_null() {
     let lot = DatedLot {
         buy_transaction_id: 7,
         buy_date: ts("2024-01-01"),
+        buy_provenance_portfolio_id: 1,
+        buy_provenance_portfolio_name: "Origin".to_string(),
         buy_price: dec("100.0"),
         original_qty: dec("120.0"),
         remaining_qty: dec("80.0"),

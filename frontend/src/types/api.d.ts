@@ -427,6 +427,9 @@ export interface components {
       buy_date: string;
       buy_price: string;
       /** Format: int64 */
+      buy_provenance_portfolio_id: number;
+      buy_provenance_portfolio_name: string;
+      /** Format: int64 */
       buy_transaction_id: number;
       cost_basis: string;
       /** Format: int64 */
@@ -462,6 +465,7 @@ export interface components {
     };
     PortfolioOut: {
       assets: components["schemas"]["AssetOut"][];
+      base_currency: string;
       currency: string;
       description?: string | null;
       /** Format: int64 */
@@ -557,6 +561,9 @@ export interface components {
        */
       buy_price?: string | null;
       /** Format: int64 */
+      buy_provenance_portfolio_id?: number | null;
+      buy_provenance_portfolio_name?: string | null;
+      /** Format: int64 */
       buy_transaction_id?: number | null;
       /**
        * @description Sell-level, **matched quantity only**, in the portfolio's base currency. Summed
@@ -603,6 +610,9 @@ export interface components {
       sell_fee?: string | null;
       /** @description As entered, in `asset_currency`. */
       sell_price?: string | null;
+      /** Format: int64 */
+      sell_provenance_portfolio_id?: number | null;
+      sell_provenance_portfolio_name?: string | null;
       /** Format: int64 */
       sell_transaction_id?: number | null;
       sold_qty?: string | null;
@@ -676,6 +686,9 @@ export interface components {
       roi?: string | null;
       /** Format: date-time */
       sell_date: string;
+      /** Format: int64 */
+      sell_provenance_portfolio_id: number;
+      sell_provenance_portfolio_name: string;
       sold_qty: string;
       /**
        * @description A SPLIT on this asset dated on or before the sell: buy prices in the
@@ -713,6 +726,9 @@ export interface components {
       /** Format: date-time */
       buy_date: string;
       buy_price: string;
+      /** Format: int64 */
+      buy_provenance_portfolio_id: number;
+      buy_provenance_portfolio_name: string;
       /**
        * Format: int64
        * @description The buy that opened this lot. Present so a lot can be joined back to the ledger
@@ -793,6 +809,9 @@ export interface components {
       /** Format: int64 */
       id: number;
       price: string;
+      /** Format: int64 */
+      provenance_portfolio_id: number;
+      provenance_portfolio_name: string;
       quantity: string;
       type: string;
     };
@@ -813,6 +832,9 @@ export interface components {
       /** Format: int64 */
       id: number;
       price: string;
+      /** Format: int64 */
+      provenance_portfolio_id: number;
+      provenance_portfolio_name: string;
       quantity: string;
       type: string;
     };

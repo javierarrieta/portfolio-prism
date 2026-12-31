@@ -793,6 +793,8 @@ pub async fn create_transaction(
         price: crate::db_types::str_to_decimal(&res.price),
         fee: crate::db_types::str_to_decimal(&res.fee),
         date: res.date,
+        provenance_portfolio_id: res.provenance_portfolio_id,
+        provenance_portfolio_name: res.provenance_portfolio_name,
     }))
 }
 
@@ -848,6 +850,8 @@ pub async fn list_portfolio_transactions(user: AuthedUser, portfolio_id: i64, po
         price: crate::db_types::str_to_decimal(&t.price),
         fee: crate::db_types::str_to_decimal(&t.fee),
         date: t.date,
+        provenance_portfolio_id: t.provenance_portfolio_id,
+        provenance_portfolio_name: t.provenance_portfolio_name,
     }).collect();
 
     Ok(Json(out))

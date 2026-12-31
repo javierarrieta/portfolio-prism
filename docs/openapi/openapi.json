@@ -1988,6 +1988,8 @@
         "required": [
           "buy_transaction_id",
           "buy_date",
+          "buy_provenance_portfolio_id",
+          "buy_provenance_portfolio_name",
           "buy_price",
           "unit_cost",
           "matched_qty",
@@ -2003,6 +2005,13 @@
             "format": "date-time"
           },
           "buy_price": {
+            "type": "string"
+          },
+          "buy_provenance_portfolio_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "buy_provenance_portfolio_name": {
             "type": "string"
           },
           "buy_transaction_id": {
@@ -2107,6 +2116,7 @@
           "id",
           "name",
           "currency",
+          "base_currency",
           "assets"
         ],
         "properties": {
@@ -2115,6 +2125,9 @@
             "items": {
               "$ref": "#/components/schemas/AssetOut"
             }
+          },
+          "base_currency": {
+            "type": "string"
           },
           "currency": {
             "type": "string"
@@ -2271,6 +2284,15 @@
             "description": "Split-adjusted, in the portfolio's **base** currency — converted at the buy's own\ndate. NOT `asset_currency`: `DatedLot.buy_price` and `LotMatch.buy_price` are both\n`tx_price * get_rate(asset, base, buy_date)`, and the frontend already renders\n`LotMatch.buy_price` with the base currency (`SellPnlModal.tsx:272`). The sell-side\nprice on the same row IS asset currency, so the two columns must not share a label.",
             "nullable": true
           },
+          "buy_provenance_portfolio_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "buy_provenance_portfolio_name": {
+            "type": "string",
+            "nullable": true
+          },
           "buy_transaction_id": {
             "type": "integer",
             "format": "int64",
@@ -2367,6 +2389,15 @@
           "sell_price": {
             "type": "string",
             "description": "As entered, in `asset_currency`.",
+            "nullable": true
+          },
+          "sell_provenance_portfolio_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "sell_provenance_portfolio_name": {
+            "type": "string",
             "nullable": true
           },
           "sell_transaction_id": {
@@ -2512,6 +2543,8 @@
           "fx_applied",
           "split_applied",
           "sell_date",
+          "sell_provenance_portfolio_id",
+          "sell_provenance_portfolio_name",
           "sold_qty",
           "price",
           "fee",
@@ -2571,6 +2604,13 @@
           "sell_date": {
             "type": "string",
             "format": "date-time"
+          },
+          "sell_provenance_portfolio_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sell_provenance_portfolio_name": {
+            "type": "string"
           },
           "sold_qty": {
             "type": "string"
@@ -2650,6 +2690,8 @@
         "required": [
           "buy_transaction_id",
           "buy_date",
+          "buy_provenance_portfolio_id",
+          "buy_provenance_portfolio_name",
           "buy_price",
           "original_qty",
           "remaining_qty",
@@ -2662,6 +2704,13 @@
             "format": "date-time"
           },
           "buy_price": {
+            "type": "string"
+          },
+          "buy_provenance_portfolio_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "buy_provenance_portfolio_name": {
             "type": "string"
           },
           "buy_transaction_id": {
@@ -2812,7 +2861,9 @@
           "quantity",
           "price",
           "fee",
-          "date"
+          "date",
+          "provenance_portfolio_id",
+          "provenance_portfolio_name"
         ],
         "properties": {
           "asset_id": {
@@ -2831,6 +2882,13 @@
             "format": "int64"
           },
           "price": {
+            "type": "string"
+          },
+          "provenance_portfolio_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "provenance_portfolio_name": {
             "type": "string"
           },
           "quantity": {
@@ -2878,7 +2936,9 @@
           "quantity",
           "price",
           "fee",
-          "date"
+          "date",
+          "provenance_portfolio_id",
+          "provenance_portfolio_name"
         ],
         "properties": {
           "asset_id": {
@@ -2897,6 +2957,13 @@
             "format": "int64"
           },
           "price": {
+            "type": "string"
+          },
+          "provenance_portfolio_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "provenance_portfolio_name": {
             "type": "string"
           },
           "quantity": {

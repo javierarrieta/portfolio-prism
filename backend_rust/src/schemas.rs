@@ -48,6 +48,8 @@ pub struct TransactionOut {
     #[serde(with = "decimal_json")]
     pub fee: Decimal,
     pub date: DateTime<Utc>,
+    pub provenance_portfolio_id: i64,
+    pub provenance_portfolio_name: String,
 }
 
 // --- Asset ---
@@ -103,6 +105,7 @@ pub struct PortfolioOut {
     pub name: String,
     pub description: Option<String>,
     pub currency: String,
+    pub base_currency: String,
     pub assets: Vec<AssetOut>,
     /// When the least recently synced asset in this portfolio last synced splits,
     /// or `None` when any asset has never synced. `None` is not "long ago" — it means
@@ -191,6 +194,8 @@ pub struct TaxLot {
     /// row a person is reading.
     pub buy_transaction_id: i64,
     pub buy_date: DateTime<Utc>,
+    pub buy_provenance_portfolio_id: i64,
+    pub buy_provenance_portfolio_name: String,
     #[serde(with = "decimal_json")]
     pub buy_price: Decimal,
     #[serde(with = "decimal_json")]
@@ -235,6 +240,8 @@ pub struct AssetTaxSummary {
 pub struct LotMatch {
     pub buy_transaction_id: i64,
     pub buy_date: DateTime<Utc>,
+    pub buy_provenance_portfolio_id: i64,
+    pub buy_provenance_portfolio_name: String,
     #[serde(with = "decimal_json")]
     pub buy_price: Decimal,
     #[serde(with = "decimal_json")]
@@ -264,6 +271,8 @@ pub struct LotMatch {
 pub struct SellBreakdown {
     pub sell_transaction_id: i64,
     pub sell_date: DateTime<Utc>,
+    pub sell_provenance_portfolio_id: i64,
+    pub sell_provenance_portfolio_name: String,
     #[serde(with = "decimal_json")]
     pub sold_qty: Decimal,
     #[serde(with = "decimal_json")]
@@ -286,6 +295,8 @@ pub struct SellBreakdown {
 pub struct DatedLot {
     pub buy_transaction_id: i64,
     pub buy_date: DateTime<Utc>,
+    pub buy_provenance_portfolio_id: i64,
+    pub buy_provenance_portfolio_name: String,
     /// Split-adjusted purchase price per unit, **in the portfolio's base currency** —
     /// converted at the buy's own date, not the asset's own currency. The value is
     /// `tx_price * get_rate(asset, base, buy_date)`, which is what the undated `TaxLot`
@@ -347,6 +358,8 @@ pub struct SellPnlResponse {
     /// matches are split-adjusted rather than as entered.
     pub split_applied: bool,
     pub sell_date: DateTime<Utc>,
+    pub sell_provenance_portfolio_id: i64,
+    pub sell_provenance_portfolio_name: String,
     #[serde(with = "decimal_json")]
     pub sold_qty: Decimal,
     #[serde(with = "decimal_json")]
@@ -553,6 +566,8 @@ pub struct ReportRow {
     // every lot row of that sell so the file pivots, exactly as `sellPnlCsv.ts` does.
     pub sell_transaction_id: Option<i64>,
     pub sell_date: Option<DateTime<Utc>>,
+    pub sell_provenance_portfolio_id: Option<i64>,
+    pub sell_provenance_portfolio_name: Option<String>,
     #[serde(with = "decimal_opt_json")]
     pub sold_qty: Option<Decimal>,
     /// As entered, in `asset_currency`.
@@ -585,6 +600,8 @@ pub struct ReportRow {
     // Buy-lot cells: present on SOLD_LOT and OPEN_LOT.
     pub buy_transaction_id: Option<i64>,
     pub buy_date: Option<DateTime<Utc>>,
+    pub buy_provenance_portfolio_id: Option<i64>,
+    pub buy_provenance_portfolio_name: Option<String>,
     /// Split-adjusted, in the portfolio's **base** currency — converted at the buy's own
     /// date. NOT `asset_currency`: `DatedLot.buy_price` and `LotMatch.buy_price` are both
     /// `tx_price * get_rate(asset, base, buy_date)`, and the frontend already renders
@@ -635,10 +652,14 @@ impl ReportRow {
             price_date_used: None,
             fx_rate_date_used: None,
             price_source,
-            sell_transaction_id: None, sell_date: None, sold_qty: None, sell_price: None,
+            sell_transaction_id: None, sell_date: None,
+            sell_provenance_portfolio_id: None, sell_provenance_portfolio_name: None,
+            sold_qty: None, sell_price: None,
             sell_fee: None, proceeds: None, cost_basis: None, realized_pnl: None,
             matched_qty: None, unmatched_qty: None,
-            buy_transaction_id: None, buy_date: None, buy_price: None, unit_cost: None,
+            buy_transaction_id: None, buy_date: None,
+            buy_provenance_portfolio_id: None, buy_provenance_portfolio_name: None,
+            buy_price: None, unit_cost: None,
             lot_matched_qty: None, lot_qty_before_match: None, lot_cost_basis: None,
             lot_proceeds: None, lot_pnl: None, holding_days: None, term: None,
             original_qty: None, remaining_qty: None, market_value: None,
@@ -662,6 +683,8 @@ impl ReportRow {
         row.fx_rate_date_used = fx_rate_date_used;
         row.sell_transaction_id = Some(sell.id);
         row.sell_date = Some(sell.date);
+        row.sell_provenance_portfolio_id = Some(breakdown.sell_provenance_portfolio_id);
+        row.sell_provenance_portfolio_name = Some(breakdown.sell_provenance_portfolio_name.clone());
         row.sold_qty = Some(breakdown.sold_qty);
         row.sell_price = Some(crate::db_types::str_to_decimal(&sell.price));
         row.sell_fee = Some(crate::db_types::str_to_decimal(&sell.fee));
@@ -672,6 +695,8 @@ impl ReportRow {
         row.unmatched_qty = Some(breakdown.unmatched_qty);
         row.buy_transaction_id = Some(matched.buy_transaction_id);
         row.buy_date = Some(matched.buy_date);
+        row.buy_provenance_portfolio_id = Some(matched.buy_provenance_portfolio_id);
+        row.buy_provenance_portfolio_name = Some(matched.buy_provenance_portfolio_name.clone());
         row.buy_price = Some(matched.buy_price);
         row.unit_cost = Some(matched.unit_cost);
         row.lot_matched_qty = Some(matched.matched_qty);
@@ -703,6 +728,8 @@ impl ReportRow {
         row.fx_rate_date_used = fx_rate_date_used;
         row.sell_transaction_id = Some(sell.id);
         row.sell_date = Some(sell.date);
+        row.sell_provenance_portfolio_id = Some(breakdown.sell_provenance_portfolio_id);
+        row.sell_provenance_portfolio_name = Some(breakdown.sell_provenance_portfolio_name.clone());
         row.sold_qty = Some(breakdown.sold_qty);
         row.sell_price = Some(crate::db_types::str_to_decimal(&sell.price));
         row.sell_fee = Some(crate::db_types::str_to_decimal(&sell.fee));
@@ -724,6 +751,8 @@ impl ReportRow {
         row.fx_rate_date_used = fx_rate_date_used;
         row.buy_transaction_id = Some(lot.buy_transaction_id);
         row.buy_date = Some(lot.buy_date);
+        row.buy_provenance_portfolio_id = Some(lot.buy_provenance_portfolio_id);
+        row.buy_provenance_portfolio_name = Some(lot.buy_provenance_portfolio_name.clone());
         row.buy_price = Some(lot.buy_price);
         row.unit_cost = Some(lot.unit_cost);
         row.original_qty = Some(lot.original_qty);
@@ -858,6 +887,8 @@ mod tests {
             price: Decimal::from_str("200.0").unwrap(),
             fee: Decimal::from_str("5.0").unwrap(),
             date: sample_datetime(),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         };
         let json = serde_json::to_string(&tx).unwrap();
         let deserialized: TransactionOut = serde_json::from_str(&json).unwrap();
@@ -907,6 +938,7 @@ mod tests {
             name: "Test".to_string(),
             description: Some("A test portfolio".to_string()),
             currency: "EUR".to_string(),
+            base_currency: "EUR".to_string(),
             assets: vec![],
             splits_last_synced_at: None,
         };
@@ -945,6 +977,8 @@ mod tests {
         let lot = TaxLot {
             buy_transaction_id: 7,
             buy_date: sample_datetime(),
+            buy_provenance_portfolio_id: 1,
+            buy_provenance_portfolio_name: "Origin".to_string(),
             buy_price: Decimal::from_str("150.0").unwrap(),
             original_qty: Decimal::from_str("100.0").unwrap(),
             remaining_qty: Decimal::from_str("75.0").unwrap(),
@@ -1007,6 +1041,8 @@ mod tests {
         let m = LotMatch {
             buy_transaction_id: 11,
             buy_date: sample_datetime(),
+            buy_provenance_portfolio_id: 1,
+            buy_provenance_portfolio_name: "Origin".to_string(),
             buy_price: Decimal::from_str("100.0").unwrap(),
             unit_cost: Decimal::from_str("100.5").unwrap(),
             matched_qty: Decimal::from_str("60.0").unwrap(),
@@ -1030,6 +1066,8 @@ mod tests {
         let b = SellBreakdown {
             sell_transaction_id: 42,
             sell_date: sample_datetime(),
+            sell_provenance_portfolio_id: 1,
+            sell_provenance_portfolio_name: "Origin".to_string(),
             sold_qty: Decimal::from_str("80.0").unwrap(),
             matched_qty: Decimal::from_str("80.0").unwrap(),
             unmatched_qty: Decimal::ZERO,
@@ -1053,6 +1091,8 @@ mod tests {
             currency: "USD".to_string(), asset_currency: "USD".to_string(),
             fx_applied: false, split_applied: false,
             sell_date: sample_datetime(),
+            sell_provenance_portfolio_id: 1,
+            sell_provenance_portfolio_name: "Origin".to_string(),
             sold_qty: Decimal::from_str("50.0").unwrap(),
             price: Decimal::from_str("120.0").unwrap(),
             fee: Decimal::ZERO,

@@ -48,6 +48,7 @@ pub async fn create_portfolio(
                 name: p.name,
                 description: p.description,
                 currency: p.currency,
+                base_currency: p.base_currency,
                 assets,
                 splits_last_synced_at: split_sync_age(pool.inner(), p.id).await
                     .map_err(|_| Status::InternalServerError)?,
@@ -189,6 +190,8 @@ async fn fetch_assets_for_portfolio(pool: &DbPool, portfolio_id: i64) -> Result<
                 price: crate::db_types::str_to_decimal(&tx.price),
                 fee: crate::db_types::str_to_decimal(&tx.fee),
                 date: tx.date,
+                provenance_portfolio_id: tx.provenance_portfolio_id,
+                provenance_portfolio_name: tx.provenance_portfolio_name,
             });
     }
 
@@ -273,6 +276,7 @@ pub async fn list_portfolios(
         name: p.name,
         description: p.description,
         currency: p.currency,
+        base_currency: p.base_currency,
         assets: by_portfolio.remove(&p.id).unwrap_or_default(),
         splits_last_synced_at: ages.get(&p.id).cloned().flatten(),
     }).collect();
@@ -312,6 +316,7 @@ pub async fn get_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -> R
                 name: p.name,
                 description: p.description,
                 currency: p.currency,
+                base_currency: p.base_currency,
                 assets,
                 splits_last_synced_at: split_sync_age(pool.inner(), p.id).await
                     .map_err(|_| Status::InternalServerError)?,
@@ -368,6 +373,7 @@ pub async fn update_portfolio(
                 name: p.name,
                 description: p.description,
                 currency: p.currency,
+                base_currency: p.base_currency,
                 assets,
                 splits_last_synced_at: split_sync_age(pool.inner(), p.id).await
                     .map_err(|_| Status::InternalServerError)?,
