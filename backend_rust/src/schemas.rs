@@ -154,6 +154,38 @@ pub struct AssetUpdate {
     pub exchange: Option<String>,
 }
 
+// --- Move/merge an asset between portfolios ---
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CollisionSurvivor {
+    Destination,
+    Source,
+}
+
+impl Default for CollisionSurvivor {
+    fn default() -> Self {
+        Self::Destination
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveAssetRequest {
+    pub destination_portfolio_id: i64,
+    #[serde(default)]
+    pub collision_survivor: Option<CollisionSurvivor>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MoveAssetResponse {
+    pub source_portfolio_id: i64,
+    pub destination_portfolio_id: i64,
+    pub surviving_asset_id: i64,
+    pub merged: bool,
+    pub transactions_reassigned: i64,
+    pub duplicate_splits_removed: i64,
+}
+
 // --- API error ---
 /// The body every refusal on this route carries: a stable code, prose for the human, and
 /// the row count when the refusal is *about* a count.
