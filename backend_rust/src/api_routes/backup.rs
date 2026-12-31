@@ -235,9 +235,9 @@ fn parse_query_flag(raw: Option<&str>) -> Option<bool> {
         ("include_prices" = Vec<String>, Query, style = Form, explode = false, description = "Include the price-history section: 1/true/yes to include, 0/false/no to omit; optional, absent means omit; the parameter may appear only once, with one value"),
     ),
     responses(
-        (status = 200, description = "The bundle; see docs/backup-schema/v2.json for its shape", body = serde_json::Value),
+        (status = 200, description = "The bundle; see docs/backup-schema/v3.json for its shape", body = serde_json::Value),
         (status = 404, description = "A portfolio id is not yours", body = serde_json::Value),
-        (status = 422, description = "No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; or a selection over the row or byte ceiling", body = serde_json::Value),
+        (status = 422, description = "No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; a selection missing a provenance portfolio; or a selection over the row or byte ceiling", body = serde_json::Value),
         (status = 500, description = "The read failed for a reason that is not a lock", body = serde_json::Value),
         (status = 503, description = "The database is busy", body = serde_json::Value),
     )
@@ -285,7 +285,7 @@ pub async fn export(
             .map_err(|status| fail(status, "portfolio not found"))?;
     }
 
-    let bundle = backup_export::build(pool.inner(), &ids, include_prices)
+    let bundle = backup_export::build(pool.inner(), user.id, &ids, include_prices)
         .await
         .map_err(|e| match e {
             // This `Lock` arm cannot be driven over HTTP from a test, and the reason is
@@ -303,6 +303,16 @@ pub async fn export(
             // The id was authorised and the row is gone: a delete landed in between.
             // Permanent, so it is a `404` and not a retryable `503`.
             DbFailure::Missing => fail(Status::NotFound, "portfolio not found"),
+            DbFailure::Unselected(ids) => fail(
+                Status::UnprocessableEntity,
+                format!(
+                    "the selection does not include provenance portfolio(s): {}",
+                    ids.iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
             DbFailure::Other => fail(DbFailure::Other.status(),
                 "could not read the portfolio data"),
         })?;
@@ -426,6 +436,10 @@ pub async fn preview(
             // but `DbFailure` is shared with `export`, and a catch-all arm would let a
             // future variant answer the wrong status silently.
             DbFailure::Missing => fail(Status::NotFound, "portfolio not found"),
+            DbFailure::Unselected(_) => fail(
+                Status::UnprocessableEntity,
+                "portfolio provenance selection is invalid",
+            ),
             DbFailure::Other => fail(
                 DbFailure::Other.status(),
                 "could not read the current data",
@@ -536,6 +550,10 @@ pub async fn restore(
         // As in `preview`: unreachable from this path, and named rather than swallowed
         // by a catch-all.
         ApplyError::Db(DbFailure::Missing) => fail(Status::NotFound, "portfolio not found"),
+        ApplyError::Db(DbFailure::Unselected(_)) => fail(
+            Status::UnprocessableEntity,
+            "portfolio provenance selection is invalid",
+        ),
         ApplyError::Db(DbFailure::Other) => fail(
             DbFailure::Other.status(),
             "restore failed; nothing was written",
@@ -597,6 +615,10 @@ pub async fn owned(
             // Not reachable from here — nothing names a portfolio — named rather than
             // swallowed by a catch-all, for the reason `preview` gives.
             DbFailure::Missing => fail(Status::NotFound, "portfolio not found"),
+            DbFailure::Unselected(_) => fail(
+                Status::UnprocessableEntity,
+                "portfolio provenance selection is invalid",
+            ),
             DbFailure::Other => fail(DbFailure::Other.status(), "could not read the current data"),
         })
 }

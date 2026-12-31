@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT t.provenance_portfolio_id FROM transactions t JOIN assets a ON a.id = t.asset_id WHERE a.portfolio_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provenance_portfolio_id",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "71908ad9144432056a3cf0d5256604fe6d4a7ac9ed47ec8530c3c99db70ab7d5"
+}

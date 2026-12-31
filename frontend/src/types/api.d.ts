@@ -1027,7 +1027,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The bundle; see docs/backup-schema/v2.json for its shape */
+      /** @description The bundle; see docs/backup-schema/v3.json for its shape */
       200: {
         content: {
           "application/json": unknown;
@@ -1043,7 +1043,7 @@ export interface operations {
           "application/json": unknown;
         };
       };
-      /** @description No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; or a selection over the row or byte ceiling */
+      /** @description No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; a selection missing a provenance portfolio; or a selection over the row or byte ceiling */
       422: {
         content: {
           "application/json": unknown;

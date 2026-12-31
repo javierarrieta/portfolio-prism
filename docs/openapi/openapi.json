@@ -228,7 +228,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The bundle; see docs/backup-schema/v2.json for its shape",
+            "description": "The bundle; see docs/backup-schema/v3.json for its shape",
             "content": {
               "application/json": {
                 "schema": {}
@@ -247,7 +247,7 @@
             }
           },
           "422": {
-            "description": "No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; or a selection over the row or byte ceiling",
+            "description": "No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; a selection missing a provenance portfolio; or a selection over the row or byte ceiling",
             "content": {
               "application/json": {
                 "schema": {}

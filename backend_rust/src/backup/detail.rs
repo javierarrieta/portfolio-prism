@@ -524,6 +524,7 @@ mod tests {
             price: price.into(),
             fee: "0".into(),
             date: format!("{date}T00:00:00+00:00"),
+            provenance_portfolio_ref: "p1".into(),
         }
     }
 
