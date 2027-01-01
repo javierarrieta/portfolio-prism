@@ -4,8 +4,8 @@ use backend_rust::backup::export::{build, DbFailure};
 use backend_rust::backup::restore::{apply, Mode};
 use backend_rust::backup::{parse_and_validate, BackupConfig, BundleError};
 use common::{
-    build_rocket, db_with_user, seed_asset, seed_portfolio, seed_transaction, seed_transaction_at,
-    seed_user,
+    build_rocket, db_with_user, seed_asset, seed_portfolio, seed_transaction,
+    seed_transaction_with_provenance, seed_user,
 };
 use rocket::http::Status;
 use rocket::local::asynchronous::Client;
@@ -74,13 +74,10 @@ async fn v3_export_uses_the_selected_portfolio_ref_for_cross_portfolio_provenanc
     let containing = seed_portfolio(&pool, user, "Containing", "USD").await;
     let origin = seed_portfolio(&pool, user, "Origin", "USD").await;
     let asset = seed_asset(&pool, containing, "VTI", "Vanguard").await;
-    let tx = seed_transaction(&pool, asset, "BUY", 1.0, 100.0, 0.0).await;
-    sqlx::query("UPDATE transactions SET provenance_portfolio_id = $1 WHERE id = $2")
-        .bind(origin)
-        .bind(tx)
-        .execute(&pool)
-        .await
-        .unwrap();
+    seed_transaction_with_provenance(
+        &pool, asset, "BUY", 1.0, 100.0, 0.0, "2024-06-15T00:00:00Z", origin,
+    )
+    .await;
 
     let bundle = build(&pool, user, &[containing, origin], false)
         .await
@@ -109,38 +106,14 @@ async fn unselected_provenance_closure_is_422_and_lists_transitive_ids_without_w
     let last = seed_portfolio(&pool, user, "Last", "USD").await;
     let selected_asset = seed_asset(&pool, selected, "VTI", "Vanguard").await;
     let middle_asset = seed_asset(&pool, middle, "BND", "Bonds").await;
-    let first = seed_transaction_at(
-        &pool,
-        selected_asset,
-        "BUY",
-        1.0,
-        100.0,
-        0.0,
-        "2024-01-01T00:00:00Z",
+    seed_transaction_with_provenance(
+        &pool, selected_asset, "BUY", 1.0, 100.0, 0.0, "2024-01-01T00:00:00Z", middle,
     )
     .await;
-    let second = seed_transaction_at(
-        &pool,
-        middle_asset,
-        "BUY",
-        2.0,
-        50.0,
-        0.0,
-        "2024-01-02T00:00:00Z",
+    seed_transaction_with_provenance(
+        &pool, middle_asset, "BUY", 2.0, 50.0, 0.0, "2024-01-02T00:00:00Z", last,
     )
     .await;
-    sqlx::query("UPDATE transactions SET provenance_portfolio_id = $1 WHERE id = $2")
-        .bind(middle)
-        .bind(first)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE transactions SET provenance_portfolio_id = $1 WHERE id = $2")
-        .bind(last)
-        .bind(second)
-        .execute(&pool)
-        .await
-        .unwrap();
     let before = row_counts(&pool).await;
     let client = Client::tracked(build_rocket(pool.clone(), user))
         .await
@@ -161,13 +134,10 @@ async fn an_unowned_referenced_portfolio_is_a_generic_404() {
     let selected = seed_portfolio(&pool, owner, "Selected", "USD").await;
     let other_portfolio = seed_portfolio(&pool, other, "Other", "USD").await;
     let asset = seed_asset(&pool, selected, "VTI", "Vanguard").await;
-    let tx = seed_transaction(&pool, asset, "BUY", 1.0, 100.0, 0.0).await;
-    sqlx::query("UPDATE transactions SET provenance_portfolio_id = $1 WHERE id = $2")
-        .bind(other_portfolio)
-        .bind(tx)
-        .execute(&pool)
-        .await
-        .unwrap();
+    seed_transaction_with_provenance(
+        &pool, asset, "BUY", 1.0, 100.0, 0.0, "2024-06-15T00:00:00Z", other_portfolio,
+    )
+    .await;
     let client = Client::tracked(build_rocket(pool.clone(), owner))
         .await
         .unwrap();
@@ -183,13 +153,10 @@ async fn direct_export_distinguishes_unselected_from_missing() {
     let selected = seed_portfolio(&pool, user, "Selected", "USD").await;
     let unselected = seed_portfolio(&pool, user, "Unselected", "USD").await;
     let asset = seed_asset(&pool, selected, "VTI", "Vanguard").await;
-    let tx = seed_transaction(&pool, asset, "BUY", 1.0, 100.0, 0.0).await;
-    sqlx::query("UPDATE transactions SET provenance_portfolio_id = $1 WHERE id = $2")
-        .bind(unselected)
-        .bind(tx)
-        .execute(&pool)
-        .await
-        .unwrap();
+    seed_transaction_with_provenance(
+        &pool, asset, "BUY", 1.0, 100.0, 0.0, "2024-06-15T00:00:00Z", unselected,
+    )
+    .await;
     assert!(matches!(
         build(&pool, user, &[selected], false).await.unwrap_err(),
         DbFailure::Unselected(ids) if ids == vec![unselected]

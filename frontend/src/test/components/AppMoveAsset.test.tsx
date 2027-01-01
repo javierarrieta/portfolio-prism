@@ -71,6 +71,7 @@ describe('App move asset flow', () => {
     let sourceDetailCalls = 0
     let destinationDetailCalls = 0
     let moveCalls = 0
+    let moved = false
     server.use(
       http.get('/api/portfolios', () => {
         listCalls += 1
@@ -78,15 +79,16 @@ describe('App move asset flow', () => {
       }),
       http.get('/api/portfolios/1', () => {
         sourceDetailCalls += 1
-        return HttpResponse.json(portfolios[0])
+        return HttpResponse.json(moved ? { ...portfolios[0], assets: [] } : portfolios[0])
       }),
       http.get('/api/portfolios/2', () => {
         destinationDetailCalls += 1
-        return HttpResponse.json(portfolios[1])
+        return HttpResponse.json(moved ? { ...portfolios[1], assets: [asset] } : portfolios[1])
       }),
       http.get('/api/portfolios/:id/tax-summary', () => HttpResponse.json(taxSummary)),
       http.post('/api/portfolios/1/assets/11/move', () => {
         moveCalls += 1
+        moved = true
         return HttpResponse.json({ surviving_asset_id: 11, merged: false })
       }),
     )
@@ -107,7 +109,10 @@ describe('App move asset flow', () => {
     ).toHaveValue('2'))
     expect(listCalls).toBeGreaterThanOrEqual(2)
     expect(sourceDetailCalls).toBeGreaterThanOrEqual(2)
-    expect(destinationDetailCalls).toBeGreaterThanOrEqual(1)
+    // Exactly one destination fetch: the selectedId effect's, not a second direct one.
+    expect(destinationDetailCalls).toBe(1)
+    // The moved asset is actually shown under the destination, not just selected.
+    await screen.findByText('AAPL')
     expect(screen.queryByRole('button', { name: 'Confirm move' })).not.toBeInTheDocument()
   })
 })

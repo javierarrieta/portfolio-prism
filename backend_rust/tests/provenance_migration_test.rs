@@ -80,11 +80,18 @@ async fn backfill_uses_the_assets_current_portfolio() {
     .await
     .is_err());
 
+    // Provenance is set once at insert: rewriting it is refused by the trigger.
+    assert!(sqlx::query("UPDATE transactions SET provenance_portfolio_id = 2")
+        .execute(&mut conn)
+        .await
+        .is_err());
+
     // An unrelated empty portfolio cannot be deleted while it is a provenance target.
     sqlx::raw_sql(
         "INSERT INTO portfolios (owner_id, name, currency, base_currency)
          VALUES (1, 'Referenced', 'USD', 'USD');
-         UPDATE transactions SET provenance_portfolio_id = 2;",
+         INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id)
+         VALUES (1, 'BUY', '1', '100', '0', '2024-01-03T00:00:00Z', 2);",
     )
     .execute(&mut conn)
     .await

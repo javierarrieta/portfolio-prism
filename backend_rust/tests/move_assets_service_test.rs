@@ -376,6 +376,32 @@ async fn provider_symbol_conflict_and_multiple_isin_candidates_refuse() {
 }
 
 #[tokio::test]
+async fn one_sided_identity_row_does_not_block_a_non_us_merge() {
+    // The resolved side carries a Yahoo-dialect symbol (`VWCE.DE`); the other side has
+    // no identity row at all. Comparing the resolved symbol against the raw label
+    // fallback would refuse this merge, so the check only runs when both sides resolve.
+    let (pool, user) = db_with_user("move_one_sided_identity").await;
+    let p1 = seed_portfolio(&pool, user, "Source", "USD").await;
+    let p2 = seed_portfolio(&pool, user, "Destination", "USD").await;
+    let src = seed_asset_identity(&pool, p1, "VWCE", "Vanguard", None, Some("XETR")).await;
+    let dst = seed_asset_identity(&pool, p2, "VWCE", "Vanguard", None, Some("XETR")).await;
+    seed_identity(&pool, dst, "yahoo", "VWCE.DE", "human").await;
+    let out = move_asset(&pool, user, p1, src, &req(p2, None))
+        .await
+        .unwrap();
+    assert!(out.merged);
+    assert_eq!(out.surviving_asset_id, dst);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM assets WHERE id = $1")
+            .bind(src)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn source_survivor_keeps_its_split_and_numeric_duplicates_collapse() {
     let (pool, user) = db_with_user("move_source_split").await;
     let p1 = seed_portfolio(&pool, user, "Source", "USD").await;

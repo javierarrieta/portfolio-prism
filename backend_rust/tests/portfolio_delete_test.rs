@@ -1,6 +1,8 @@
 mod common;
 
-use common::{build_rocket, db_with_user, seed_asset, seed_portfolio, seed_transaction};
+use common::{
+    build_rocket, db_with_user, seed_asset, seed_portfolio, seed_transaction_with_provenance,
+};
 use rocket::http::Status;
 use rocket::local::asynchronous::Client;
 
@@ -10,14 +12,12 @@ async fn provenance_and_asset_conflicts_return_their_own_409_codes() {
     let origin = seed_portfolio(&pool, user, "Origin", "USD").await;
     let holder = seed_portfolio(&pool, user, "Holder", "USD").await;
     let asset = seed_asset(&pool, holder, "VTI", "Vanguard").await;
-    let tx = seed_transaction(&pool, asset, "BUY", 1.0, 100.0, 0.0).await;
-    // Point the transaction at the empty Origin portfolio: provenance now blocks deleting Origin.
-    sqlx::query("UPDATE transactions SET provenance_portfolio_id = $1 WHERE id = $2")
-        .bind(origin)
-        .bind(tx)
-        .execute(&pool)
-        .await
-        .unwrap();
+    // A transaction in Holder whose provenance is the empty Origin portfolio:
+    // provenance now blocks deleting Origin.
+    let tx = seed_transaction_with_provenance(
+        &pool, asset, "BUY", 1.0, 100.0, 0.0, "2024-06-15T00:00:00Z", origin,
+    )
+    .await;
     let client = Client::tracked(build_rocket(pool.clone(), user)).await.unwrap();
     let session = common::session_header();
 
@@ -33,12 +33,10 @@ async fn provenance_and_asset_conflicts_return_their_own_409_codes() {
     assert!(body["detail"].as_str().unwrap().contains("Origin"));
 
     // Holder has both an asset and provenance; provenance must win over portfolio_has_assets.
-    sqlx::query("UPDATE transactions SET provenance_portfolio_id = $1 WHERE id = $2")
-        .bind(holder)
-        .bind(tx)
-        .execute(&pool)
-        .await
-        .unwrap();
+    seed_transaction_with_provenance(
+        &pool, asset, "BUY", 1.0, 100.0, 0.0, "2024-06-16T00:00:00Z", holder,
+    )
+    .await;
     let resp = client
         .delete(format!("/api/portfolios/{holder}"))
         .header(session.clone())

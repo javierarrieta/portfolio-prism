@@ -49,6 +49,20 @@ fn map_db_error(error: sqlx::Error) -> MoveError {
     }
 }
 
+/// Final-write failures caused by a concurrent writer (a duplicate symbol landing in the
+/// destination, or a foreign key to a row that changed) are a concurrent change, not a
+/// database failure: answer 409 so the caller retries instead of reporting a 500.
+fn map_final_write_error(error: sqlx::Error) -> MoveError {
+    if let sqlx::Error::Database(db) = &error
+        && matches!(db.code().as_deref(), Some("23503") | Some("23505"))
+    {
+        return MoveError::ConcurrentChange(
+            "a concurrent write changed the assets during the move".into(),
+        );
+    }
+    map_db_error(error)
+}
+
 fn normalize_venue(exchange: Option<&str>) -> Result<Option<String>, MoveError> {
     match exchange {
         None => Ok(None),
@@ -62,7 +76,7 @@ fn normalize_symbol(symbol: &str) -> String {
 }
 
 fn normalize_isin(isin: Option<&str>) -> Option<String> {
-    isin.map(str::to_ascii_uppercase)
+    isin.map(|value| value.trim().to_ascii_uppercase())
         .filter(|value| !value.is_empty())
 }
 
@@ -253,12 +267,11 @@ pub async fn move_asset(
             .entry(identity_asset_id)
             .or_insert(provider_symbol);
     }
-    let effective_provider_symbol = |asset: &Asset| {
-        provider_symbols
-            .get(&asset.id)
-            .cloned()
-            .unwrap_or_else(|| asset.symbol.clone())
-    };
+    // Only the resolved provider symbol is comparable: falling back to the raw
+    // `assets.symbol` label would mix dialects, since stored `provider_symbol`s carry a
+    // venue suffix (e.g. `VWCE.DE`) while the label does not (`VWCE`). A missing row on
+    // either side therefore skips the check rather than refusing a valid merge.
+    let resolved_provider_symbol = |asset: &Asset| provider_symbols.get(&asset.id).cloned();
 
     let source_isin = normalize_isin(source.isin.as_deref());
     let mut candidates = Vec::new();
@@ -286,7 +299,7 @@ pub async fn move_asset(
             .bind(asset_id)
             .execute(&mut *tx)
             .await
-            .map_err(map_db_error)?;
+            .map_err(map_final_write_error)?;
         if result.rows_affected() != 1 {
             return Err(MoveError::ConcurrentChange("source asset changed".into()));
         }
@@ -334,7 +347,11 @@ pub async fn move_asset(
             "currency conflict between the colliding assets".into(),
         ));
     }
-    if effective_provider_symbol(source) != effective_provider_symbol(destination) {
+    if let (Some(source_symbol), Some(destination_symbol)) = (
+        resolved_provider_symbol(source),
+        resolved_provider_symbol(destination),
+    ) && source_symbol != destination_symbol
+    {
         return Err(MoveError::AmbiguousIdentity(
             "provider symbol conflict between the colliding assets".into(),
         ));
@@ -389,14 +406,56 @@ pub async fn move_asset(
         .bind(loser.id)
         .execute(&mut *tx)
         .await
-        .map_err(map_db_error)?
+        .map_err(map_final_write_error)?
         .rows_affected() as i64;
+
+    // Re-check splits after reassignment: a split inserted into the loser after the
+    // split lock above is reassigned without having been duplicate-checked. Any same-day
+    // pair still present on the survivor must be identical, or the move aborts.
+    let post_rows: Vec<SplitRow> = sqlx::query_as::<_, SplitRow>(
+        "SELECT asset_id, id, quantity, price, fee, date FROM transactions
+         WHERE asset_id = $1 AND upper(btrim(type)) = 'SPLIT' ORDER BY id FOR UPDATE",
+    )
+    .bind(survivor.id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_db_error)?;
+    let mut post_by_day: BTreeMap<NaiveDate, Vec<&SplitRow>> = BTreeMap::new();
+    for row in &post_rows {
+        post_by_day.entry(row.date.date_naive()).or_default().push(row);
+    }
+    let mut post_duplicate_ids = Vec::new();
+    for (day, rows) in post_by_day {
+        if rows.len() <= 1 {
+            continue;
+        }
+        for other in &rows[1..] {
+            if !split_rows_equal(rows[0], other)? {
+                return Err(MoveError::ConcurrentChange(format!(
+                    "a split inserted during the move differs on {day}; refusing to choose which split survives"
+                )));
+            }
+        }
+        post_duplicate_ids.extend(rows[1..].iter().map(|row| row.id));
+    }
+    if !post_duplicate_ids.is_empty() {
+        let result = sqlx::query("DELETE FROM transactions WHERE id = ANY($1)")
+            .bind(&post_duplicate_ids[..])
+            .execute(&mut *tx)
+            .await
+            .map_err(map_final_write_error)?;
+        if result.rows_affected() != post_duplicate_ids.len() as u64 {
+            return Err(MoveError::ConcurrentChange(
+                "a split row changed during the move".into(),
+            ));
+        }
+    }
 
     let deleted = sqlx::query("DELETE FROM assets WHERE id = $1")
         .bind(loser.id)
         .execute(&mut *tx)
         .await
-        .map_err(map_db_error)?;
+        .map_err(map_final_write_error)?;
     if deleted.rows_affected() != 1 {
         return Err(MoveError::ConcurrentChange("losing asset changed".into()));
     }
@@ -422,7 +481,7 @@ pub async fn move_asset(
         surviving_asset_id: survivor.id,
         merged: true,
         transactions_reassigned: reassigned,
-        duplicate_splits_removed: duplicate_ids.len() as i64,
+        duplicate_splits_removed: (duplicate_ids.len() + post_duplicate_ids.len()) as i64,
     })
 }
 

@@ -677,8 +677,9 @@ export default function App() {
   const handleMoveSuccess = useCallback(async (destinationId: number) => {
     await fetchPortfolios();
     if (selectedId) await fetchPortfolioData(selectedId);
+    // The selectedId effect fetches the destination; fetching it here as well
+    // duplicated the request and raced the effect's fetch.
     selectPortfolio(destinationId);
-    await fetchPortfolioData(destinationId);
     setMoveAssetId(null);
   }, [fetchPortfolios, fetchPortfolioData, selectedId, selectPortfolio]);
 
