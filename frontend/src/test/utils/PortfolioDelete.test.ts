@@ -9,7 +9,7 @@ describe('deletePortfolioMessage', () => {
       error: 'portfolio_provenance_references',
       detail: 'Cannot delete Origin: 4 transaction(s) still list it as their provenance portfolio.',
       transactions: 4,
-    })).toBe('Cannot delete Origin: 4 transaction(s) still list it as their provenance portfolio.')
+    })).toBe('Cannot delete Origin: 4 transaction(s) still list it as their provenance portfolio. (4 transactions)')
   })
 
   it('uses the assets sentence for asset conflicts and legacy bare 409s', () => {

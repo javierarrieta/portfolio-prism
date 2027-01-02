@@ -43,19 +43,17 @@ const other: Portfolio = {
 
 function renderDialog() {
   const onClose = vi.fn()
-  const onSuccess = vi.fn().mockResolvedValue(undefined)
-  const onRefresh = vi.fn().mockResolvedValue(undefined)
+  const onSettled = vi.fn().mockResolvedValue(undefined)
   render(
     <MoveAssetDialog
       asset={asset}
       sourcePortfolio={source}
       portfolios={[source, destination, other]}
       onClose={onClose}
-      onSuccess={onSuccess}
-      onRefresh={onRefresh}
+      onSettled={onSettled}
     />,
   )
-  return { onClose, onSuccess, onRefresh }
+  return { onClose, onSettled }
 }
 
 async function reviewDestination(user: ReturnType<typeof userEvent.setup>, survivor = 'destination') {
@@ -108,26 +106,26 @@ describe('MoveAssetDialog', () => {
     expect(moveCalls).toBe(0)
   })
 
-  it('cancel and close do not call the API or onSuccess', async () => {
+  it('cancel and close do not call the API or onSettled', async () => {
     const user = userEvent.setup()
-    const { onClose, onSuccess } = renderDialog()
+    const { onClose, onSettled } = renderDialog()
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(onClose).toHaveBeenCalledTimes(1)
-    expect(onSuccess).not.toHaveBeenCalled()
+    expect(onSettled).not.toHaveBeenCalled()
   })
 
-  it('confirm sends the exact body and awaits onSuccess', async () => {
+  it('confirm sends the exact body and awaits onSettled', async () => {
     let sent: unknown
     server.use(http.post('/api/portfolios/1/assets/11/move', async ({ request }) => {
       sent = await request.json()
       return HttpResponse.json({ surviving_asset_id: 11, merged: false })
     }))
     const user = userEvent.setup()
-    const { onClose, onSuccess } = renderDialog()
+    const { onClose, onSettled } = renderDialog()
     await reviewDestination(user, 'source')
     await user.click(screen.getByRole('button', { name: 'Confirm move' }))
 
-    await waitFor(() => expect(onSuccess).toHaveBeenCalledWith(destination.id))
+    await waitFor(() => expect(onSettled).toHaveBeenCalledWith(destination.id))
     expect(sent).toEqual({ destination_portfolio_id: destination.id, collision_survivor: 'source' })
     expect(onClose).toHaveBeenCalled()
   })
@@ -138,13 +136,13 @@ describe('MoveAssetDialog', () => {
       { status: 409 },
     )))
     const user = userEvent.setup()
-    const { onClose, onSuccess, onRefresh } = renderDialog()
+    const { onClose, onSettled } = renderDialog()
     await reviewDestination(user)
     await user.click(screen.getByRole('button', { name: 'Confirm move' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('The collision set changed')
-    expect(onRefresh).toHaveBeenCalledTimes(1)
-    expect(onSuccess).not.toHaveBeenCalled()
+    expect(onSettled).toHaveBeenCalledTimes(1)
+    expect(onSettled).toHaveBeenCalledWith()
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Confirm move' })).toBeEnabled()
   })

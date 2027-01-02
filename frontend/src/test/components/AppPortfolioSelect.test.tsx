@@ -246,6 +246,7 @@ describe('remembered portfolio selection', () => {
 
   it('alerts the server provenance detail when delete is blocked by transaction provenance', async () => {
     const detail = 'Cannot delete Retirement Fund: 4 transaction(s) still list it as their provenance portfolio.'
+    const expectedMessage = detail + ' (4 transactions)'
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => {})
     let deleteCalls = 0
     server.use(
@@ -272,7 +273,7 @@ describe('remembered portfolio selection', () => {
     await user.click(await screen.findByRole('button', { name: /Delete Portfolio/ }))
     await user.click(await screen.findByRole('button', { name: 'Delete' }))
 
-    await waitFor(() => expect(alert).toHaveBeenCalledWith(detail))
+    await waitFor(() => expect(alert).toHaveBeenCalledWith(expectedMessage))
     expect(deleteCalls).toBe(1)
     expect(
       within(screen.getByRole('complementary')).getByRole('combobox'),
