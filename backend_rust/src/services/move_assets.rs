@@ -559,6 +559,18 @@ mod tests {
     }
 
     #[test]
+    fn unicode_case_folding_matches_postgres_upper() {
+        // Postgres upper() is Unicode-aware; the DB index uq_assets_portfolio_symbol
+        // keys on upper(symbol). ASCII-only folding would miss non-ASCII collisions.
+        let dst = asset(2, "STRASSE", None, None);
+        // ß uppercases to SS in Unicode; ASCII-only folding would not match.
+        assert!(is_candidate("straße", None, None, &dst).unwrap());
+        // Ä vs ä — Unicode-aware case folding.
+        let dst2 = asset(2, "MÜNCHEN", None, None);
+        assert!(is_candidate("münchen", None, None, &dst2).unwrap());
+    }
+
+    #[test]
     fn split_numbers_compare_numerically_not_as_strings() {
         assert!(decimal_equal("100", "100.0", "quantity").unwrap());
         assert!(!decimal_equal("100", "101", "quantity").unwrap());
