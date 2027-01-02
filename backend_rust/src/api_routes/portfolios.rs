@@ -118,8 +118,14 @@ impl<'r> Responder<'r, 'static> for ApiFailure {
 /// `transactions.rs`: parse once, return a tri-state, and let the route decide
 /// the error response. Authorization runs before this is inspected, so a
 /// malformed body from a non-owner gets a 404, not a 422.
+///
+/// The parse is two-step: first into `serde_json::Value` so we can distinguish
+/// an invalid `collision_survivor` from a generic malformed body, then into
+/// `MoveAssetRequest`. This preserves the specific error code the API contract
+/// documents.
 pub enum MoveBody {
     Valid(MoveAssetRequest),
+    InvalidCollisionSurvivor,
     Malformed,
 }
 
@@ -136,7 +142,20 @@ impl<'r> FromData<'r> for MoveBody {
         if !capped.is_complete() {
             return Outcome::Success(MoveBody::Malformed);
         }
-        match serde_json::from_slice::<MoveAssetRequest>(&capped.value) {
+        // First parse into Value to inspect collision_survivor specifically.
+        let value: serde_json::Value = match serde_json::from_slice(&capped.value) {
+            Ok(v) => v,
+            Err(_) => return Outcome::Success(MoveBody::Malformed),
+        };
+        if let Some(survivor) = value.get("collision_survivor") {
+            if !survivor.is_null() {
+                match survivor.as_str() {
+                    Some("destination") | Some("source") => {}
+                    _ => return Outcome::Success(MoveBody::InvalidCollisionSurvivor),
+                }
+            }
+        }
+        match serde_json::from_value::<MoveAssetRequest>(value) {
             Ok(req) => Outcome::Success(MoveBody::Valid(req)),
             Err(_) => Outcome::Success(MoveBody::Malformed),
         }
@@ -697,6 +716,12 @@ pub async fn move_asset(
 
     let request = match body {
         MoveBody::Valid(req) => req,
+        MoveBody::InvalidCollisionSurvivor => {
+            return Err(ApiFailure::unprocessable(
+                "invalid_collision_survivor",
+                "collision_survivor must be \"destination\" or \"source\"",
+            ));
+        }
         MoveBody::Malformed => {
             return Err(ApiFailure::unprocessable(
                 "invalid_body",
