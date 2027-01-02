@@ -668,19 +668,19 @@ export default function App() {
   };
 
   const currentPortfolio = portfolios.find(p => p.id === selectedId);
+  const moveAsset = moveAssetId !== null && currentPortfolio
+    ? currentPortfolio.assets.find((candidate) => candidate.id === moveAssetId)
+    : undefined;
 
-  const handleMoveRefresh = useCallback(async () => {
+  const handleMoveSettled = useCallback(async (destinationId?: number) => {
     await fetchPortfolios();
     if (selectedId) await fetchPortfolioData(selectedId);
-  }, [fetchPortfolios, fetchPortfolioData, selectedId]);
-
-  const handleMoveSuccess = useCallback(async (destinationId: number) => {
-    await fetchPortfolios();
-    if (selectedId) await fetchPortfolioData(selectedId);
-    // The selectedId effect fetches the destination; fetching it here as well
-    // duplicated the request and raced the effect's fetch.
-    selectPortfolio(destinationId);
-    setMoveAssetId(null);
+    if (destinationId !== undefined) {
+      // The selectedId effect fetches the destination; fetching it here as well
+      // duplicated the request and raced the effect's fetch.
+      selectPortfolio(destinationId);
+      setMoveAssetId(null);
+    }
   }, [fetchPortfolios, fetchPortfolioData, selectedId, selectPortfolio]);
 
   // The request the current selection asks for, derived once for both the effect that fetches
@@ -1049,19 +1049,15 @@ export default function App() {
         )}
       </main>
 
-      {moveAssetId !== null && currentPortfolio && (() => {
-        const asset = currentPortfolio.assets.find((candidate) => candidate.id === moveAssetId);
-        return asset ? (
-          <MoveAssetDialog
-            asset={asset}
-            sourcePortfolio={currentPortfolio}
-            portfolios={portfolios}
-            onClose={() => setMoveAssetId(null)}
-            onRefresh={handleMoveRefresh}
-            onSuccess={handleMoveSuccess}
-          />
-        ) : null;
-      })()}
+      {moveAsset && currentPortfolio && (
+        <MoveAssetDialog
+          asset={moveAsset}
+          sourcePortfolio={currentPortfolio}
+          portfolios={portfolios}
+          onClose={() => setMoveAssetId(null)}
+          onSettled={handleMoveSettled}
+        />
+      )}
 
       {/* NEW PORTFOLIO MODAL */}
       {showNewPortfolioModal && (

@@ -17,7 +17,6 @@ use crate::schemas::{CollisionSurvivor, MoveAssetRequest, MoveAssetResponse};
 
 #[derive(Debug)]
 pub enum MoveError {
-    NotFound,
     SamePortfolio,
     AmbiguousIdentity(String),
     SplitConflict(String),
@@ -29,7 +28,6 @@ pub enum MoveError {
 impl fmt::Display for MoveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound => f.write_str("asset or portfolio not found"),
             Self::SamePortfolio => f.write_str("source and destination portfolios are the same"),
             Self::AmbiguousIdentity(message) => f.write_str(message),
             Self::SplitConflict(message) => f.write_str(message),
@@ -72,11 +70,15 @@ fn normalize_venue(exchange: Option<&str>) -> Result<Option<String>, MoveError> 
 }
 
 fn normalize_symbol(symbol: &str) -> String {
-    symbol.to_ascii_uppercase()
+    // Unicode-aware, matching Postgres `upper()` on the `uq_assets_portfolio_symbol`
+    // index and the `to_uppercase()` used in `services/assets.rs`. ASCII-only folding
+    // would miss non-ASCII collisions (e.g. `ß` vs `SS`) and surface as a misleading
+    // 409 from the unique index instead of a clean merge or identity refusal.
+    symbol.to_uppercase()
 }
 
 fn normalize_isin(isin: Option<&str>) -> Option<String> {
-    isin.map(|value| value.trim().to_ascii_uppercase())
+    isin.map(|value| value.trim().to_uppercase())
         .filter(|value| !value.is_empty())
 }
 
@@ -97,10 +99,13 @@ fn is_candidate(
 ) -> Result<bool, MoveError> {
     let src_venue = normalize_venue(src_venue)?;
     let dst_venue = normalize_venue(dst.exchange.as_deref())?;
+    let src_isin = normalize_isin(src_isin);
     let dst_isin = normalize_isin(dst.isin.as_deref());
-    let symbol_match = src_symbol.eq_ignore_ascii_case(&dst.symbol);
-    let isin_match = match (src_isin, dst_isin.as_deref()) {
-        (Some(source), Some(destination)) => source.eq_ignore_ascii_case(destination),
+    // Unicode-aware comparison, matching the Postgres `upper()` index and the
+    // `to_uppercase()` used elsewhere in the codebase.
+    let symbol_match = src_symbol.to_uppercase() == dst.symbol.to_uppercase();
+    let isin_match = match (src_isin.as_deref(), dst_isin.as_deref()) {
+        (Some(source), Some(destination)) => source == destination,
         _ => false,
     };
     let venues_incompatible = match (src_venue.as_deref(), dst_venue.as_deref()) {
@@ -120,19 +125,19 @@ struct SplitRow {
     date: DateTime<Utc>,
 }
 
-fn decimal_equal(left: &str, right: &str) -> Result<bool, MoveError> {
+fn decimal_equal(left: &str, right: &str, field: &str) -> Result<bool, MoveError> {
     let left = Decimal::from_str(left)
-        .map_err(|_| MoveError::SplitConflict("split quantity is not a valid decimal".into()))?;
+        .map_err(|_| MoveError::SplitConflict(format!("split {field} is not a valid decimal")))?;
     let right = Decimal::from_str(right)
-        .map_err(|_| MoveError::SplitConflict("split price is not a valid decimal".into()))?;
+        .map_err(|_| MoveError::SplitConflict(format!("split {field} is not a valid decimal")))?;
     Ok(left == right)
 }
 
 fn split_rows_equal(left: &SplitRow, right: &SplitRow) -> Result<bool, MoveError> {
     Ok(left.date == right.date
-        && decimal_equal(&left.quantity, &right.quantity)?
-        && decimal_equal(&left.price, &right.price)?
-        && decimal_equal(&left.fee, &right.fee)?)
+        && decimal_equal(&left.quantity, &right.quantity, "quantity")?
+        && decimal_equal(&left.price, &right.price, "price")?
+        && decimal_equal(&left.fee, &right.fee, "fee")?)
 }
 
 /// Find duplicate split rows on the same UTC day, retaining the row belonging to the
@@ -261,24 +266,28 @@ pub async fn move_asset(
     .fetch_all(&mut *tx)
     .await
     .map_err(map_db_error)?;
-    let mut provider_symbols = HashMap::new();
+    // Collect ALL provider symbols per asset, not just the first. An asset can have
+    // one identity row per provider (PK is (asset_id, provider)); comparing only one
+    // provider's symbol can miss a conflict on another provider.
+    let mut provider_symbols: HashMap<i64, Vec<String>> = HashMap::new();
     for (identity_asset_id, provider_symbol) in identity_rows {
         provider_symbols
             .entry(identity_asset_id)
-            .or_insert(provider_symbol);
+            .or_default()
+            .push(provider_symbol);
     }
     // Only the resolved provider symbol is comparable: falling back to the raw
     // `assets.symbol` label would mix dialects, since stored `provider_symbol`s carry a
     // venue suffix (e.g. `VWCE.DE`) while the label does not (`VWCE`). A missing row on
     // either side therefore skips the check rather than refusing a valid merge.
-    let resolved_provider_symbol = |asset: &Asset| provider_symbols.get(&asset.id).cloned();
+    let resolved_provider_symbols = |asset: &Asset| provider_symbols.get(&asset.id).cloned();
 
     let source_isin = normalize_isin(source.isin.as_deref());
     let mut candidates = Vec::new();
     for destination in destination_assets.iter().copied() {
         if is_candidate(
             &source.symbol,
-            source_isin.as_deref(),
+            source.isin.as_deref(),
             source_venue.as_deref(),
             destination,
         )? {
@@ -347,10 +356,10 @@ pub async fn move_asset(
             "currency conflict between the colliding assets".into(),
         ));
     }
-    if let (Some(source_symbol), Some(destination_symbol)) = (
-        resolved_provider_symbol(source),
-        resolved_provider_symbol(destination),
-    ) && source_symbol != destination_symbol
+    if let (Some(source_symbols), Some(destination_symbols)) = (
+        resolved_provider_symbols(source),
+        resolved_provider_symbols(destination),
+    ) && source_symbols != destination_symbols
     {
         return Err(MoveError::AmbiguousIdentity(
             "provider symbol conflict between the colliding assets".into(),
@@ -378,7 +387,18 @@ pub async fn move_asset(
     .fetch_all(&mut *tx)
     .await
     .map_err(map_db_error)?;
-    let duplicate_ids = duplicate_splits(split_rows, source.id, destination.id, survivor.id)?;
+    let duplicate_ids = duplicate_splits(split_rows.clone(), source.id, destination.id, survivor.id)?;
+
+    // Capture the survivor's original split IDs before reassignment. After the
+    // reassignment UPDATE, all rows carry the survivor's asset_id, so we cannot
+    // distinguish the survivor's original rows from the loser's reassigned rows
+    // by asset_id alone. This set lets the post-reassignment re-check keep the
+    // survivor's row (per design D7) rather than whichever row has the lowest id.
+    let survivor_split_ids: std::collections::HashSet<i64> = split_rows
+        .iter()
+        .filter(|row| row.asset_id == survivor.id)
+        .map(|row| row.id)
+        .collect();
 
     if !duplicate_ids.is_empty() {
         let result = sqlx::query("DELETE FROM transactions WHERE id = ANY($1)")
@@ -412,6 +432,8 @@ pub async fn move_asset(
     // Re-check splits after reassignment: a split inserted into the loser after the
     // split lock above is reassigned without having been duplicate-checked. Any same-day
     // pair still present on the survivor must be identical, or the move aborts.
+    // When duplicates exist, keep the survivor's ORIGINAL row (per design D7) and delete
+    // the loser's reassigned duplicate, not whichever row happens to have the lowest id.
     let post_rows: Vec<SplitRow> = sqlx::query_as::<_, SplitRow>(
         "SELECT asset_id, id, quantity, price, fee, date FROM transactions
          WHERE asset_id = $1 AND upper(btrim(type)) = 'SPLIT' ORDER BY id FOR UPDATE",
@@ -429,14 +451,20 @@ pub async fn move_asset(
         if rows.len() <= 1 {
             continue;
         }
-        for other in &rows[1..] {
-            if !split_rows_equal(rows[0], other)? {
+        // Find the survivor's original row in this day's group. If none exists
+        // (both rows came from the loser via concurrent insert), keep the lowest id.
+        let survivor_row = rows
+            .iter()
+            .find(|row| survivor_split_ids.contains(&row.id));
+        let keeper = survivor_row.copied().unwrap_or(rows[0]);
+        for other in rows.iter().filter(|row| row.id != keeper.id) {
+            if !split_rows_equal(keeper, other)? {
                 return Err(MoveError::ConcurrentChange(format!(
                     "a split inserted during the move differs on {day}; refusing to choose which split survives"
                 )));
             }
+            post_duplicate_ids.push(other.id);
         }
-        post_duplicate_ids.extend(rows[1..].iter().map(|row| row.id));
     }
     if !post_duplicate_ids.is_empty() {
         let result = sqlx::query("DELETE FROM transactions WHERE id = ANY($1)")
@@ -466,7 +494,7 @@ pub async fn move_asset(
             .bind(survivor.id)
             .execute(&mut *tx)
             .await
-            .map_err(map_db_error)?;
+            .map_err(map_final_write_error)?;
         if moved.rows_affected() != 1 {
             return Err(MoveError::ConcurrentChange(
                 "surviving asset changed".into(),
@@ -518,7 +546,7 @@ mod tests {
 
     #[test]
     fn split_numbers_compare_numerically_not_as_strings() {
-        assert!(decimal_equal("100", "100.0").unwrap());
-        assert!(!decimal_equal("100", "101").unwrap());
+        assert!(decimal_equal("100", "100.0", "quantity").unwrap());
+        assert!(!decimal_equal("100", "101", "quantity").unwrap());
     }
 }

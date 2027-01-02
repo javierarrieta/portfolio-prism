@@ -344,6 +344,33 @@ want_asset_symbol_index() {
   echo "ok   assets.uq_assets_portfolio_symbol = unique on (portfolio_id, upper(symbol))"
 }
 
+# The provenance index, pinned to its exact definition.
+#
+# `transactions.provenance_portfolio_id` carries an `ON DELETE RESTRICT` foreign key to
+# `portfolios(id)`. The delete-portfolio route counts references with a `SELECT COUNT(*)`
+# before attempting the DELETE; without this index that count is a full table scan on
+# every delete attempt, and the FK RESTRICT check itself would also scan. The index is
+# the only thing keeping both paths O(log n).
+want_provenance_index() {
+  local row def
+  row=$(q "select pg_get_indexdef(i.indexrelid)
+            from pg_class t
+            join pg_namespace n on n.oid = t.relnamespace
+            join pg_index i on i.indrelid = t.oid
+            join pg_class x on x.oid = i.indexrelid
+            where n.nspname = 'public' and t.relname = 'transactions'
+              and x.relname = 'transactions_provenance_portfolio_idx'") \
+    || { echo "FAIL could not read transactions_provenance_portfolio_idx from $DATABASE_URL"; exit 1; }
+  [ -n "$row" ] \
+    || { echo "FAIL transactions.transactions_provenance_portfolio_idx is missing; the delete-portfolio provenance count and the FK RESTRICT check would both full-scan transactions (migration 0010)"; exit 1; }
+  def="$row"
+  case "$def" in
+    *"(provenance_portfolio_id)"*) ;;
+    *) echo "FAIL transactions_provenance_portfolio_idx must key on (provenance_portfolio_id); definition is: $def"; exit 1 ;;
+  esac
+  echo "ok   transactions.transactions_provenance_portfolio_idx = on (provenance_portfolio_id)"
+}
+
 # --- users --------------------------------------------------------------------------
 # token_version is BIGINT because auth/guard.rs decodes it into an i64 and sqlx-postgres
 # will not decode INT4 into i64; INTEGER would fail every authenticated request.
@@ -551,6 +578,7 @@ want_unique api_token api_token_secret_hash_key "(secret_hash)"
 
 want_split_dedupe_index
 want_asset_symbol_index
+want_provenance_index
 want_assets_exchange_check
 want_type_check
 want_status_check

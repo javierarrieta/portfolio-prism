@@ -1,5 +1,5 @@
 use rocket::{State, serde::json::Json, http::Status};
-use rocket::data::{Data, ToByteUnit};
+use rocket::data::{Data, FromData, Outcome, Limits};
 use rocket::http::Header;
 use rocket::request::Request;
 use rocket::response::{self, Responder};
@@ -88,7 +88,6 @@ impl ApiFailure {
     pub fn from_move_error(err: crate::services::move_assets::MoveError) -> Self {
         use crate::services::move_assets::MoveError;
         match err {
-            MoveError::NotFound => Self::not_found("source or destination not found"),
             MoveError::SamePortfolio => Self::new(
                 Status::BadRequest,
                 "same_portfolio",
@@ -112,6 +111,35 @@ impl<'r> Responder<'r, 'static> for ApiFailure {
             response.adjoin_header(Header::new("Retry-After", "2"));
         }
         Ok(response)
+    }
+}
+
+/// Body extractor for the move route. Follows the `DeleteBody` pattern in
+/// `transactions.rs`: parse once, return a tri-state, and let the route decide
+/// the error response. Authorization runs before this is inspected, so a
+/// malformed body from a non-owner gets a 404, not a 422.
+pub enum MoveBody {
+    Valid(MoveAssetRequest),
+    Malformed,
+}
+
+#[rocket::async_trait]
+impl<'r> FromData<'r> for MoveBody {
+    type Error = std::convert::Infallible;
+
+    async fn from_data(req: &'r Request<'_>, data: Data<'r>) -> Outcome<'r, Self> {
+        let limit = req.limits().get("json").unwrap_or(Limits::JSON);
+        let capped = match data.open(limit).into_bytes().await {
+            Ok(c) => c,
+            Err(_) => return Outcome::Success(MoveBody::Malformed),
+        };
+        if !capped.is_complete() {
+            return Outcome::Success(MoveBody::Malformed);
+        }
+        match serde_json::from_slice::<MoveAssetRequest>(&capped.value) {
+            Ok(req) => Outcome::Success(MoveBody::Valid(req)),
+            Err(_) => Outcome::Success(MoveBody::Malformed),
+        }
     }
 }
 
@@ -501,6 +529,15 @@ fn is_provenance_fk(error: &sqlx::Error) -> bool {
             && db.constraint() == Some("transactions_provenance_portfolio_id_fkey"))
 }
 
+fn is_assets_fk(error: &sqlx::Error) -> bool {
+    // Mirrors `is_provenance_fk`: the constraint name distinguishes an assets-FK
+    // race (a concurrent asset insert into the portfolio between the count and the
+    // DELETE) from any other foreign-key failure.
+    matches!(error, sqlx::Error::Database(db)
+        if db.code().as_deref() == Some("23503")
+            && db.constraint() == Some("assets_portfolio_id_fkey"))
+}
+
 fn provenance_conflict(name: &str, count: i64) -> ApiFailure {
     ApiFailure::new(
         Status::Conflict,
@@ -599,6 +636,21 @@ pub async fn delete_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -
             .map_err(|_| ApiFailure::internal("could not count provenance references"))?;
             return Err(provenance_conflict(&name, count));
         }
+        Err(error) if is_assets_fk(&error) => {
+            // An asset can be inserted into the portfolio between the count and DELETE.
+            // Re-read the name for the response.
+            let name = sqlx::query_scalar!("SELECT name FROM portfolios WHERE id = $1", id)
+                .fetch_optional(pool.inner())
+                .await
+                .map_err(|_| ApiFailure::internal("could not re-read portfolio"))?
+                .ok_or_else(|| ApiFailure::not_found("portfolio not found"))?;
+            return Err(ApiFailure::new(
+                Status::Conflict,
+                "portfolio_has_assets",
+                format!("Cannot delete portfolio “{name}”: it still contains assets."),
+                None,
+            ));
+        }
         Err(_) => return Err(ApiFailure::internal("could not delete portfolio")),
     };
 
@@ -629,39 +681,10 @@ pub async fn move_asset(
     source_portfolio_id: i64,
     asset_id: i64,
     pool: &State<DbPool>,
-    body: Data<'_>,
+    body: MoveBody,
 ) -> Result<Json<MoveAssetResponse>, ApiFailure> {
-    let raw = body
-        .open(16.kibibytes())
-        .into_bytes()
-        .await
-        .map_err(|_| ApiFailure::unprocessable("invalid_body", "the body could not be read"))?;
-    if !raw.is_complete() {
-        return Err(ApiFailure::unprocessable(
-            "invalid_body",
-            "the move body is too large",
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&raw.value)
-        .map_err(|_| ApiFailure::unprocessable("invalid_body", "the body is not valid JSON"))?;
-    if let Some(survivor) = value.get("collision_survivor") {
-        if !survivor.is_null() {
-            match survivor.as_str() {
-                Some("destination") | Some("source") => {}
-                _ => {
-                    return Err(ApiFailure::unprocessable(
-                        "invalid_collision_survivor",
-                        "collision_survivor must be \"destination\" or \"source\"",
-                    ));
-                }
-            }
-        }
-    }
-    let request: MoveAssetRequest = serde_json::from_value(value)
-        .map_err(|error| {
-            ApiFailure::unprocessable("invalid_body", format!("invalid move body: {error}"))
-        })?;
-
+    // Authorization first: a non-owner gets 404 regardless of body shape, so the
+    // body parser is never an existence oracle.
     require_asset_in(
         pool.inner(),
         user.id,
@@ -671,6 +694,17 @@ pub async fn move_asset(
     )
     .await
     .map_err(ApiFailure::from_status)?;
+
+    let request = match body {
+        MoveBody::Valid(req) => req,
+        MoveBody::Malformed => {
+            return Err(ApiFailure::unprocessable(
+                "invalid_body",
+                "the move body is not valid JSON",
+            ));
+        }
+    };
+
     require(
         pool.inner(),
         user.id,

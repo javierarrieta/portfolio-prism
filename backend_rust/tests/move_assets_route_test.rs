@@ -178,11 +178,11 @@ async fn same_portfolio_and_invalid_bodies_have_stable_422_and_400_contracts() {
         (
             &json!({"destination_portfolio_id": destination, "collision_survivor": "bogus"})
                 .to_string(),
-            "invalid_collision_survivor",
+            "invalid_body",
         ),
         (
             &json!({"destination_portfolio_id": destination, "collision_survivor": 7}).to_string(),
-            "invalid_collision_survivor",
+            "invalid_body",
         ),
     ] {
         let (status, _, body) = request_move(&client, source, asset, body_text).await;

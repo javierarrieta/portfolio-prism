@@ -7,8 +7,7 @@ interface MoveAssetDialogProps {
   sourcePortfolio: Portfolio
   portfolios: Portfolio[]
   onClose: () => void
-  onSuccess: (destinationPortfolioId: number) => Promise<void>
-  onRefresh: () => Promise<void>
+  onSettled: (destinationPortfolioId?: number) => Promise<void>
 }
 
 type CollisionSurvivor = 'destination' | 'source'
@@ -24,8 +23,7 @@ export default function MoveAssetDialog({
   sourcePortfolio,
   portfolios,
   onClose,
-  onSuccess,
-  onRefresh,
+  onSettled,
 }: MoveAssetDialogProps) {
   const [destinationId, setDestinationId] = useState<number | null>(null)
   const [collisionSurvivor, setCollisionSurvivor] = useState<CollisionSurvivor>('destination')
@@ -61,7 +59,7 @@ export default function MoveAssetDialog({
           // The server found a changed collision set or another conflict.  Refresh before
           // allowing another attempt, but preserve the server's explanation if refresh fails.
           try {
-            await onRefresh()
+            await onSettled()
           } catch {
             // The response detail is still the most useful next action for the user.
           }
@@ -71,7 +69,7 @@ export default function MoveAssetDialog({
           : 'Failed to move asset')
         return
       }
-      await onSuccess(destination.id)
+      await onSettled(destination.id)
       onClose()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Failed to move asset')
