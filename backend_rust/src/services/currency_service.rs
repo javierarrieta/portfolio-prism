@@ -273,8 +273,10 @@ pub async fn apply_split_events(
 
         let dt = split_date.and_hms_opt(0, 0, 0).unwrap().and_utc();
         let result = sqlx::query!(
-            "INSERT INTO transactions (asset_id, type, quantity, price, fee, date)
-             VALUES ($1, 'SPLIT', $2, $3, '0', $4)
+            "INSERT INTO transactions
+                 (asset_id, type, quantity, price, fee, date, provenance_portfolio_id)
+             SELECT $1, 'SPLIT', $2, $3, '0', $4, a.portfolio_id
+             FROM assets a WHERE a.id = $1
              ON CONFLICT DO NOTHING",
             asset_id,
             numerator.to_string(),
@@ -1993,7 +1995,9 @@ mod tests {
         let (pool, asset) = split_fixture().await;
 
         let _ = sqlx::query!(
-            "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) VALUES ($1, 'SPLIT', '4', '1', '0', $2)",
+            "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id)
+             VALUES ($1, 'SPLIT', '4', '1', '0', $2,
+                     (SELECT portfolio_id FROM assets WHERE id = $1))",
             asset,
             DateTime::from_timestamp(1717200000, 0).unwrap()
         )

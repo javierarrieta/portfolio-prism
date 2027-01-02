@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO transactions (asset_id, type, quantity, price, fee, date)\n         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+  "query": "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,\n                t.provenance_portfolio_id, p.name AS provenance_portfolio_name\n         FROM transactions t\n         JOIN portfolios p ON p.id = t.provenance_portfolio_id\n         WHERE t.asset_id = $1 ORDER BY t.id",
   "describe": {
     "columns": [
       {
@@ -37,16 +37,21 @@
         "ordinal": 6,
         "name": "date",
         "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 7,
+        "name": "provenance_portfolio_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "provenance_portfolio_name",
+        "type_info": "Text"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Timestamptz"
+        "Int8"
       ]
     },
     "nullable": [
@@ -56,8 +61,10 @@
       false,
       false,
       false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "d5eeb3e3be76c71393e64ae658056e81cb2050f917f7298b639edc1bec7948ab"
+  "hash": "65a429a94b73631476b7592d125f925d375a081519dc668017250e65a2e1a211"
 }

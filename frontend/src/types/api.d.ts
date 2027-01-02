@@ -102,6 +102,9 @@ export interface paths {
   "/api/portfolios/<portfolio_id>/transactions": {
     get: operations["list_portfolio_transactions"];
   };
+  "/api/portfolios/<source_portfolio_id>/assets/<asset_id>/move": {
+    post: operations["move_asset"];
+  };
   "/api/staged-batches": {
     /**
      * List the caller's staged batches, newest first.
@@ -361,6 +364,8 @@ export interface components {
       name: string;
       provider_symbol: string;
     };
+    /** @enum {string} */
+    CollisionSurvivor: "destination" | "source";
     /**
      * @description The one body every failure returns. Validation failures carry an empty pair of lists
      * and name the offending parameter in `error`; a pricing failure populates them.
@@ -427,6 +432,9 @@ export interface components {
       buy_date: string;
       buy_price: string;
       /** Format: int64 */
+      buy_provenance_portfolio_id: number;
+      buy_provenance_portfolio_name: string;
+      /** Format: int64 */
       buy_transaction_id: number;
       cost_basis: string;
       /** Format: int64 */
@@ -447,6 +455,24 @@ export interface components {
       from: string;
       to: string;
     };
+    MoveAssetRequest: {
+      collision_survivor?: components["schemas"]["CollisionSurvivor"] | null;
+      /** Format: int64 */
+      destination_portfolio_id: number;
+    };
+    MoveAssetResponse: {
+      /** Format: int64 */
+      destination_portfolio_id: number;
+      /** Format: int64 */
+      duplicate_splits_removed: number;
+      merged: boolean;
+      /** Format: int64 */
+      source_portfolio_id: number;
+      /** Format: int64 */
+      surviving_asset_id: number;
+      /** Format: int64 */
+      transactions_reassigned: number;
+    };
     Portfolio: {
       base_currency: string;
       currency: string;
@@ -462,6 +488,7 @@ export interface components {
     };
     PortfolioOut: {
       assets: components["schemas"]["AssetOut"][];
+      base_currency: string;
       currency: string;
       description?: string | null;
       /** Format: int64 */
@@ -557,6 +584,9 @@ export interface components {
        */
       buy_price?: string | null;
       /** Format: int64 */
+      buy_provenance_portfolio_id?: number | null;
+      buy_provenance_portfolio_name?: string | null;
+      /** Format: int64 */
       buy_transaction_id?: number | null;
       /**
        * @description Sell-level, **matched quantity only**, in the portfolio's base currency. Summed
@@ -603,6 +633,9 @@ export interface components {
       sell_fee?: string | null;
       /** @description As entered, in `asset_currency`. */
       sell_price?: string | null;
+      /** Format: int64 */
+      sell_provenance_portfolio_id?: number | null;
+      sell_provenance_portfolio_name?: string | null;
       /** Format: int64 */
       sell_transaction_id?: number | null;
       sold_qty?: string | null;
@@ -676,6 +709,9 @@ export interface components {
       roi?: string | null;
       /** Format: date-time */
       sell_date: string;
+      /** Format: int64 */
+      sell_provenance_portfolio_id: number;
+      sell_provenance_portfolio_name: string;
       sold_qty: string;
       /**
        * @description A SPLIT on this asset dated on or before the sell: buy prices in the
@@ -713,6 +749,9 @@ export interface components {
       /** Format: date-time */
       buy_date: string;
       buy_price: string;
+      /** Format: int64 */
+      buy_provenance_portfolio_id: number;
+      buy_provenance_portfolio_name: string;
       /**
        * Format: int64
        * @description The buy that opened this lot. Present so a lot can be joined back to the ledger
@@ -793,6 +832,9 @@ export interface components {
       /** Format: int64 */
       id: number;
       price: string;
+      /** Format: int64 */
+      provenance_portfolio_id: number;
+      provenance_portfolio_name: string;
       quantity: string;
       type: string;
     };
@@ -813,6 +855,9 @@ export interface components {
       /** Format: int64 */
       id: number;
       price: string;
+      /** Format: int64 */
+      provenance_portfolio_id: number;
+      provenance_portfolio_name: string;
       quantity: string;
       type: string;
     };
@@ -982,7 +1027,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The bundle; see docs/backup-schema/v2.json for its shape */
+      /** @description The bundle; see docs/backup-schema/v3.json for its shape */
       200: {
         content: {
           "application/json": unknown;
@@ -998,7 +1043,7 @@ export interface operations {
           "application/json": unknown;
         };
       };
-      /** @description No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; or a selection over the row or byte ceiling */
+      /** @description No portfolio selected; `portfolio_ids` or `include_prices` given more than once; an id that did not parse; an `include_prices` value that means neither on nor off; a selection missing a provenance portfolio; or a selection over the row or byte ceiling */
       422: {
         content: {
           "application/json": unknown;
@@ -1240,7 +1285,21 @@ export interface operations {
       };
       /** @description Portfolio not found */
       404: {
-        content: never;
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description portfolio_has_assets or portfolio_provenance_references */
+      409: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Database failure */
+      500: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
       };
     };
   };
@@ -1530,6 +1589,67 @@ export interface operations {
       /** @description Portfolio not found */
       404: {
         content: never;
+      };
+    };
+  };
+  move_asset: {
+    parameters: {
+      path: {
+        asset_id: number;
+        source_portfolio_id: number;
+      };
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["MoveAssetRequest"];
+      };
+    };
+    responses: {
+      /** @description Asset moved */
+      200: {
+        content: {
+          "application/json": components["schemas"]["MoveAssetResponse"];
+        };
+      };
+      /** @description Same portfolio */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Not authenticated */
+      401: {
+        content: never;
+      };
+      /** @description Source or destination not found */
+      404: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Identity or split conflict / concurrent change */
+      409: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Invalid body or collision_survivor */
+      422: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Database failure */
+      500: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
+      };
+      /** @description Retryable database contention */
+      503: {
+        content: {
+          "application/json": components["schemas"]["ApiError"];
+        };
       };
     };
   };

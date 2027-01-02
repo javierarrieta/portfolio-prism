@@ -182,7 +182,11 @@ pub(crate) async fn undated_summary(
 
         let transactions = sqlx::query_as!(
             Transaction,
-            "SELECT * FROM transactions WHERE asset_id = $1 ORDER BY id",
+            "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                    t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+             FROM transactions t
+             JOIN portfolios p ON p.id = t.provenance_portfolio_id
+             WHERE t.asset_id = $1 ORDER BY t.id",
             asset.id
         )
         .fetch_all(pool)
@@ -368,7 +372,11 @@ pub async fn get_portfolio_performance(
 
     let transactions = sqlx::query_as!(
         Transaction,
-        "SELECT * FROM transactions WHERE asset_id IN (SELECT id FROM assets WHERE portfolio_id = $1) ORDER BY id",
+        "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+         FROM transactions t
+         JOIN portfolios p ON p.id = t.provenance_portfolio_id
+         WHERE t.asset_id IN (SELECT id FROM assets WHERE portfolio_id = $1) ORDER BY t.id",
         id
     )
     .fetch_all(pool.inner())
@@ -413,8 +421,16 @@ pub async fn get_transaction_sell_pnl(
 
     // The three lookups below (transaction -> asset -> portfolio) stay: they are the
     // response's data source, not the authorization decision.
-    let tx = sqlx::query_as!(Transaction, "SELECT * FROM transactions WHERE id = $1", id)
-        .fetch_optional(pool.inner())
+    let tx = sqlx::query_as!(
+        Transaction,
+        "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+         FROM transactions t
+         JOIN portfolios p ON p.id = t.provenance_portfolio_id
+         WHERE t.id = $1",
+        id
+    )
+    .fetch_optional(pool.inner())
         .await
         .map_err(|_| Status::InternalServerError)?
         .ok_or(Status::NotFound)?;
@@ -466,7 +482,11 @@ pub async fn get_transaction_sell_pnl(
     // Same query and same scope as get_portfolio_tax_summary.
     let transactions = sqlx::query_as!(
         Transaction,
-        "SELECT * FROM transactions WHERE asset_id = $1 ORDER BY id",
+        "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+         FROM transactions t
+         JOIN portfolios p ON p.id = t.provenance_portfolio_id
+         WHERE t.asset_id = $1 ORDER BY t.id",
         asset.id
     )
     .fetch_all(pool.inner())
@@ -525,6 +545,8 @@ pub async fn get_transaction_sell_pnl(
         fx_applied,
         split_applied,
         sell_date: breakdown.sell_date,
+        sell_provenance_portfolio_id: breakdown.sell_provenance_portfolio_id,
+        sell_provenance_portfolio_name: breakdown.sell_provenance_portfolio_name.clone(),
         sold_qty: breakdown.sold_qty,
         // As entered, in asset currency.
         price: crate::db_types::str_to_decimal(&tx.price),
@@ -1052,7 +1074,11 @@ pub async fn build_tax_report(
     for asset in assets {
         let txs = sqlx::query_as!(
             Transaction,
-            "SELECT * FROM transactions WHERE asset_id = $1 ORDER BY id",
+            "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,
+                    t.provenance_portfolio_id, p.name AS provenance_portfolio_name
+             FROM transactions t
+             JOIN portfolios p ON p.id = t.provenance_portfolio_id
+             WHERE t.asset_id = $1 ORDER BY t.id",
             asset.id
         )
         .fetch_all(pool)

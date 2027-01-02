@@ -161,6 +161,8 @@ async fn test_delete_portfolio_with_assets_returns_conflict() {
 
     let resp = client.delete(format!("/api/portfolios/{}", id)).dispatch().await;
     assert_eq!(resp.status(), Status::Conflict);
+    let body: serde_json::Value = resp.into_json().await.unwrap();
+    assert_eq!(body["error"], "portfolio_has_assets");
 
     // Verify portfolio still exists
     let resp = client.get(format!("/api/portfolios/{}", id)).dispatch().await;

@@ -17,7 +17,7 @@ use backend_rust::backup::detail::{
     detail_from_bundle, flag, owned_detail, PlanPortfolio, MAX_ASSETS_SHOWN,
     MAX_PORTFOLIOS_SHOWN,
 };
-use backend_rust::backup::Bundle;
+use backend_rust::backup::{Bundle, parse_and_validate};
 use chrono::NaiveDate;
 use common::{
     build_rocket, build_rocket_oidc, db_with_user, seed_asset, seed_asset_currency,
@@ -125,8 +125,9 @@ async fn a_price_that_is_not_a_number_does_not_break_the_read() {
     // Not reachable through the app — validation owns that — but a legacy row or a
     // hand-edited database is not the app's problem to survive.
     sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES ($1, 'BUY', '1', 'not-a-number', '0', now())",
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES ($1, 'BUY', '1', 'not-a-number', '0', now(), \
+                 (SELECT portfolio_id FROM assets WHERE id = $1))",
     )
     .bind(aid)
     .execute(&pool)
@@ -503,7 +504,7 @@ fn per_asset(p: &PlanPortfolio) -> BTreeMap<(&str, &str), (usize, Vec<&str>)> {
 async fn after_a_restore_the_readback_matches_what_the_preview_promised() {
     let (pool, uid) = db_with_user("owned-route-roundtrip").await;
     let bundle = flagged_bundle();
-    let parsed: Bundle = serde_json::from_str(&bundle).unwrap();
+    let parsed = parse_and_validate(bundle.as_bytes()).unwrap();
     let promised = detail_from_bundle(&parsed, today());
 
     let client = Client::tracked(build_rocket(pool.clone(), uid)).await.unwrap();

@@ -578,7 +578,7 @@ pub async fn seed_transaction(
         .unwrap()
         .with_timezone(&Utc);
     let res = sqlx::query_as::<_, (i64,)>(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) VALUES ($1, $2, $3, $4, $5, $6, (SELECT portfolio_id FROM assets WHERE id = $1)) RETURNING id"
     )
     .bind(asset_id)
     .bind(tx_type)
@@ -605,7 +605,7 @@ pub async fn seed_transaction_at(
         .unwrap()
         .with_timezone(&Utc);
     let res = sqlx::query_as::<_, (i64,)>(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) VALUES ($1, $2, $3, $4, $5, $6, (SELECT portfolio_id FROM assets WHERE id = $1)) RETURNING id"
     )
     .bind(asset_id)
     .bind(tx_type)
@@ -613,6 +613,39 @@ pub async fn seed_transaction_at(
     .bind(dec(price))
     .bind(dec(fee))
     .bind(date)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    res.0
+}
+
+/// Like `seed_transaction_at`, but with an explicit provenance portfolio: the state a
+/// move leaves behind, set at insert because the 0010 trigger refuses to rewrite it.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub async fn seed_transaction_with_provenance(
+    pool: &DbPool,
+    asset_id: i64,
+    tx_type: &str,
+    qty: f64,
+    price: f64,
+    fee: f64,
+    date: &str,
+    provenance_portfolio_id: i64,
+) -> i64 {
+    let date = DateTime::parse_from_rfc3339(date)
+        .unwrap()
+        .with_timezone(&Utc);
+    let res = sqlx::query_as::<_, (i64,)>(
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id"
+    )
+    .bind(asset_id)
+    .bind(tx_type)
+    .bind(dec(qty))
+    .bind(dec(price))
+    .bind(dec(fee))
+    .bind(date)
+    .bind(provenance_portfolio_id)
     .fetch_one(pool)
     .await
     .unwrap();

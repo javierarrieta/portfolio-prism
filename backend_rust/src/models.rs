@@ -101,6 +101,8 @@ pub struct Transaction {
     pub price: String,
     pub fee: String,
     pub date: DateTime<Utc>,
+    pub provenance_portfolio_id: i64,
+    pub provenance_portfolio_name: String,
 }
 
 #[cfg(test)]
@@ -156,6 +158,8 @@ mod tests {
             price: "200.0".to_string(),
             fee: "5.0".to_string(),
             date: sample_dt(),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         };
         let json = serde_json::to_string(&tx).unwrap();
         let deserialized: Transaction = serde_json::from_str(&json).unwrap();

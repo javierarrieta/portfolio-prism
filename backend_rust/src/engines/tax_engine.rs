@@ -21,6 +21,8 @@ mod tests {
             price: price.to_string(),
             fee: fee.to_string(),
             date: DateTime::parse_from_rfc3339(date_str).unwrap().with_timezone(&ChronoUtc),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         }
     }
 
@@ -652,6 +654,8 @@ struct InternalLot {
     /// lot that has been partly sold still reports what was bought.
     original_qty: Decimal,
     unit_cost: Decimal,
+    provenance_portfolio_id: i64,
+    provenance_portfolio_name: String,
 }
 
 impl TaxLotEngine {
@@ -712,6 +716,8 @@ impl TaxLotEngine {
                     qty: tx_qty,
                     original_qty: tx_qty,
                     unit_cost: unit_cost_base,
+                    provenance_portfolio_id: tx.provenance_portfolio_id,
+                    provenance_portfolio_name: tx.provenance_portfolio_name.clone(),
                 });
             } else if tx.r#type.to_uppercase() == "SELL" {
                 let mut qty_to_sell = tx_qty;
@@ -770,6 +776,8 @@ impl TaxLotEngine {
                     matches.push(LotMatch {
                         buy_transaction_id: lot.source_tx_id,
                         buy_date: lot.date,
+                        buy_provenance_portfolio_id: lot.provenance_portfolio_id,
+                        buy_provenance_portfolio_name: lot.provenance_portfolio_name.clone(),
                         buy_price: lot.price,
                         unit_cost: lot.unit_cost,
                         matched_qty,
@@ -796,6 +804,8 @@ impl TaxLotEngine {
                 breakdowns.push(SellBreakdown {
                     sell_transaction_id: tx.id,
                     sell_date: tx.date,
+                    sell_provenance_portfolio_id: tx.provenance_portfolio_id,
+                    sell_provenance_portfolio_name: tx.provenance_portfolio_name.clone(),
                     sold_qty: tx_qty,
                     matched_qty,
                     unmatched_qty: tx_qty - matched_qty,
@@ -890,6 +900,8 @@ impl TaxLotEngine {
                 open_lots.push(TaxLot {
                     buy_transaction_id: lot.source_tx_id,
                     buy_date: lot.date,
+                    buy_provenance_portfolio_id: lot.provenance_portfolio_id,
+                    buy_provenance_portfolio_name: lot.provenance_portfolio_name,
                     buy_price: lot.price,
                     original_qty: lot.original_qty,
                     remaining_qty: lot.qty,
@@ -1053,6 +1065,8 @@ impl TaxLotEngine {
             open_lots.push(DatedLot {
                 buy_transaction_id: lot.source_tx_id,
                 buy_date: lot.date,
+                buy_provenance_portfolio_id: lot.provenance_portfolio_id,
+                buy_provenance_portfolio_name: lot.provenance_portfolio_name,
                 buy_price: lot.price,
                 original_qty: lot.original_qty,
                 remaining_qty: lot.qty,

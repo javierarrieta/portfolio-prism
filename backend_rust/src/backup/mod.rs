@@ -23,21 +23,21 @@ pub const FORMAT_TAG: &str = "portfolio-prism-backup";
 /// literal, and `export::tests::the_written_schema_version_is_the_newest_accepted`
 /// fails if it is ever bumped on its own: a bundle this build writes must be a bundle
 /// this build can read back.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// The schema versions this build accepts, oldest first.
 ///
-/// **A released version is never dropped from this list.** `v1.json` is not edited: a
-/// format change adds `v2.json`, adds the `v1 -> v2` upgrader, and *appends* `2` here.
-/// Replacing `1` with `2` would make every backup a user already downloaded
-/// unrestorable, and the newest-accepted check would still pass because it only looks
-/// at the newest — `accepted_versions_are_exactly_v1_and_v2` is what fails if an old
-/// version disappears.
+/// **A released version is never dropped from this list.** Released `vN.json` files
+/// are not edited: a format change adds the next `vN.json`, adds the upgrade from the
+/// old version, and *appends* the new version here. Replacing an old version would make
+/// every backup a user already downloaded unrestorable, and the newest-accepted check
+/// would still pass because it only looks at the newest —
+/// `accepted_versions_are_exactly_v1_v2_and_v3` is what fails if an old version disappears.
 ///
 /// Written out rather than derived from `CURRENT_SCHEMA_VERSION`: a derived list has
 /// exactly one member, and a bump would silently drop its predecessor — which is the
 /// failure this list exists to prevent.
-pub const ACCEPTED_VERSIONS: &[i64] = &[1, 2];
+pub const ACCEPTED_VERSIONS: &[i64] = &[1, 2, 3];
 
 /// Application-level ceiling on an uploaded bundle, enforced **per route**: a
 /// handler opens its own stream with `data.open(MAX_BUNDLE_BYTES.bytes())` rather
@@ -140,9 +140,9 @@ pub struct Bundle {
 pub struct BundlePortfolio {
     /// Bundle-local label (`p1`, `p2`), unique bundle-wide: portfolio refs and asset
     /// refs share one namespace, so an asset ref may not equal a portfolio ref
-    /// either. Never a database id, never persisted, and never read during restore —
-    /// the nesting carries the parent/child link. `ref` is a Rust keyword, hence the
-    /// rename.
+    /// either. Never a database id and never persisted. Restore uses it only to map
+    /// transaction provenance to newly allocated portfolio ids; nesting carries the
+    /// parent/child link. `ref` is a Rust keyword, hence the rename.
     #[serde(rename = "ref")]
     pub bundle_ref: String,
     pub name: String,
@@ -178,6 +178,8 @@ pub struct BundleAsset {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundleTransaction {
+    /// Portfolio ref naming the transaction's original portfolio.
+    pub provenance_portfolio_ref: String,
     /// One of the transaction types the engines replay. The `enum` in the generated
     /// artifact comes from the same constant the server validates against.
     #[schemars(schema_with = "transaction_type_schema")]
@@ -197,7 +199,7 @@ pub struct BundlePrice {
     // was asked for: export writes the label of the asset the close belongs to, and
     // restore looks that label up among the assets it is creating. A plain comment and
     // not a doc comment, because schemars writes `///` into the published schema and this
-    // field's wording is not worth moving `docs/backup-schema/v2.json` for.
+    // field's wording is not worth changing a released schema artifact for.
     pub symbol: String,
     /// `YYYY-MM-DD`, matching the `DATE` column the close is stored in
     /// (`asset_prices.date`).
@@ -416,15 +418,38 @@ pub fn parse_and_validate(raw: &[u8]) -> Result<Bundle, BundleError> {
     }
 }
 
-/// The upgrade seam. A `v1` bundle deserialises into the current structs unchanged,
-/// because `exchange` is nullable — but the dispatch must exist and be called, or the
-/// first real upgrade has nowhere to go (`restore.rs`'s `apply` says exactly this).
-/// It also rewrites `schema_version`, so what the restore reports and logs is the
-/// shape it is applying rather than the one the file arrived in.
+/// The upgrade seam. Older bundles are rewritten into the current shape before
+/// deserialisation: v1/v2 gain provenance refs from their containing portfolios, and
+/// `exchange` remains nullable. The dispatch must exist and be called, or the first
+/// real upgrade has nowhere to go (`restore.rs`'s `apply` says exactly this). It also
+/// rewrites `schema_version`, so what the restore reports and logs is the shape it is
+/// applying rather than the one the file arrived in.
 fn upgrade_to_current(mut value: serde_json::Value, from: i64) -> serde_json::Value {
-    if from < 2 {
-        // v1 -> v2: nothing to move. The venue did not exist, so it stays null.
-        value["schema_version"] = serde_json::json!(2);
+    if from < 3 {
+        // v1 and v2 did not carry provenance. The containing portfolio is the only
+        // origin available in those files, so assign its bundle ref to every transaction.
+        if let Some(portfolios) = value.get_mut("portfolios").and_then(|v| v.as_array_mut()) {
+            for portfolio in portfolios {
+                let Some(portfolio_ref) = portfolio.get("ref").and_then(|v| v.as_str()).map(str::to_string) else {
+                    continue;
+                };
+                if let Some(assets) = portfolio.get_mut("assets").and_then(|v| v.as_array_mut()) {
+                    for asset in assets {
+                        if let Some(transactions) = asset.get_mut("transactions").and_then(|v| v.as_array_mut()) {
+                            for transaction in transactions {
+                                if let Some(object) = transaction.as_object_mut() {
+                                    object.insert(
+                                        "provenance_portfolio_ref".to_string(),
+                                        serde_json::Value::String(portfolio_ref.clone()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        value["schema_version"] = serde_json::json!(3);
     }
     value
 }
@@ -471,6 +496,11 @@ fn collect(bundle: &Bundle) -> (Vec<ValidationError>, bool) {
     }
 
     let mut seen_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let portfolio_refs: std::collections::HashSet<&str> = bundle
+        .portfolios
+        .iter()
+        .map(|portfolio| portfolio.bundle_ref.as_str())
+        .collect();
     for (pi, p) in bundle.portfolios.iter().enumerate() {
         let pp = format!("portfolios[{pi}]");
         if !seen_refs.insert(p.bundle_ref.as_str()) {
@@ -498,10 +528,9 @@ fn collect(bundle: &Bundle) -> (Vec<ValidationError>, bool) {
             // the labels must be unique bundle-wide, and because portfolio and asset
             // refs share one namespace, an asset ref may not equal a portfolio ref
             // either. This is a rule about labels as labels, not a key standing in
-            // for a lookup: `restore::apply` never reads a ref, and every link comes
-            // from the `RETURNING id` of the insert that made the row. There is no
-            // `ref -> new id` map here, and this comment is not a promise that one
-            // should be built.
+            // for a lookup: restore never reads a bundle ref as a database id. Its
+            // two-pass insert map is only for provenance and maps to ids allocated by
+            // `INSERT ... RETURNING id`; parent/child links still come from nesting.
             if !seen_refs.insert(a.bundle_ref.as_str()) {
                 push(ap.clone(), format!("duplicate ref {:?}", a.bundle_ref));
             }
@@ -579,6 +608,14 @@ fn collect(bundle: &Bundle) -> (Vec<ValidationError>, bool) {
 
             for (ti, t) in a.transactions.iter().enumerate() {
                 let tp = format!("{ap}.transactions[{ti}]");
+                if t.provenance_portfolio_ref.is_empty() {
+                    push(format!("{tp}.provenance_portfolio_ref"), "must not be empty".into());
+                } else if !portfolio_refs.contains(t.provenance_portfolio_ref.as_str()) {
+                    push(
+                        format!("{tp}.provenance_portfolio_ref"),
+                        format!("{:?} is not a portfolio ref in this bundle", t.provenance_portfolio_ref),
+                    );
+                }
                 if !KNOWN_TRANSACTION_TYPES.contains(&t.r#type.as_str()) {
                     push(format!("{tp}.type"),
                         format!("{:?} is not one of {:?}", t.r#type, KNOWN_TRANSACTION_TYPES));
@@ -765,8 +802,8 @@ mod tests {
     }
 
     #[test]
-    fn accepted_versions_are_exactly_v1_and_v2() {
-        assert_eq!(ACCEPTED_VERSIONS, &[1, 2]);
+    fn accepted_versions_are_exactly_v1_v2_and_v3() {
+        assert_eq!(ACCEPTED_VERSIONS, &[1, 2, 3]);
         assert_eq!(FORMAT_TAG, "portfolio-prism-backup");
     }
 
@@ -794,6 +831,7 @@ mod tests {
                         price: "1".into(),
                         fee: "0".into(),
                         date: "2024-01-01T00:00:00Z".into(),
+                        provenance_portfolio_ref: "p1".into(),
                     }],
                 },
                 BundleAsset {
@@ -957,6 +995,7 @@ mod tests {
             price: price.into(),
             fee: "0".into(),
             date: date.into(),
+            provenance_portfolio_ref: "p1".into(),
         }
     }
 
@@ -1262,10 +1301,10 @@ mod tests {
     fn a_newer_schema_version_is_refused_naming_the_accepted_set() {
         // Review Focus #2.
         let mut b = bundle(vec![port("p1", vec![])]);
-        b.schema_version = 3;
+        b.schema_version = 4;
         let raw = serde_json::to_vec(&b).unwrap();
         match parse_and_validate(&raw) {
-            Err(BundleError::UnsupportedVersion { found: 3 }) => {}
+            Err(BundleError::UnsupportedVersion { found: 4 }) => {}
             other => panic!("expected UnsupportedVersion, got {other:?}"),
         }
     }

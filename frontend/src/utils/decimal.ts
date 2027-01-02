@@ -83,6 +83,8 @@ export const normalizeTaxSummary = (t: unknown): TaxSummary => {
           return {
             buy_transaction_id: num(lr, 'buy_transaction_id'),
             buy_date: str(lr, 'buy_date'),
+            buy_provenance_portfolio_id: num(lr, 'buy_provenance_portfolio_id'),
+            buy_provenance_portfolio_name: str(lr, 'buy_provenance_portfolio_name'),
             buy_price: num(lr, 'buy_price'), original_qty: num(lr, 'original_qty'),
             remaining_qty: num(lr, 'remaining_qty'), latent_gain_loss: num(lr, 'latent_gain_loss'),
             latent_roi: num(lr, 'latent_roi'),
@@ -100,6 +102,8 @@ export const normalizeTransactionList = (txs: unknown[]): Transaction[] => txs.m
     quantity: num(r, 'quantity'),
     price: num(r, 'price'),
     fee: num(r, 'fee'),
+    provenance_portfolio_id: num(r, 'provenance_portfolio_id'),
+    provenance_portfolio_name: str(r, 'provenance_portfolio_name'),
   };
 });
 
@@ -146,6 +150,8 @@ export const normalizeSellPnl = (t: unknown): SellPnlBreakdown => {
     fx_applied: r.fx_applied === true,
     split_applied: r.split_applied === true,
     sell_date: str(r, 'sell_date'),
+    sell_provenance_portfolio_id: num(r, 'sell_provenance_portfolio_id'),
+    sell_provenance_portfolio_name: str(r, 'sell_provenance_portfolio_name'),
     sold_qty: num(r, 'sold_qty'),
     price: num(r, 'price'),
     fee: num(r, 'fee'),
@@ -162,6 +168,8 @@ export const normalizeSellPnl = (t: unknown): SellPnlBreakdown => {
       return {
         buy_transaction_id: num(mr, 'buy_transaction_id'),
         buy_date: str(mr, 'buy_date'),
+        buy_provenance_portfolio_id: num(mr, 'buy_provenance_portfolio_id'),
+        buy_provenance_portfolio_name: str(mr, 'buy_provenance_portfolio_name'),
         buy_price: num(mr, 'buy_price'),
         unit_cost: num(mr, 'unit_cost'),
         matched_qty: num(mr, 'matched_qty'),

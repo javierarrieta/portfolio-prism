@@ -43,7 +43,7 @@ use backend_rust::db::DbPool;
 use backend_rust::backup::export::{self as backup_export, DbFailure};
 use backend_rust::backup::restore::{self as backup_restore, ApplyError, Mode};
 use backend_rust::backup::{
-    BackupConfig, Bundle, MAX_BUNDLE_BYTES, MAX_BUNDLE_ROWS, parse_and_validate,
+    BackupConfig, MAX_BUNDLE_BYTES, MAX_BUNDLE_ROWS, parse_and_validate,
 };
 
 /// The session header the existing tests use to run as the caller they seeded.
@@ -75,7 +75,7 @@ async fn capabilities_reports_the_limits_the_ui_must_respect() {
     let res = c.get("/api/backup/capabilities").header(session()).dispatch().await;
     assert_eq!(res.status(), Status::Ok);
     let body: Value = res.into_json().await.unwrap();
-    assert_eq!(body["schema_versions"], json!([1, 2]));
+    assert_eq!(body["schema_versions"], json!([1, 2, 3]));
     assert_eq!(body["allow_price_restore"], json!(false), "off by default");
     assert_eq!(body["max_bytes"], json!(8 * 1024 * 1024));
     assert_eq!(body["max_rows"], json!(50_000));
@@ -477,9 +477,10 @@ async fn a_repeated_query_parameter_is_refused_not_half_read() {
 /// dominate the suite; a recursive CTE is one round trip.
 async fn seed_many_transactions(pool: &DbPool, asset_id: i64, n: usize) {
     sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
          WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < $1) \
-         SELECT $2, 'BUY', '1', '10.0', '0.0', '2024-06-15T00:00:00+00:00' FROM cnt",
+         SELECT $2, 'BUY', '1', '10.0', '0.0', '2024-06-15T00:00:00+00:00', \
+                (SELECT portfolio_id FROM assets WHERE id = $2) FROM cnt",
     )
     .bind(n as i64)
     .bind(asset_id)
@@ -650,7 +651,7 @@ async fn an_exhausted_pool_is_a_lock_not_an_outage() {
 
     // The pool's only connection, held: nothing else can reach the database.
     let held = pool.acquire().await.unwrap();
-    let err = backup_export::build(&pool, &[pid], false)
+    let err = backup_export::build(&pool, owner, &[pid], false)
         .await
         .expect_err("a pool with no free connection cannot answer");
     assert!(matches!(err, DbFailure::Lock), "expected Lock, got {err:?}");
@@ -658,7 +659,7 @@ async fn an_exhausted_pool_is_a_lock_not_an_outage() {
 
     // And it was the exhaustion: with the connection back, the same call answers.
     drop(held);
-    let bundle = backup_export::build(&pool, &[pid], false).await.unwrap();
+    let bundle = backup_export::build(&pool, owner, &[pid], false).await.unwrap();
     assert_eq!(bundle.portfolios.len(), 1);
 }
 
@@ -895,7 +896,7 @@ async fn no_preview_writes_anything_whether_it_succeeds_or_refuses() {
     let c = client(pool.clone(), user).await;
 
     let mut newer = bundle_value("Restored");
-    newer["schema_version"] = json!(3);
+    newer["schema_version"] = json!(4);
     let mut invalid = bundle_value("Restored");
     invalid["portfolios"][0]["assets"][0]["transactions"][0]["price"] = json!("not-a-number");
 
@@ -1005,7 +1006,7 @@ async fn a_bundle_from_a_newer_build_is_refused_by_preview() {
     let (pool, user) = db_with_user("a_bundle_from_a_newer_build_is_refused_by_preview").await;
     let c = client(pool, user).await;
     let mut b = bundle_value("x");
-    b["schema_version"] = json!(3);
+    b["schema_version"] = json!(4);
     let res = c
         .post("/api/backup/preview?mode=copy")
         .header(session())
@@ -1015,7 +1016,7 @@ async fn a_bundle_from_a_newer_build_is_refused_by_preview() {
         .await;
     assert_eq!(res.status(), Status::UnprocessableEntity);
     let body: Value = res.into_json().await.unwrap();
-    assert_eq!(body["accepted"], json!([1, 2]));
+    assert_eq!(body["accepted"], json!([1, 2, 3]));
 }
 
 #[tokio::test]
@@ -1153,7 +1154,7 @@ async fn preview_reports_the_price_section_and_warns_about_a_replace() {
         .await;
     assert_eq!(res.status(), Status::Ok);
     let body: Value = res.into_json().await.unwrap();
-    assert_eq!(body["schema_version"], 2);
+    assert_eq!(body["schema_version"], 3);
     assert_eq!(body["prices"], 1);
     let warnings = body["warnings"].as_array().unwrap();
     assert!(
@@ -1642,7 +1643,7 @@ async fn a_venue_round_trips_through_export_and_restore() {
         c.get(&path).header(session()).dispatch().await.into_string().await.unwrap()
     };
     let json: Value = serde_json::from_str(&exported).unwrap();
-    assert_eq!(json["schema_version"], 2, "the writer emits v2: {exported}");
+    assert_eq!(json["schema_version"], 3, "the writer emits v3: {exported}");
     assert_eq!(json["portfolios"][0]["assets"][0]["exchange"], "XETR", "{exported}");
 
     let (target, target_user) = db_with_user("target_a_venue_round_trips").await;
@@ -1674,7 +1675,7 @@ fn a_v1_bundle_still_parses_and_keeps_its_venues_null() {
                      "asset_type":"STOCK","currency":"EUR","transactions":[]}]}],
                  "prices":[]}"#;
     let parsed = parse_and_validate(v1.as_bytes()).expect("a v1 bundle must still restore");
-    assert_eq!(parsed.schema_version, 2, "the upgrader runs and reports the current version");
+    assert_eq!(parsed.schema_version, 3, "the upgrader runs and reports the current version");
     assert_eq!(parsed.portfolios[0].assets[0].exchange, None);
 }
 
@@ -1685,7 +1686,7 @@ fn a_v1_bundle_still_parses_and_keeps_its_venues_null() {
 #[tokio::test]
 async fn apply_normalises_a_lowercase_venue_that_skipped_validation() {
     let (pool, user) = db_with_user("apply_normalises_a_lowercase_venue_that_skipped_validation").await;
-    let mut bundle: Bundle = serde_json::from_str(&bundle_json("Venue")).unwrap();
+    let mut bundle = parse_and_validate(bundle_json("Venue").as_bytes()).unwrap();
     bundle.portfolios[0].assets[0].exchange = Some("xetr".into());
 
     backup_restore::apply(&pool, user, &bundle, Mode::Copy, false, &BackupConfig::default())
@@ -1708,7 +1709,7 @@ async fn apply_normalises_a_lowercase_venue_that_skipped_validation() {
 async fn apply_refuses_an_unknown_venue_that_skipped_validation() {
     let (pool, user) =
         db_with_user("apply_refuses_an_unknown_venue_that_skipped_validation").await;
-    let mut bundle: Bundle = serde_json::from_str(&bundle_json("Venue")).unwrap();
+    let mut bundle = parse_and_validate(bundle_json("Venue").as_bytes()).unwrap();
     bundle.portfolios[0].assets[0].exchange = Some("ZZZZ".into());
 
     let err = backup_restore::apply(&pool, user, &bundle, Mode::Copy, false, &BackupConfig::default())
@@ -3138,16 +3139,14 @@ async fn a_restore_writes_the_caller_and_never_another_user_s_rows() {
 }
 
 #[tokio::test]
-async fn a_bundle_ref_never_reaches_a_row_even_when_it_is_blank() {
-    // Validation rejects a *duplicate* ref but nothing rejects an empty or
-    // whitespace-only one, and portfolio and asset refs share one namespace — so at
-    // most one portfolio and one asset in a bundle can be blank, and this is that
-    // bundle. It restores, because the write path never reads a ref: every link comes
-    // from the id the insert that made the row returned.
+async fn an_asset_ref_never_reaches_a_row_even_when_it_is_blank() {
+    // Asset refs remain labels only; portfolio refs also carry provenance, so the
+    // portfolio ref must be non-empty. Keep the asset ref blank to pin that the write
+    // path never reads it: every link comes from the id the insert returned.
     let (pool, user) = db_with_user("a_bundle_ref_never_reaches_a_row_even_when_it_is_blank").await;
     let before = rows(&pool).await;
     let mut bundle = bundle_value("Blank refs");
-    bundle["portfolios"][0]["ref"] = json!("");
+    bundle["portfolios"][0]["ref"] = json!("p-blank");
     bundle["portfolios"][0]["assets"][0]["ref"] = json!("   ");
     let c = client(pool.clone(), user).await;
 

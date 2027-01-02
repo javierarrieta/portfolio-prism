@@ -24,6 +24,9 @@ pub enum DbFailure {
     /// not a `503` with a `Retry-After` promising otherwise. Only `export::build`
     /// produces it; nothing that reads a bundle can name a server-side row.
     Missing,
+    /// A referenced portfolio is owned by the caller but was not in the requested
+    /// selection. The route answers 422 and names every missing id.
+    Unselected(Vec<i64>),
     Other,
 }
 
@@ -32,6 +35,7 @@ impl DbFailure {
         match self {
             DbFailure::Lock => rocket::http::Status::ServiceUnavailable,
             DbFailure::Missing => rocket::http::Status::NotFound,
+            DbFailure::Unselected(_) => rocket::http::Status::UnprocessableEntity,
             DbFailure::Other => rocket::http::Status::InternalServerError,
         }
     }
@@ -126,11 +130,12 @@ pub fn classify(e: sqlx::Error) -> DbFailure {
 /// forbids writing, which is what [`EXPORT_ISOLATION`] is for.
 pub async fn build(
     pool: &DbPool,
+    user_id: i64,
     portfolio_ids: &[i64],
     include_prices: bool,
 ) -> Result<Bundle, DbFailure> {
     let mut tx = begin_read_tx(pool).await?;
-    let bundle = build_in(&mut tx, portfolio_ids, include_prices).await?;
+    let bundle = build_in(&mut tx, user_id, portfolio_ids, include_prices).await?;
     // A read-only commit: nothing was written, and ending the transaction is what
     // releases the one snapshot every read above shared.
     tx.commit().await.map_err(classify)?;
@@ -169,13 +174,76 @@ pub async fn begin_read_tx(
 /// not even valid syntax, so nobody can typo one into the other by accident.
 pub const EXPORT_ISOLATION: &str = "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ";
 
+/// Validate the complete provenance graph before any bundle row is emitted.
+///
+/// Unselected owned portfolios are traversed too: their transactions can name another
+/// unselected portfolio, and the 422 must list that transitive set rather than only the
+/// first missing id. Missing and unowned rows are deliberately indistinguishable to the
+/// caller, so they return `Missing` instead of exposing another tenant's details.
+async fn validate_provenance_closure(
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+    portfolio_ids: &[i64],
+) -> Result<(), DbFailure> {
+    let selected: std::collections::HashSet<i64> = portfolio_ids.iter().copied().collect();
+    let mut pending = portfolio_ids.to_vec();
+    let mut visited = std::collections::HashSet::new();
+    let mut missing = std::collections::BTreeSet::new();
+
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let row = sqlx::query!("SELECT owner_id FROM portfolios WHERE id = $1", id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(classify)?;
+        if !row
+            .as_ref()
+            .is_some_and(|row| row.owner_id == Some(user_id))
+        {
+            return Err(DbFailure::Missing);
+        }
+        if !selected.contains(&id) {
+            missing.insert(id);
+        }
+
+        let mut references = sqlx::query_scalar!(
+            "SELECT DISTINCT t.provenance_portfolio_id FROM transactions t \
+             JOIN assets a ON a.id = t.asset_id WHERE a.portfolio_id = $1",
+            id
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(classify)?;
+        references.sort_unstable();
+        for reference in references {
+            if !visited.contains(&reference) {
+                pending.push(reference);
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(DbFailure::Unselected(missing.into_iter().collect()))
+    }
+}
+
 /// The reads themselves, on a transaction [`build`] opened. Separate from `build` so
 /// the transaction's scope is three lines and impossible to widen by accident.
 async fn build_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: i64,
     portfolio_ids: &[i64],
     include_prices: bool,
 ) -> Result<Bundle, DbFailure> {
+    validate_provenance_closure(&mut *tx, user_id, portfolio_ids).await?;
+    let refs: std::collections::HashMap<i64, String> = portfolio_ids
+        .iter()
+        .map(|id| (*id, format!("p{id}")))
+        .collect();
     let mut portfolios = Vec::with_capacity(portfolio_ids.len());
     // Every asset in the selection, in bundle order: the ids `asset_prices` is keyed by.
     // The bundle carries labels, so this is the only place the export holds both.
@@ -196,7 +264,7 @@ async fn build_in(
             return Err(DbFailure::Missing);
         };
 
-        let held = assets_for(&mut *tx, *id).await?;
+        let held = assets_for(&mut *tx, *id, &refs).await?;
         asset_ids.extend(held.iter().map(|(asset_id, _)| *asset_id));
         portfolios.push(BundlePortfolio {
             bundle_ref: format!("p{id}"),
@@ -277,6 +345,7 @@ pub fn cap_error(bundle: &Bundle) -> Option<String> {
 async fn assets_for(
     conn: &mut sqlx::PgConnection,
     portfolio_id: i64,
+    refs: &std::collections::HashMap<i64, String>,
 ) -> Result<Vec<(i64, BundleAsset)>, DbFailure> {
     let rows = sqlx::query!(
         "SELECT id, symbol, name, asset_type, sector, currency, isin, exchange \
@@ -291,7 +360,7 @@ async fn assets_for(
     for row in rows {
         let id = row.id;
         let txs = sqlx::query!(
-            "SELECT type, quantity, price, fee, date FROM transactions \
+            "SELECT type, quantity, price, fee, date, provenance_portfolio_id FROM transactions \
              WHERE asset_id = $1 ORDER BY date, id",
             id
         )
@@ -312,14 +381,21 @@ async fn assets_for(
                 exchange: row.exchange,
                 transactions: txs
                     .into_iter()
-                    .map(|tx| BundleTransaction {
-                        r#type: tx.r#type,
-                        quantity: tx.quantity,
-                        price: tx.price,
-                        fee: tx.fee,
-                        date: tx.date.to_rfc3339(),
+                    .map(|tx| -> Result<BundleTransaction, DbFailure> {
+                        let provenance_portfolio_ref = refs
+                            .get(&tx.provenance_portfolio_id)
+                            .ok_or(DbFailure::Other)?
+                            .clone();
+                        Ok(BundleTransaction {
+                            provenance_portfolio_ref,
+                            r#type: tx.r#type,
+                            quantity: tx.quantity,
+                            price: tx.price,
+                            fee: tx.fee,
+                            date: tx.date.to_rfc3339(),
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<Vec<_>, _>>()?,
             },
         ));
     }

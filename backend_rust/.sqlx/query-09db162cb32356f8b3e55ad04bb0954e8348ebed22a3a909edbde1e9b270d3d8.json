@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT * FROM transactions WHERE asset_id = $1 ORDER BY id",
+  "query": "SELECT t.id, t.asset_id, t.type, t.quantity, t.price, t.fee, t.date,\n                    t.provenance_portfolio_id, p.name AS provenance_portfolio_name\n             FROM transactions t\n             JOIN portfolios p ON p.id = t.provenance_portfolio_id\n             WHERE t.asset_id = $1 ORDER BY t.id",
   "describe": {
     "columns": [
       {
@@ -37,6 +37,16 @@
         "ordinal": 6,
         "name": "date",
         "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 7,
+        "name": "provenance_portfolio_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "provenance_portfolio_name",
+        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -51,8 +61,10 @@
       false,
       false,
       false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "d477555f38aa81b1be1a38ccf39f760dd95cdc11dcd07e1e88fdf710164431c4"
+  "hash": "09db162cb32356f8b3e55ad04bb0954e8348ebed22a3a909edbde1e9b270d3d8"
 }

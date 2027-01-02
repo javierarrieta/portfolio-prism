@@ -83,11 +83,13 @@ async fn foreign_keys_are_enforced_so_an_orphan_transaction_cannot_be_written() 
     // in `tests/foreign_keys_test.rs`. If this ever fails, the dangling-asset path
     // becomes live and needs its own end-to-end coverage (the branch itself is
     // unit-tested in `src/access.rs`, on the real migrated schema).
-    let (pool, _) = db_with_user("foreign_keys_are_enforced_so_an_orphan_transaction_cannot_be_written").await;
+    let (pool, user) = db_with_user("foreign_keys_are_enforced_so_an_orphan_transaction_cannot_be_written").await;
+    let pid = common::seed_portfolio(&pool, user, "FK", "USD").await;
     let err = sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES (999999, 'BUY', '1.0', '1.0', '0.0', '2024-01-01T00:00:00Z')",
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES (999999, 'BUY', '1.0', '1.0', '0.0', '2024-01-01T00:00:00Z', $1)",
     )
+    .bind(pid)
     .execute(&pool)
     .await
     .unwrap_err()

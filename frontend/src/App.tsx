@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import PortfolioDetail, { CreateTxPayload } from './components/PortfolioDetail';
+import MoveAssetDialog from './components/MoveAssetDialog';
 import AnalyticsView from './components/AnalyticsView';
 import TransactionLedger from './components/TransactionLedger';
 import PortfolioStatement from './components/PortfolioStatement';
@@ -35,6 +36,7 @@ import SellPnlModal from './components/SellPnlModal';
 import { normalizePerformance, normalizeTaxSummary, normalizeTransactionList, normalizeAssetList } from './utils/decimal';
 import { apiFetch, API_BASE } from './utils/apiFetch';
 import { deleteAsset } from './utils/assetDelete';
+import { deletePortfolioMessage } from './utils/portfolioDelete';
 import { mergeLoadedAssets } from './utils/portfolioMerge';
 import { TAB_IDS, type TabId, readTab, hrefForTab, normalizeBootUrl } from './utils/urlState';
 import {
@@ -156,6 +158,7 @@ function isPlainLeftClick(event: {
 export default function App() {
   const [portfolios, setPortfolios] = useState<Portfolio[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [moveAssetId, setMoveAssetId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>(() => readBootState().tab);
   
   // Tax state
@@ -544,7 +547,8 @@ export default function App() {
       setLoading(true);
       const res = await apiFetch(`${API_BASE}/portfolios/${selectedId}`, { method: 'DELETE' });
       if (res.status === 409) {
-        alert('Cannot delete portfolio: it still contains assets. Remove all assets first.')
+        const body = await res.json().catch(() => null);
+        alert(deletePortfolioMessage(409, body));
         setLoading(false);
         return;
       }
@@ -664,6 +668,20 @@ export default function App() {
   };
 
   const currentPortfolio = portfolios.find(p => p.id === selectedId);
+  const moveAsset = moveAssetId !== null && currentPortfolio
+    ? currentPortfolio.assets.find((candidate) => candidate.id === moveAssetId)
+    : undefined;
+
+  const handleMoveSettled = useCallback(async (destinationId?: number) => {
+    await fetchPortfolios();
+    if (selectedId) await fetchPortfolioData(selectedId);
+    if (destinationId !== undefined) {
+      // The selectedId effect fetches the destination; fetching it here as well
+      // duplicated the request and raced the effect's fetch.
+      selectPortfolio(destinationId);
+      setMoveAssetId(null);
+    }
+  }, [fetchPortfolios, fetchPortfolioData, selectedId, selectPortfolio]);
 
   // The request the current selection asks for, derived once for both the effect that fetches
   // it and the guard that decides what may render. Built from `reportRequestKey` so the two
@@ -934,6 +952,7 @@ export default function App() {
                   taxSummary={taxSummary}
                   onAddAsset={handleAddAsset}
                   onDeleteAsset={handleDeleteAsset}
+                  onMoveAsset={setMoveAssetId}
                   onDeletePortfolio={handleDeletePortfolio}
                   onAddTransaction={handleAddTransaction}
                   onFetchPortfolioData={() => {
@@ -1029,6 +1048,16 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {moveAsset && currentPortfolio && (
+        <MoveAssetDialog
+          asset={moveAsset}
+          sourcePortfolio={currentPortfolio}
+          portfolios={portfolios}
+          onClose={() => setMoveAssetId(null)}
+          onSettled={handleMoveSettled}
+        />
+      )}
 
       {/* NEW PORTFOLIO MODAL */}
       {showNewPortfolioModal && (

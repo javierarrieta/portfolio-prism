@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { Plus, Trash2, ChevronDown, ChevronUp, Upload, RefreshCw } from 'lucide-react';
+import { Plus, Trash2, ChevronDown, ChevronUp, Upload, RefreshCw, ArrowRightLeft } from 'lucide-react';
 import { formatCurrency, formatPercent, formatQuantity, columnScale, moneyDigits } from '../utils/formatters';
 import { 
   Portfolio, 
@@ -75,6 +75,7 @@ interface PortfolioDetailProps {
   taxSummary: TaxSummary;
   onAddAsset: (assetData: Partial<Asset>) => Promise<void>;
   onDeleteAsset: (assetId: number, symbol: string, transactionIds: number[]) => Promise<void>;
+  onMoveAsset: (assetId: number) => void;
   onDeletePortfolio: () => Promise<void>;
   onFetchPortfolioData: () => Promise<void>;
   onAddTransaction: (assetId: number, txData: CreateTxPayload) => Promise<void>;
@@ -89,6 +90,7 @@ export default function PortfolioDetail({
   taxSummary, 
   onAddAsset, 
   onDeleteAsset,
+  onMoveAsset,
   onDeletePortfolio,
   onFetchPortfolioData, 
   onAddTransaction, 
@@ -465,21 +467,32 @@ export default function PortfolioDetail({
                       </td>
                       <td>
                         {assetModel && (
-                          <button 
-                            onClick={() => onDeleteAsset(
-                              assetModel.id,
-                              assetModel.symbol,
-                              // The rows the human is about to authorize, taken from what this
-                              // row is actually showing. The server re-checks the set and refuses
-                              // if it has moved, so a stale list here costs a retry, not a
-                              // surprise deletion.
-                              (assetModel.transactions ?? []).map(t => t.id),
-                            )} 
-                            style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
-                            title="Delete Asset"
-                          >
-                            <Trash2 size={16} />
-                          </button>
+                          <div style={{ display: 'flex', gap: '8px' }}>
+                            <button
+                              type="button"
+                              title="Move Asset"
+                              aria-label={`Move ${assetModel.symbol} to another portfolio`}
+                              onClick={() => onMoveAsset(assetModel.id)}
+                              style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-primary)' }}
+                            >
+                              <ArrowRightLeft size={16} />
+                            </button>
+                            <button
+                              onClick={() => onDeleteAsset(
+                                assetModel.id,
+                                assetModel.symbol,
+                                // The rows the human is about to authorize, taken from what this
+                                // row is actually showing. The server re-checks the set and refuses
+                                // if it has moved, so a stale list here costs a retry, not a
+                                // surprise deletion.
+                                (assetModel.transactions ?? []).map(t => t.id),
+                              )}
+                              style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
+                              title="Delete Asset"
+                            >
+                              <Trash2 size={16} />
+                            </button>
+                          </div>
                         )}
                       </td>
                     </tr>

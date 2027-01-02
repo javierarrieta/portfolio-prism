@@ -33,8 +33,9 @@ async fn stored(pool: &DbPool, user: i64, column: &str, value: &str) -> String {
     // `seed_transaction` takes floats, which is the very thing under test, so the row
     // is written by hand with the text the column actually holds.
     let (got,): (String,) = sqlx::query_as(&format!(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES ($1, 'BUY', $2, '1', '0', '2024-01-01T00:00:00Z') RETURNING {column}",
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES ($1, 'BUY', $2, '1', '0', '2024-01-01T00:00:00Z', \
+                 (SELECT portfolio_id FROM assets WHERE id = $1)) RETURNING {column}",
     ))
     .bind(asset)
     .bind(value)
@@ -71,8 +72,9 @@ async fn the_same_holds_for_price_and_fee() {
     let asset = seed_asset(&pool, portfolio, "EXACT", "Exact").await;
 
     let (qty, price, fee): (String, String, String) = sqlx::query_as(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES ($1, 'BUY', '3.14159', '9.99', '0.0075', '2024-01-01T00:00:00Z') \
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES ($1, 'BUY', '3.14159', '9.99', '0.0075', '2024-01-01T00:00:00Z', \
+                 (SELECT portfolio_id FROM assets WHERE id = $1)) \
          RETURNING quantity, price, fee",
     )
     .bind(asset)

@@ -169,6 +169,10 @@ function cells(row: ReportRow) {
   }
 }
 
+function portfolioLabel(id: number | null, name: string | null): string {
+  return id == null || name == null ? '—' : `${name} (#${id})`;
+}
+
 function TotalFigure(
   { testId, label, value, currency }: { testId: string; label: string; value: string; currency: string },
 ) {
@@ -254,6 +258,7 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
           <thead>
             <tr>
               <th>Symbol</th><th>Kind</th><th>Sell Date</th><th>Buy Date</th>
+              <th>Sell portfolio</th><th>Buy portfolio</th>
               <th className="num">Quantity</th><th className="num">Value</th><th className="num">Gain/Loss</th>
               {showsOpenLots && <th>Price as of</th>}
             </tr>
@@ -277,6 +282,8 @@ export function TaxReportTable({ report }: { report: TaxReport }) {
                       it in the browser's zone. */}
                   <td>{formatDate(c.sellDate)}</td>
                   <td>{formatDate(c.buyDate)}</td>
+                  <td>{portfolioLabel(row.sell_provenance_portfolio_id, row.sell_provenance_portfolio_name)}</td>
+                  <td>{portfolioLabel(row.buy_provenance_portfolio_id, row.buy_provenance_portfolio_name)}</td>
                   <td className="num">{c.qty == null ? '—' : formatQuantity(c.qty, qtyScale)}</td>
                   {/* A null money cell is an em dash, never a formatted zero. */}
                   {/* `== null`, not `=== null`: a key that is absent entirely must read as unknown, not as a formatted zero. */}

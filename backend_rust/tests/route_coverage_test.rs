@@ -42,6 +42,11 @@ const PROTECTED_ROUTES: &[(&str, &str, Option<Access>)] = &[
     ("PATCH", "/api/portfolios/<id>", Some(Access::Owner)),
     ("DELETE", "/api/portfolios/<id>", Some(Access::Owner)),
     (
+        "POST",
+        "/api/portfolios/<source_portfolio_id>/assets/<asset_id>/move",
+        Some(Access::Owner),
+    ),
+    (
         "GET",
         "/api/portfolios/<id>/tax-summary",
         Some(Access::Viewer),
@@ -210,7 +215,7 @@ async fn every_mounted_api_route_is_in_the_published_document() {
     // 21 on main, +3 token routes, +3 staged-batch routes, +1 for `revoke-all`. Both
     // branches wrote 24 from the same base; git took the identical edit and the sum is only
     // visible now.
-    assert_eq!(checked, 29, "the mounted /api surface is 29 operations");
+    assert_eq!(checked, 30, "the mounted /api surface is 30 operations");
 }
 
 #[tokio::test]
@@ -349,7 +354,7 @@ async fn the_route_inventory_matches_the_mounted_surface_exactly() {
         extra.is_empty(),
         "PROTECTED_ROUTES names routes that are not mounted: {extra:?}"
     );
-    assert_eq!(PROTECTED_ROUTES.len(), 29);
+    assert_eq!(PROTECTED_ROUTES.len(), 30);
 }
 
 #[test]
@@ -364,10 +369,9 @@ fn every_inventory_entry_with_a_level_is_enforced_by_a_handler_call() {
         .count();
     assert_eq!(
         // 15 on main, 17 with the staged-batch routes, 16 with the token routes, and 18
-        // with both. Each branch counted honestly from the same base; only the merge can
-        // know the sum. The resolve-identity route joins the `None` side, so this number
-        // does not move.
-        with_level, 18,
+        // with both. The move route adds one owner-checked operation, making 19; the
+        // resolve-identity route joins the `None` side, so it does not move.
+        with_level, 19,
         "eleven routes authenticate without checking an id"
     );
 }

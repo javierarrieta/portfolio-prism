@@ -18,10 +18,11 @@ would rewrite history rather than describe it.
 is hand-written, it runs on every `preview` and every `restore`, and it is the only
 thing that decides whether a bundle is accepted. Nothing at runtime reads a `vN.json`
 file: there is no JSON-Schema validator in the dependency path, and the runtime
-never reads a `vN.json` — the only `include_str!` of `v2.json` is the drift-guard
-test in `backend_rust/src/backup/schema.rs` that compares the committed bytes with
-what this build prints, and the only `include_bytes!` of `v1.json` is the SHA-256
-pin beside it. A `vN.json` therefore cannot disagree with the *shape* of the structs
+never reads a `vN.json` — the `include_str!` of `v3.json` is the drift-guard test
+in `backend_rust/src/backup/schema.rs` that compares the committed bytes with what
+this build prints, while the `include_bytes!` calls for `v1.json` and `v2.json` are
+SHA-256 pins for released artifacts. A `vN.json` therefore cannot disagree with the
+*shape* of the structs
 and cannot disagree with the two *enumerations* — and is otherwise free to disagree
 with the rules, which is why the rules are listed here rather than only there.
 
@@ -109,7 +110,7 @@ the two ever part company. Everything else above is prose in this file and code 
   way for its owner to recover it, so the set only ever grows: a new format
   appends `vN+1` and ships the upgrader, and `vN` keeps being accepted. The
   `vN.json` file stays in this directory forever either way; it is history.
-  `accepted_versions_are_exactly_v1_and_v2` in `backend_rust/src/backup/mod.rs` is the
+  `accepted_versions_are_exactly_v1_v2_and_v3` in `backend_rust/src/backup/mod.rs` is the
   tripwire that fails if a released version is removed.
 
 ## Versions
@@ -150,7 +151,9 @@ bytes by SHA-256.
 
 ### v2 — `v2.json`
 
-Introduced with the asset-identity work. `v2` adds exactly one field to `v1`:
+Introduced with the asset-identity work. `v2` adds exactly one field to `v1`.
+It is now a released artifact: `v2.json` is no longer generated, and
+`the_frozen_v2_schema_is_unchanged` pins its SHA-256 in `backend_rust/src/backup/schema.rs`.
 
 - `assets[].exchange` — an ISO 10383 MIC (the venue a security trades on),
   uppercase, or `null`. It is `Option<String>`, so it is **not** in `required` and a
@@ -180,14 +183,31 @@ longer a check on which fields are present, and the Policy section should not be
 if it were. `collect()` is the only thing that decides what validates, and it does not
 branch on the version.
 
+### v3 — `v3.json`
+
+Current. `v3` adds a required `transactions[].provenance_portfolio_ref` to every
+transaction. It must exactly match a `BundlePortfolio.bundle_ref` in the same bundle;
+an empty, unknown, or asset ref is a validation error. Export computes the transitive
+provenance closure in the same `REPEATABLE READ` snapshot as the bundle. A referenced
+caller-owned portfolio missing from the selection is a `422` naming all missing IDs;
+a missing or unowned referenced portfolio is a `404`. No provenance-only portfolio is
+emitted.
+
+Restore inserts all portfolios first, maps each bundle ref to its newly allocated
+database ID, and uses that map for transaction provenance. Thus cross-portfolio
+provenance survives both copy and replace restores. For `v1` and `v2` input, the
+upgrader assigns each transaction the containing portfolio's ref and reports schema
+version `3`; this is the only origin available in those older files. `v1.json` and
+`v2.json` remain frozen, SHA-256-pinned released artifacts.
+
 ## Regenerating
 
 ```bash
 cd backend_rust
-cargo run --bin backend_rust -- --print-backup-schema > ../docs/backup-schema/v2.json
+cargo run --bin backend_rust -- --print-backup-schema > ../docs/backup-schema/v3.json
 ```
 
-That command prints the **current** version. It must not be pointed at `v1.json`:
-that file is a released artifact, pinned by SHA-256 in
-`backend_rust/src/backup/schema.rs`, and a regeneration from today's structs would
-replace history with a `v2` shape under a `v1` name.
+That command prints the **current** version. It must not be pointed at `v1.json` or
+`v2.json`: both are released artifacts, pinned by SHA-256 in
+`backend_rust/src/backup/schema.rs`, and regenerating either from today's structs would
+replace history with a newer shape under an old version name.

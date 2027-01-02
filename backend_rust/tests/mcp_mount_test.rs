@@ -485,8 +485,9 @@ async fn seed_rows(pool: &sqlx::PgPool, user: i64) -> (i64, i64) {
         ("2024-03-05", "SELL", "1.0", "95.00"),
     ] {
         sqlx::query(
-            "INSERT INTO transactions (asset_id, date, type, quantity, price, fee)
-             VALUES ($1, $2::timestamptz, $3, $4, $5, '0')",
+            "INSERT INTO transactions (asset_id, date, type, quantity, price, fee, provenance_portfolio_id)
+             VALUES ($1, $2::timestamptz, $3, $4, $5, '0',
+                     (SELECT portfolio_id FROM assets WHERE id = $1))",
         )
         .bind(asset)
         .bind(date)

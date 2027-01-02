@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT type, quantity, price, fee, date FROM transactions WHERE asset_id = $1 ORDER BY date, id",
+  "query": "SELECT type, quantity, price, fee, date, provenance_portfolio_id FROM transactions WHERE asset_id = $1 ORDER BY date, id",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,11 @@
         "ordinal": 4,
         "name": "date",
         "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "provenance_portfolio_id",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
@@ -39,8 +44,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "1d2da933ac6ae1e40889f37bf331642d5da31d2a2dd095ea6f0d99739789fce6"
+  "hash": "07362eae70779b64ab0c5d4fe2cab7944f5fe508970a9bfc146baca88360715c"
 }

@@ -155,6 +155,7 @@ async fn the_headers_are_the_columns_order_and_no_comment_row_precedes_them() {
 
     let body = resp.into_string().await.unwrap();
     let (header, _) = parse(&body);
+    assert_eq!(header.len(), 53);
     assert_eq!(header, backend_rust::report_csv::CSV_COLUMNS.to_vec());
     assert!(!body.starts_with('#'), "a leading `#` row maps every column to null on import");
 }

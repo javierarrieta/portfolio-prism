@@ -20,6 +20,7 @@ const portfolio = (splitsLastSyncedAt?: string | null): Portfolio => ({
   name: 'Test Portfolio',
   description: undefined,
   currency: 'USD',
+  base_currency: 'USD',
   assets: [asset],
   splits_last_synced_at: splitsLastSyncedAt,
 })
@@ -41,7 +42,7 @@ function renderDetail(portfolioValue: Portfolio, onFetchPortfolioData = noop) {
       portfolio={portfolioValue}
       taxSummary={emptyTaxSummary}
       onAddAsset={noop}
-      onDeleteAsset={noop}
+      onDeleteAsset={noop} onMoveAsset={noop}
       onDeletePortfolio={noop}
       onAddTransaction={noop}
       strategy="FIFO"

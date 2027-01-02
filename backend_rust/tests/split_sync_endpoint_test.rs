@@ -284,8 +284,9 @@ async fn the_schema_rejects_a_second_split_on_the_same_day() {
     // check let through, because it compared the day while storing a timestamp.
     for ts in ["2024-06-01T00:00:00Z", "2024-06-01T14:30:00Z"] {
         let dup = sqlx::query(
-            "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-             VALUES ($1, 'SPLIT', '2', '1', '0', $2)",
+            "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+             VALUES ($1, 'SPLIT', '2', '1', '0', $2, \
+                     (SELECT portfolio_id FROM assets WHERE id = $1))",
         )
         .bind(asset_a)
         .bind(
@@ -307,16 +308,18 @@ async fn the_schema_rejects_a_second_split_on_the_same_day() {
 
     // A different asset on the same day is not a duplicate, and neither is a non-split.
     sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES ($1, 'SPLIT', '2', '1', '0', '2024-06-01T00:00:00Z')",
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES ($1, 'SPLIT', '2', '1', '0', '2024-06-01T00:00:00Z', \
+                 (SELECT portfolio_id FROM assets WHERE id = $1))",
     )
     .bind(asset_b)
     .execute(&pool)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date) \
-         VALUES ($1, 'BUY', '5', '10', '0', '2024-06-01T00:00:00Z')",
+        "INSERT INTO transactions (asset_id, type, quantity, price, fee, date, provenance_portfolio_id) \
+         VALUES ($1, 'BUY', '5', '10', '0', '2024-06-01T00:00:00Z', \
+                 (SELECT portfolio_id FROM assets WHERE id = $1))",
     )
     .bind(asset_a)
     .execute(&pool)

@@ -243,4 +243,40 @@ describe('remembered portfolio selection', () => {
     expect(screen.getByRole('combobox')).toHaveValue('3')
     expect(window.localStorage.getItem(KEY)).toBe('3')
   })
+
+  it('alerts the server provenance detail when delete is blocked by transaction provenance', async () => {
+    const detail = 'Cannot delete Retirement Fund: 4 transaction(s) still list it as their provenance portfolio.'
+    const expectedMessage = detail + ' (4 transactions)'
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    let deleteCalls = 0
+    server.use(
+      http.get('/api/portfolios', () => HttpResponse.json([
+        { id: 1, name: 'Test Portfolio', description: '', currency: 'USD', assets: [] },
+        { id: 2, name: 'Retirement Fund', description: '', currency: 'USD', assets: [] },
+      ])),
+      http.get('/api/portfolios/2', () => HttpResponse.json({
+        id: 2, name: 'Retirement Fund', description: '', currency: 'USD', assets: [],
+      })),
+      http.delete('/api/portfolios/2', () => {
+        deleteCalls += 1
+        return HttpResponse.json(
+          { error: 'portfolio_provenance_references', detail, transactions: 4 },
+          { status: 409 },
+        )
+      }),
+    )
+    window.localStorage.setItem(KEY, '2')
+    const user = userEvent.setup()
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('combobox')).toHaveValue('2'))
+    await user.click(screen.getByRole('link', { name: 'Holdings & Tax lots' }))
+    await user.click(await screen.findByRole('button', { name: /Delete Portfolio/ }))
+    await user.click(await screen.findByRole('button', { name: 'Delete' }))
+
+    await waitFor(() => expect(alert).toHaveBeenCalledWith(expectedMessage))
+    expect(deleteCalls).toBe(1)
+    expect(
+      within(screen.getByRole('complementary')).getByRole('combobox'),
+    ).toHaveValue('2')
+  })
 })

@@ -389,6 +389,8 @@ mod tests {
             price: "50.0".to_string(),
             fee: "0.0".to_string(),
             date: DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z").unwrap().with_timezone(&Utc),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         }
     }
 
@@ -513,6 +515,8 @@ mod tests {
             price: "100.0".to_string(),
             fee: "0.0".to_string(),
             date: buy_date.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         };
         let split = Transaction {
             id: 2,
@@ -522,6 +526,8 @@ mod tests {
             price: "1.0".to_string(),
             fee: "0.0".to_string(),
             date: split_date.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         };
         let sell = Transaction {
             id: 3,
@@ -531,6 +537,8 @@ mod tests {
             price: "50.0".to_string(),
             fee: "0.0".to_string(),
             date: sell_date.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         };
 
         let svc = crate::offline_pricing_service();
@@ -609,6 +617,8 @@ mod tests {
             price: "1.0".to_string(),
             fee: "0.0".to_string(),
             date: earlier.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         };
         let split = Transaction {
             id: 2,
@@ -618,6 +628,8 @@ mod tests {
             price: "1.0".to_string(),
             fee: "0.0".to_string(),
             date: day.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         };
         let same_day_buy = Transaction {
             id: 3,
@@ -627,6 +639,8 @@ mod tests {
             price: "1.0".to_string(),
             fee: "0.0".to_string(),
             date: day.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+            provenance_portfolio_id: 1,
+            provenance_portfolio_name: "Origin".to_string(),
         };
 
         let svc = crate::offline_pricing_service();
