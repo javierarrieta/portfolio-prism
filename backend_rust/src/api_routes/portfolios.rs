@@ -566,6 +566,17 @@ fn provenance_conflict(name: &str, count: i64) -> ApiFailure {
     )
 }
 
+/// Re-read the portfolio name after a FK violation during DELETE. Used by both
+/// the provenance-FK and assets-FK race handlers, which need the name for their
+/// conflict response. Returns 404 if the portfolio vanished.
+async fn re_read_portfolio_name(pool: &DbPool, id: i64) -> Result<String, ApiFailure> {
+    sqlx::query_scalar!("SELECT name FROM portfolios WHERE id = $1", id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ApiFailure::internal("could not re-read portfolio"))?
+        .ok_or_else(|| ApiFailure::not_found("portfolio not found"))
+}
+
 #[utoipa::path(
     delete,
     path = "/api/portfolios/<id>",
@@ -641,11 +652,7 @@ pub async fn delete_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -
             // A transaction can acquire this provenance between the count and DELETE.
             // Re-read both values for the response; never mistake an assets FK race for
             // this constraint.
-            let name = sqlx::query_scalar!("SELECT name FROM portfolios WHERE id = $1", id)
-                .fetch_optional(pool.inner())
-                .await
-                .map_err(|_| ApiFailure::internal("could not re-read portfolio"))?
-                .ok_or_else(|| ApiFailure::not_found("portfolio not found"))?;
+            let name = re_read_portfolio_name(pool.inner(), id).await?;
             let count: i64 = sqlx::query_scalar!(
                 r#"SELECT COUNT(*) AS "count!" FROM transactions WHERE provenance_portfolio_id = $1"#,
                 id
@@ -658,11 +665,7 @@ pub async fn delete_portfolio(user: AuthedUser, id: i64, pool: &State<DbPool>) -
         Err(error) if is_assets_fk(&error) => {
             // An asset can be inserted into the portfolio between the count and DELETE.
             // Re-read the name for the response.
-            let name = sqlx::query_scalar!("SELECT name FROM portfolios WHERE id = $1", id)
-                .fetch_optional(pool.inner())
-                .await
-                .map_err(|_| ApiFailure::internal("could not re-read portfolio"))?
-                .ok_or_else(|| ApiFailure::not_found("portfolio not found"))?;
+            let name = re_read_portfolio_name(pool.inner(), id).await?;
             return Err(ApiFailure::new(
                 Status::Conflict,
                 "portfolio_has_assets",
