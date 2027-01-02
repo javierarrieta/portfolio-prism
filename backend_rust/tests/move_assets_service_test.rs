@@ -547,7 +547,7 @@ async fn provider_symbol_comparison_is_per_provider_not_set_equality() {
 #[tokio::test]
 async fn provider_symbol_conflict_on_shared_provider_refuses_merge() {
     // Both assets have openfigi identity rows but with different symbols.
-    let (pool, user) = db_with_user("move_provider_conflict").await;
+    let (pool, user) = db_with_user("move_provider_conflict_shared").await;
     let p1 = seed_portfolio(&pool, user, "Source", "USD").await;
     let p2 = seed_portfolio(&pool, user, "Destination", "USD").await;
     let src = seed_asset(&pool, p1, "VTI", "Vanguard").await;
