@@ -258,29 +258,33 @@ pub async fn move_asset(
     }
 
     let asset_ids: Vec<i64> = locked_assets.iter().map(|asset| asset.id).collect();
-    let identity_rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT asset_id, provider_symbol FROM asset_pricing_identity
+    let identity_rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT asset_id, provider, provider_symbol FROM asset_pricing_identity
          WHERE asset_id = ANY($1) ORDER BY asset_id, provider",
     )
     .bind(&asset_ids[..])
     .fetch_all(&mut *tx)
     .await
     .map_err(map_db_error)?;
-    // Collect ALL provider symbols per asset, not just the first. An asset can have
-    // one identity row per provider (PK is (asset_id, provider)); comparing only one
-    // provider's symbol can miss a conflict on another provider.
-    let mut provider_symbols: HashMap<i64, Vec<String>> = HashMap::new();
-    for (identity_asset_id, provider_symbol) in identity_rows {
-        provider_symbols
+    // Collect provider symbols per asset, keyed by (asset_id, provider). An asset can
+    // have one identity row per provider (PK is (asset_id, provider)). The conflict
+    // check compares per-provider: for each provider that BOTH assets have, the
+    // resolved symbols must match. A provider present on only one side is skipped
+    // (the surviving identity is retained and a later sync covers that provider).
+    let mut provider_symbols_by_asset: HashMap<i64, HashMap<String, String>> = HashMap::new();
+    for (identity_asset_id, provider, provider_symbol) in identity_rows {
+        provider_symbols_by_asset
             .entry(identity_asset_id)
             .or_default()
-            .push(provider_symbol);
+            .insert(provider, provider_symbol);
     }
     // Only the resolved provider symbol is comparable: falling back to the raw
     // `assets.symbol` label would mix dialects, since stored `provider_symbol`s carry a
     // venue suffix (e.g. `VWCE.DE`) while the label does not (`VWCE`). A missing row on
     // either side therefore skips the check rather than refusing a valid merge.
-    let resolved_provider_symbols = |asset: &Asset| provider_symbols.get(&asset.id).cloned();
+    let resolved_provider_symbols = |asset: &Asset| -> HashMap<String, String> {
+        provider_symbols_by_asset.get(&asset.id).cloned().unwrap_or_default()
+    };
 
     let source_isin = normalize_isin(source.isin.as_deref());
     let mut candidates = Vec::new();
@@ -356,11 +360,21 @@ pub async fn move_asset(
             "currency conflict between the colliding assets".into(),
         ));
     }
-    if let (Some(source_symbols), Some(destination_symbols)) = (
-        resolved_provider_symbols(source),
-        resolved_provider_symbols(destination),
-    ) && source_symbols != destination_symbols
-    {
+    let source_provider_symbols = resolved_provider_symbols(source);
+    let destination_provider_symbols = resolved_provider_symbols(destination);
+    // Compare per-provider: for each provider that BOTH assets have an identity row
+    // for, the resolved symbols must match. A provider present on only one side is
+    // skipped — the surviving identity is retained and a later sync covers that
+    // provider. This avoids refusing valid merges when the assets have different
+    // provider coverage but agree on the providers they share.
+    let provider_conflict = source_provider_symbols
+        .iter()
+        .any(|(provider, source_symbol)| {
+            destination_provider_symbols
+                .get(provider)
+                .is_some_and(|dest_symbol| dest_symbol != source_symbol)
+        });
+    if provider_conflict {
         return Err(MoveError::AmbiguousIdentity(
             "provider symbol conflict between the colliding assets".into(),
         ));
