@@ -519,3 +519,64 @@ async fn no_collision_cross_currency_reparent_does_not_rewrite_transactions() {
     ).bind(tx).fetch_one(&pool).await.unwrap();
     assert_eq!(after, before);
 }
+
+#[tokio::test]
+async fn provider_symbol_comparison_is_per_provider_not_set_equality() {
+    // Source has identity rows for two providers; destination has only one.
+    // The shared provider's symbols match, so the merge should succeed.
+    // The previous set-equality comparison would have refused this.
+    let (pool, user) = db_with_user("move_provider_per_provider").await;
+    let p1 = seed_portfolio(&pool, user, "Source", "USD").await;
+    let p2 = seed_portfolio(&pool, user, "Destination", "USD").await;
+    let src = seed_asset(&pool, p1, "VTI", "Vanguard").await;
+    let dst = seed_asset(&pool, p2, "VTI", "Vanguard").await;
+
+    // Source: openfigi + yahoo
+    seed_identity(&pool, src, "openfigi", "VTI.US", "isin+venue").await;
+    seed_identity(&pool, src, "yahoo", "VTI", "human").await;
+    // Destination: only openfigi, same symbol
+    seed_identity(&pool, dst, "openfigi", "VTI.US", "isin+venue").await;
+
+    let out = move_asset(&pool, user, p1, src, &req(p2, None))
+        .await
+        .unwrap();
+    assert!(out.merged);
+    assert_eq!(portfolio_of(&pool, dst).await, p2);
+}
+
+#[tokio::test]
+async fn provider_symbol_conflict_on_shared_provider_refuses_merge() {
+    // Both assets have openfigi identity rows but with different symbols.
+    let (pool, user) = db_with_user("move_provider_conflict").await;
+    let p1 = seed_portfolio(&pool, user, "Source", "USD").await;
+    let p2 = seed_portfolio(&pool, user, "Destination", "USD").await;
+    let src = seed_asset(&pool, p1, "VTI", "Vanguard").await;
+    let dst = seed_asset(&pool, p2, "VTI", "Vanguard").await;
+
+    seed_identity(&pool, src, "openfigi", "VTI.US", "isin+venue").await;
+    seed_identity(&pool, dst, "openfigi", "VGT.US", "isin+venue").await;
+
+    let err = move_asset(&pool, user, p1, src, &req(p2, None))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MoveError::AmbiguousIdentity(_)));
+}
+
+#[tokio::test]
+async fn provider_present_on_only_one_side_is_skipped() {
+    // Source has yahoo identity, destination has none. No shared provider,
+    // so no conflict — the merge should succeed.
+    let (pool, user) = db_with_user("move_provider_one_sided").await;
+    let p1 = seed_portfolio(&pool, user, "Source", "USD").await;
+    let p2 = seed_portfolio(&pool, user, "Destination", "USD").await;
+    let src = seed_asset(&pool, p1, "VTI", "Vanguard").await;
+    let dst = seed_asset(&pool, p2, "VTI", "Vanguard").await;
+
+    seed_identity(&pool, src, "yahoo", "VTI", "human").await;
+    // Destination has no identity rows at all.
+
+    let out = move_asset(&pool, user, p1, src, &req(p2, None))
+        .await
+        .unwrap();
+    assert!(out.merged);
+}
